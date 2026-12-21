@@ -1,11 +1,14 @@
 //! # nexus_world
 //!
-//! Phase 1 stub — implementation driven by Phase 1 engineering prompts.
-//! Public API surfaces are defined here so dependent crates can compile
-//! and CI can verify the workspace builds clean before any implementation
-//! is written.
+//! Realm data model and the `WorldZoneRegistry` (ADR-004). A realm is a
+//! versioned, immutable manifest; the registry decides which version is live.
+//! SVO and marching-cubes code (Phase 2) will build on this crate.
 
-#![allow(dead_code, unused_variables)]
+pub mod manifest;
+pub mod registry;
 
-/// Placeholder to ensure crate compiles in workspace.
-pub fn stub() {}
+pub use manifest::{ManifestError, Owner, ZoneProfile};
+pub use registry::{RegistryError, WorldZoneRegistry, GATE_SLOTS_PER_HALL};
+
+#[cfg(test)]
+mod tests;

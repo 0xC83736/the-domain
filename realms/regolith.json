@@ -1,0 +1,15 @@
+{
+  "id": "regolith",
+  "version": 1,
+  "name": "Regolith",
+  "cluster": "frontier",
+  "tags": ["sandbox", "low-gravity", "building"],
+  "owner": "first-party",
+  "mode": { "nanite_share": 0.2, "svo_share": 0.8 },
+  "physics": { "gravity": 1.63, "air_control": 0.6 },
+  "lighting": { "preset": "hard_sun", "rt_reflections": false },
+  "caps": { "avatars_per_shard": 120, "npcs": 200, "dynamic_props": 2000 },
+  "rules": { "pvp": false, "building": "claims", "economy": true },
+  "portal": { "material": "MI_Gate_Regolith", "thumbnail": "regolith.webp" },
+  "budget": { "vram_mb": 3500, "min_gpu": "rtx2060", "download_mb": 900 }
+}
