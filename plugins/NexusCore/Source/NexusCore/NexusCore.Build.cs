@@ -15,6 +15,9 @@ public class NexusCore : ModuleRules
             "Core",
             "CoreUObject",
             "Engine",
+            // ANexusSandboxZone (public header) owns a UProceduralMeshComponent.
+            // The plugin itself is enabled via NexusCore.uplugin's "Plugins".
+            "ProceduralMeshComponent",
         });
 
         PrivateDependencyModuleNames.AddRange(new string[]
