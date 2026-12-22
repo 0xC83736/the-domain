@@ -2,70 +2,87 @@
 """
 assert_ecs.py — Phase 1 CI gate for ECS performance targets.
 
-Runs the nexus_ecs criterion benchmarks via `cargo bench --bench ecs_bench`
-and parses the output to assert against hard thresholds.
+Runs the nexus_ecs criterion benchmarks via
+`cargo bench -p nexus_ecs --bench ecs_bench -- --output-format bencher`
+and asserts each gated benchmark against a hard threshold.
+
+Gated benchmarks (names must match core/nexus_ecs/benches/ecs_bench.rs):
+    spawn_despawn_1m   spawn + despawn 1M entities   --max-spawn-1m-ms
+    query_100k         query 100k entities           --max-query-100k-ms
+
+The gate fails if cargo bench fails or if any gated benchmark is missing
+from the output, so a renamed bench can never pass vacuously.
 
 Usage:
     python tools/benchmark/assert_ecs.py --max-spawn-1m-ms 50 --max-query-100k-ms 2
 """
 
 import argparse
-import subprocess
 import re
+import subprocess
 import sys
 
-
-def parse_criterion_time(line: str) -> float | None:
-    """Extract median time in ms from a criterion output line."""
-    match = re.search(r'time:\s+\[.*?([\d.]+)\s+(ms|µs|ns)', line)
-    if not match:
-        return None
-    value, unit = float(match.group(1)), match.group(2)
-    if unit == 'µs':
-        value /= 1000
-    elif unit == 'ns':
-        value /= 1_000_000
-    return value
+# criterion's bencher format:
+#   test spawn_despawn_1m ... bench:    28615200 ns/iter (+/- 1615190)
+BENCHER_LINE = re.compile(r'^test\s+(\S+)\s+\.\.\.\s+bench:\s+([\d,]+)\s+ns/iter')
 
 
-def main():
+def parse_bencher_output(output: str) -> dict[str, float]:
+    """Map benchmark name -> time per iteration in milliseconds."""
+    results = {}
+    for line in output.splitlines():
+        match = BENCHER_LINE.match(line.strip())
+        if match:
+            ns = int(match.group(2).replace(',', ''))
+            results[match.group(1)] = ns / 1_000_000
+    return results
+
+
+def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('--max-spawn-1m-ms',   type=float, required=True)
     parser.add_argument('--max-query-100k-ms', type=float, required=True)
     args = parser.parse_args()
 
-    print("Running ECS benchmarks...")
+    gates = {
+        'spawn_despawn_1m': args.max_spawn_1m_ms,
+        'query_100k':       args.max_query_100k_ms,
+    }
+
+    print("Running ECS benchmarks...", flush=True)
     result = subprocess.run(
-        ['cargo', 'bench', '--bench', 'ecs_bench', '--', '--output-format', 'bencher'],
-        capture_output=True, text=True
+        ['cargo', 'bench', '-p', 'nexus_ecs', '--bench', 'ecs_bench',
+         '--', '--output-format', 'bencher'],
+        capture_output=True, text=True, encoding='utf-8', errors='replace',
     )
-
     output = result.stdout + result.stderr
+
+    if result.returncode != 0:
+        print(output)
+        print(f"\n=== cargo bench failed (exit {result.returncode}) ===")
+        return 1
+
+    times = parse_bencher_output(output)
     failures = []
-
-    for line in output.splitlines():
-        if 'spawn_despawn_1m' in line:
-            t = parse_criterion_time(line)
-            if t is not None and t > args.max_spawn_1m_ms:
-                failures.append(f"FAIL spawn_despawn_1m: {t:.2f}ms > {args.max_spawn_1m_ms}ms")
-            elif t is not None:
-                print(f"PASS spawn_despawn_1m: {t:.2f}ms")
-
-        if 'spawn_100k_entity_count' in line:
-            t = parse_criterion_time(line)
-            if t is not None and t > args.max_query_100k_ms:
-                failures.append(f"FAIL query_100k: {t:.4f}ms > {args.max_query_100k_ms}ms")
-            elif t is not None:
-                print(f"PASS query_100k: {t:.4f}ms")
+    for name, limit in gates.items():
+        t = times.get(name)
+        if t is None:
+            failures.append(f"FAIL {name}: benchmark not found in cargo bench output")
+        elif t > limit:
+            failures.append(f"FAIL {name}: {t:.4f}ms > {limit}ms")
+        else:
+            print(f"PASS {name}: {t:.4f}ms <= {limit}ms")
 
     if failures:
+        print(output)
         print("\n=== BENCHMARK REGRESSION GATE FAILED ===")
         for f in failures:
             print(f)
-        sys.exit(1)
+        return 1
 
     print("\nAll ECS benchmark gates passed.")
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
