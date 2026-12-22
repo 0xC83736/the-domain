@@ -53,7 +53,7 @@ public:
     ADomainCharacter();
 
 protected:
-    virtual void BeginPlay() override;
+    virtual void NotifyControllerChanged() override;
     virtual void SetupPlayerInputComponent(UInputComponent* PlayerInputComponent) override;
 
     void Move(const FInputActionValue& Value);

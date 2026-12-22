@@ -51,16 +51,19 @@ ADomainCharacter::ADomainCharacter()
     FirstPersonMesh->SetVisibility(false);
 }
 
-void ADomainCharacter::BeginPlay()
+void ADomainCharacter::NotifyControllerChanged()
 {
-    Super::BeginPlay();
+    Super::NotifyControllerChanged();
 
+    // Done here rather than in BeginPlay: a pawn spawned mid-game (respawn,
+    // late-joining client) begins play before it is possessed, so Controller
+    // would still be null in BeginPlay and the player would have no input.
     if (APlayerController* PlayerController = Cast<APlayerController>(Controller))
     {
         if (UEnhancedInputLocalPlayerSubsystem* Subsystem =
                 ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(PlayerController->GetLocalPlayer()))
         {
-            if (DefaultMappingContext)
+            if (DefaultMappingContext && !Subsystem->HasMappingContext(DefaultMappingContext))
             {
                 Subsystem->AddMappingContext(DefaultMappingContext, 0);
             }
@@ -133,4 +136,10 @@ void ADomainCharacter::ToggleCameraView()
     // Hide the body from the owning client's own camera in first person so
     // it doesn't clip into view; other clients (in multiplayer) still see it.
     GetMesh()->SetOwnerNoSee(bIsFirstPerson);
+
+    // Third person: body turns to face its movement direction. First person:
+    // body follows the view yaw, so strafing/backpedalling doesn't spin the
+    // capsule (and the body other players see) around under the camera.
+    bUseControllerRotationYaw = bIsFirstPerson;
+    GetCharacterMovement()->bOrientRotationToMovement = !bIsFirstPerson;
 }
