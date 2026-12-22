@@ -1,186 +1,607 @@
 //! Archetype storage — contiguous component arrays grouped by type signature.
 //!
-//! Each unique set of component types forms one archetype.  Within an
-//! archetype every component type has its own `Vec<u8>` column stored as
-//! raw bytes; type safety is recovered at the query layer via generic
-//! accessors.
+//! Each unique set of component types forms one [`Archetype`]: a table whose
+//! rows are entities and whose columns are component types.  Every column
+//! is a type-erased, correctly aligned array of one component type (a
+//! [`Column`]), so iterating a query walks plain contiguous memory.
+//!
+//! Columns carry an [`AtomicBorrow`] flag.  Queries and component refs take
+//! the world's structure lock *shared*, then claim columns through these
+//! flags: any number of readers, or one writer, per column.  Structural
+//! changes (spawn, insert, remove, despawn) take the structure lock
+//! *exclusively*, so they never overlap a live borrow.
 
+use std::alloc::{self, Layout};
 use std::any::TypeId;
-use std::collections::HashMap;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Opaque per-column byte storage.
+use crate::component::TypeInfo;
+use crate::entity::Entity;
+
+/// Runtime read/write borrow flag (one per column).
 ///
-/// Not yet wired into [`crate::world::World`] — Phase 1 Step 1 prompt
-/// connects archetype storage to `World::spawn`/`despawn`.
-#[allow(dead_code)]
-pub(crate) struct Column {
-    pub item_size: usize,
-    pub data: Vec<u8>,
-}
+/// The high bit marks an exclusive borrow; the remaining bits count shared
+/// borrows.
+pub(crate) struct AtomicBorrow(AtomicUsize);
 
-#[allow(dead_code)]
-impl Column {
-    pub fn new(item_size: usize) -> Self {
-        Self {
-            item_size,
-            data: Vec::new(),
+impl AtomicBorrow {
+    const UNIQUE: usize = !(usize::MAX >> 1);
+
+    const fn new() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+
+    /// Take a shared borrow.  Fails if the column is exclusively borrowed.
+    pub fn borrow(&self) -> bool {
+        let prev = self.0.fetch_add(1, Ordering::Acquire);
+        if prev & Self::UNIQUE != 0 {
+            self.0.fetch_sub(1, Ordering::Release);
+            return false;
         }
-    }
-
-    pub fn push_raw(&mut self, bytes: &[u8]) {
-        assert_eq!(bytes.len(), self.item_size);
-        self.data.extend_from_slice(bytes);
-    }
-
-    pub fn len(&self) -> usize {
-        self.data.len().checked_div(self.item_size).unwrap_or(0)
-    }
-
-    /// Pointer to the start of `row`, after checking that `T` has the
-    /// column's item size, that `row` is in bounds and that the resulting
-    /// pointer is suitably aligned for `T` (the backing `Vec<u8>` only
-    /// guarantees 1-byte alignment).
-    fn row_ptr<T: 'static>(&self, row: usize) -> *const u8 {
-        assert_eq!(
-            std::mem::size_of::<T>(),
-            self.item_size,
-            "Column: type size does not match column item size"
-        );
-        assert!(row < self.len(), "Column: row {row} out of bounds");
-        let ptr = self.data.as_ptr().wrapping_add(row * self.item_size);
         assert!(
-            ptr.align_offset(std::mem::align_of::<T>()) == 0,
-            "Column: row {row} is not aligned for the requested type"
+            prev + 1 < Self::UNIQUE,
+            "nexus_ecs: too many shared borrows of one column"
         );
-        ptr
+        true
     }
 
-    /// # Safety
-    /// Caller must ensure `T` matches the type this column was created for
-    /// (size, bounds and alignment are checked; bit validity is not).
-    pub unsafe fn get<T: 'static>(&self, row: usize) -> &T {
-        &*(self.row_ptr::<T>(row) as *const T)
+    /// Take an exclusive borrow.  Fails if the column is borrowed at all.
+    pub fn borrow_mut(&self) -> bool {
+        self.0
+            .compare_exchange(0, Self::UNIQUE, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
     }
 
-    /// # Safety
-    /// Same constraint as [`Column::get`].
-    pub unsafe fn get_mut<T: 'static>(&mut self, row: usize) -> &mut T {
-        self.row_ptr::<T>(row);
-        &mut *(self.data.as_mut_ptr().add(row * self.item_size) as *mut T)
+    pub fn release(&self) {
+        let prev = self.0.fetch_sub(1, Ordering::Release);
+        debug_assert!(
+            prev & !Self::UNIQUE != 0,
+            "released an unheld shared borrow"
+        );
+    }
+
+    pub fn release_mut(&self) {
+        // fetch_and rather than store(0): a concurrent failed `borrow`
+        // may have bumped the count transiently and will undo it itself.
+        let prev = self.0.fetch_and(!Self::UNIQUE, Ordering::Release);
+        debug_assert!(
+            prev & Self::UNIQUE != 0,
+            "released an unheld exclusive borrow"
+        );
+    }
+
+    #[cfg(test)]
+    fn is_free(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 0
     }
 }
 
-/// One archetype: a table where each row is an entity and each column is a component.
+/// Type-erased, correctly aligned growable array of one component type.
 ///
-/// Not yet wired into [`crate::world::World`] — see [`Column`].
-#[allow(dead_code)]
-pub(crate) struct Archetype {
-    pub type_ids: Vec<TypeId>,
-    pub columns: HashMap<TypeId, Column>,
-    /// Entity IDs stored at each row for reverse lookup.
-    pub entities: Vec<crate::EntityId>,
+/// Owns its values: they are dropped when removed with
+/// [`Column::swap_remove_drop`] or when the column itself is dropped.
+pub struct Column {
+    info: TypeInfo,
+    ptr: NonNull<u8>,
+    len: usize,
+    cap: usize,
+    pub(crate) borrow: AtomicBorrow,
 }
 
-#[allow(dead_code)]
-impl Archetype {
-    pub fn new(type_ids: Vec<TypeId>, item_sizes: &[(TypeId, usize)]) -> Self {
-        let mut columns = HashMap::new();
-        for &(tid, size) in item_sizes {
-            columns.insert(tid, Column::new(size));
-        }
+// SAFETY: a column only ever stores values of one `Component` type, and
+// `Component: Send + Sync`.  Aliasing is governed by the world lock and the
+// column's borrow flag.
+unsafe impl Send for Column {}
+unsafe impl Sync for Column {}
+
+impl Column {
+    pub(crate) fn new(info: TypeInfo) -> Self {
+        let layout = info.layout();
+        let (ptr, cap) = if layout.size() == 0 {
+            // Zero-sized components never allocate; any aligned, non-null
+            // pointer is valid for them.
+            (Self::dangling(layout), usize::MAX)
+        } else {
+            (Self::dangling(layout), 0)
+        };
         Self {
-            type_ids,
-            columns,
+            info,
+            ptr,
+            len: 0,
+            cap,
+            borrow: AtomicBorrow::new(),
+        }
+    }
+
+    fn dangling(layout: Layout) -> NonNull<u8> {
+        // Aligned, non-null, never dereferenced for size > 0 until allocated.
+        NonNull::new(ptr::without_provenance_mut(layout.align())).expect("alignment is non-zero")
+    }
+
+    #[inline]
+    pub fn info(&self) -> TypeInfo {
+        self.info
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Base pointer of the array (valid for `len` items).
+    #[inline]
+    pub(crate) fn as_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    /// Pointer to `row`.  `row` may equal `len` (one past the end).
+    #[inline]
+    pub(crate) fn ptr_at(&self, row: usize) -> *mut u8 {
+        debug_assert!(row <= self.len);
+        // SAFETY: row <= len <= cap, so the offset stays within (or one past)
+        // the allocation; for ZSTs the offset is zero.
+        unsafe { self.ptr.as_ptr().add(row * self.info.layout().size()) }
+    }
+
+    fn array_layout(&self, cap: usize) -> Layout {
+        let item = self.info.layout();
+        let size = item
+            .size()
+            .checked_mul(cap)
+            .expect("nexus_ecs: column capacity overflow");
+        Layout::from_size_align(size, item.align()).expect("nexus_ecs: column layout overflow")
+    }
+
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        let needed = self
+            .len
+            .checked_add(additional)
+            .expect("nexus_ecs: column length overflow");
+        if needed <= self.cap {
+            return;
+        }
+        let new_cap = needed.max(self.cap.saturating_mul(2)).max(4);
+        let new_layout = self.array_layout(new_cap);
+        // SAFETY: size > 0 here (ZST columns have cap == usize::MAX), and
+        // the old layout, when cap > 0, is exactly what we allocated before.
+        let new_ptr = unsafe {
+            if self.cap == 0 {
+                alloc::alloc(new_layout)
+            } else {
+                alloc::realloc(
+                    self.ptr.as_ptr(),
+                    self.array_layout(self.cap),
+                    new_layout.size(),
+                )
+            }
+        };
+        self.ptr = NonNull::new(new_ptr).unwrap_or_else(|| alloc::handle_alloc_error(new_layout));
+        self.cap = new_cap;
+    }
+
+    /// Append the value at `src`, taking ownership of it.
+    ///
+    /// # Safety
+    /// `src` must point to a valid value of this column's type, which the
+    /// caller must not use or drop afterwards.
+    pub(crate) unsafe fn push(&mut self, src: *const u8) {
+        self.reserve(1);
+        ptr::copy_nonoverlapping(src, self.ptr_at(self.len), self.info.layout().size());
+        self.len += 1;
+    }
+
+    /// Move the last item into `row` (no-op if `row` is the last), shrinking
+    /// the column by one.  The value previously at `row` must already have
+    /// been moved out or dropped.
+    unsafe fn fill_hole(&mut self, row: usize) {
+        let last = self.len - 1;
+        if row != last {
+            ptr::copy_nonoverlapping(
+                self.ptr_at(last),
+                self.ptr_at(row),
+                self.info.layout().size(),
+            );
+        }
+        self.len = last;
+    }
+
+    /// Drop the value at `row` and swap the last value into its place.
+    pub(crate) fn swap_remove_drop(&mut self, row: usize) {
+        assert!(row < self.len, "Column: row {row} out of bounds");
+        // SAFETY: row is in bounds and initialised; it is filled right after.
+        unsafe {
+            self.info.drop_in_place(self.ptr_at(row));
+            self.fill_hole(row);
+        }
+    }
+
+    /// Move the value at `row` to the end of `dst` (same component type)
+    /// and swap the last value into its place.
+    pub(crate) fn swap_remove_into(&mut self, row: usize, dst: &mut Column) {
+        assert!(row < self.len, "Column: row {row} out of bounds");
+        assert_eq!(
+            self.info, dst.info,
+            "Column: moving between different types"
+        );
+        // SAFETY: row is in bounds; ownership moves to dst, then the hole is filled.
+        unsafe {
+            dst.push(self.ptr_at(row));
+            self.fill_hole(row);
+        }
+    }
+
+    /// Move the value at `row` out into `out` and swap the last value into
+    /// its place.
+    ///
+    /// # Safety
+    /// `out` must be valid for writes of this column's type; the caller
+    /// takes ownership of the written value.
+    pub(crate) unsafe fn swap_remove_take(&mut self, row: usize, out: *mut u8) {
+        assert!(row < self.len, "Column: row {row} out of bounds");
+        ptr::copy_nonoverlapping(self.ptr_at(row), out, self.info.layout().size());
+        self.fill_hole(row);
+    }
+
+    /// Drop the value at `row` and move the value at `src` into its place.
+    ///
+    /// # Safety
+    /// Same as [`Column::push`] for `src`.
+    pub(crate) unsafe fn replace(&mut self, row: usize, src: *const u8) {
+        assert!(row < self.len, "Column: row {row} out of bounds");
+        let dst = self.ptr_at(row);
+        self.info.drop_in_place(dst);
+        ptr::copy_nonoverlapping(src, dst, self.info.layout().size());
+    }
+
+    /// Typed shared access to `row` (bounds and type checked).
+    pub fn get<T: 'static>(&self, row: usize) -> &T {
+        assert_eq!(self.info.id(), TypeId::of::<T>(), "Column: wrong type");
+        assert!(row < self.len, "Column: row {row} out of bounds");
+        // SAFETY: the type matches, the row is initialised and the storage
+        // is aligned for T by construction.
+        unsafe { &*self.ptr_at(row).cast::<T>() }
+    }
+
+    /// Typed exclusive access to `row` (bounds and type checked).
+    pub fn get_mut<T: 'static>(&mut self, row: usize) -> &mut T {
+        assert_eq!(self.info.id(), TypeId::of::<T>(), "Column: wrong type");
+        assert!(row < self.len, "Column: row {row} out of bounds");
+        // SAFETY: as in `get`, plus `&mut self` guarantees exclusivity.
+        unsafe { &mut *self.ptr_at(row).cast::<T>() }
+    }
+}
+
+impl Drop for Column {
+    fn drop(&mut self) {
+        for row in 0..self.len {
+            // SAFETY: rows 0..len are initialised and dropped exactly once.
+            unsafe { self.info.drop_in_place(self.ptr_at(row)) };
+        }
+        if self.info.layout().size() != 0 && self.cap != 0 {
+            // SAFETY: allocated in `reserve` with exactly this layout.
+            unsafe { alloc::dealloc(self.ptr.as_ptr(), self.array_layout(self.cap)) };
+        }
+    }
+}
+
+/// One archetype: a table where each row is an entity and each column is a
+/// component type.  Columns are kept sorted by `TypeId`.
+pub struct Archetype {
+    types: Box<[TypeId]>,
+    columns: Box<[Column]>,
+    entities: Vec<Entity>,
+}
+
+impl Archetype {
+    /// Create an archetype for `infos`, which must be sorted and free of
+    /// duplicates.
+    pub(crate) fn new(infos: &[TypeInfo]) -> Self {
+        debug_assert!(infos.windows(2).all(|w| w[0] < w[1]));
+        Self {
+            types: infos.iter().map(TypeInfo::id).collect(),
+            columns: infos.iter().map(|&i| Column::new(i)).collect(),
             entities: Vec::new(),
         }
     }
 
-    pub fn row_count(&self) -> usize {
+    /// The component types of this archetype, sorted by `TypeId`.
+    #[inline]
+    pub fn types(&self) -> &[TypeId] {
+        &self.types
+    }
+
+    pub(crate) fn type_infos(&self) -> impl Iterator<Item = TypeInfo> + '_ {
+        self.columns.iter().map(Column::info)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
         self.entities.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entities.is_empty()
+    }
+
+    #[inline]
+    pub fn entities(&self) -> &[Entity] {
+        &self.entities
+    }
+
+    #[inline]
+    pub fn has(&self, id: TypeId) -> bool {
+        self.column_index(id).is_some()
+    }
+
+    #[inline]
+    fn column_index(&self, id: TypeId) -> Option<usize> {
+        self.types.binary_search(&id).ok()
+    }
+
+    #[inline]
+    pub fn column(&self, id: TypeId) -> Option<&Column> {
+        self.column_index(id).map(|i| &self.columns[i])
+    }
+
+    #[inline]
+    pub(crate) fn column_mut(&mut self, id: TypeId) -> Option<&mut Column> {
+        self.column_index(id).map(|i| &mut self.columns[i])
+    }
+
+    pub(crate) fn columns_mut(&mut self) -> &mut [Column] {
+        &mut self.columns
+    }
+
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.entities.reserve(additional);
+        for c in self.columns.iter_mut() {
+            c.reserve(additional);
+        }
+    }
+
+    /// Append `entity` as a new row; returns the row.  Its components must
+    /// be pushed onto every column before the archetype is next observed.
+    pub(crate) fn push_entity(&mut self, entity: Entity) -> usize {
+        self.entities.push(entity);
+        self.entities.len() - 1
+    }
+
+    /// Swap-remove the entity at `row` (component columns are handled by
+    /// the caller).  Returns the entity that moved into `row`, if any.
+    pub(crate) fn swap_remove_entity(&mut self, row: usize) -> Option<Entity> {
+        self.entities.swap_remove(row);
+        self.entities.get(row).copied()
+    }
+
+    /// Remove `row` entirely, dropping its components.  Returns the entity
+    /// that moved into `row`, if any.
+    pub(crate) fn remove_row(&mut self, row: usize) -> Option<Entity> {
+        for c in self.columns.iter_mut() {
+            c.swap_remove_drop(row);
+        }
+        self.swap_remove_entity(row)
+    }
+
+    /// Debug check that every column has exactly one value per entity.
+    pub(crate) fn assert_consistent(&self) {
+        for c in self.columns.iter() {
+            debug_assert_eq!(
+                c.len(),
+                self.entities.len(),
+                "nexus_ecs: column `{}` out of sync with its archetype",
+                c.info().name()
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_columns_free(&self) -> bool {
+        self.columns.iter().all(|c| c.borrow.is_free())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::EntityId;
+    use std::mem::ManuallyDrop;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    fn push<T: 'static + Send + Sync>(c: &mut Column, v: T) {
+        let v = ManuallyDrop::new(v);
+        unsafe { c.push((&*v as *const T).cast()) };
+    }
+
+    #[derive(Clone)]
+    struct Counted(Arc<AtomicUsize>);
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn column_push_and_get() {
-        let mut c = Column::new(1);
-        assert_eq!(c.len(), 0);
+        let mut c = Column::new(TypeInfo::of::<u8>());
+        assert!(c.is_empty());
         for b in [10u8, 20, 30] {
-            c.push_raw(&[b]);
+            push(&mut c, b);
         }
         assert_eq!(c.len(), 3);
-        unsafe {
-            assert_eq!(*c.get::<u8>(0), 10);
-            assert_eq!(*c.get::<u8>(2), 30);
-            *c.get_mut::<u8>(1) = 99;
-            assert_eq!(*c.get::<u8>(1), 99);
+        assert_eq!(*c.get::<u8>(0), 10);
+        assert_eq!(*c.get::<u8>(2), 30);
+        *c.get_mut::<u8>(1) = 99;
+        assert_eq!(*c.get::<u8>(1), 99);
+    }
+
+    #[test]
+    fn column_storage_is_aligned_for_type() {
+        #[repr(align(64))]
+        struct Big(#[allow(dead_code)] u8);
+        let mut c = Column::new(TypeInfo::of::<Big>());
+        for i in 0..20 {
+            push(&mut c, Big(i));
+            assert_eq!(c.ptr_at(i as usize) as usize % 64, 0);
         }
     }
 
     #[test]
-    fn column_multi_byte_items() {
-        let mut c = Column::new(3);
-        c.push_raw(&[1, 2, 3]);
-        c.push_raw(&[4, 5, 6]);
+    fn column_grows_and_keeps_values() {
+        let mut c = Column::new(TypeInfo::of::<u64>());
+        for i in 0..10_000u64 {
+            push(&mut c, i * 3);
+        }
+        assert!((0..10_000).all(|i| *c.get::<u64>(i) == i as u64 * 3));
+    }
+
+    #[test]
+    fn column_heap_values_survive_reallocation() {
+        let mut c = Column::new(TypeInfo::of::<String>());
+        for i in 0..1000 {
+            push(&mut c, format!("value-{i}"));
+        }
+        assert_eq!(c.get::<String>(0), "value-0");
+        assert_eq!(c.get::<String>(999), "value-999");
+    }
+
+    #[test]
+    fn column_zero_sized_type() {
+        struct Tag;
+        let mut c = Column::new(TypeInfo::of::<Tag>());
+        for _ in 0..100 {
+            push(&mut c, Tag);
+        }
+        assert_eq!(c.len(), 100);
+        c.swap_remove_drop(5);
+        assert_eq!(c.len(), 99);
+        let _: &Tag = c.get(98);
+    }
+
+    #[test]
+    fn column_swap_remove_drop_moves_last_and_drops_once() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut c = Column::new(TypeInfo::of::<(u32, Counted)>());
+        for i in 0..3 {
+            push(&mut c, (i, Counted(drops.clone())));
+        }
+        c.swap_remove_drop(0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert_eq!(c.len(), 2);
-        unsafe {
-            assert_eq!(*c.get::<[u8; 3]>(1), [4, 5, 6]);
-        }
+        assert_eq!(c.get::<(u32, Counted)>(0).0, 2);
+        assert_eq!(c.get::<(u32, Counted)>(1).0, 1);
+        drop(c);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            3,
+            "remaining values dropped with column"
+        );
     }
 
     #[test]
-    #[should_panic]
-    fn column_push_wrong_size_panics() {
-        let mut c = Column::new(4);
-        c.push_raw(&[1, 2]);
+    fn column_swap_remove_into_moves_without_dropping() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let info = TypeInfo::of::<Counted>();
+        let (mut a, mut b) = (Column::new(info), Column::new(info));
+        push(&mut a, Counted(drops.clone()));
+        push(&mut a, Counted(drops.clone()));
+        a.swap_remove_into(0, &mut b);
+        assert_eq!((a.len(), b.len()), (1, 1));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(a);
+        drop(b);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn column_take_and_replace() {
+        let mut c = Column::new(TypeInfo::of::<String>());
+        push(&mut c, "a".to_string());
+        push(&mut c, "b".to_string());
+        let new = ManuallyDrop::new("B".to_string());
+        unsafe { c.replace(1, (&*new as *const String).cast()) };
+        assert_eq!(c.get::<String>(1), "B");
+        let mut out = std::mem::MaybeUninit::<String>::uninit();
+        unsafe { c.swap_remove_take(0, out.as_mut_ptr().cast()) };
+        assert_eq!(unsafe { out.assume_init() }, "a");
+        assert_eq!(c.get::<String>(0), "B");
     }
 
     #[test]
     #[should_panic(expected = "out of bounds")]
     fn column_get_out_of_bounds_panics() {
-        let mut c = Column::new(1);
-        c.push_raw(&[1]);
-        unsafe {
-            let _ = c.get::<u8>(1);
+        let mut c = Column::new(TypeInfo::of::<u8>());
+        push(&mut c, 1u8);
+        let _ = c.get::<u8>(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "wrong type")]
+    fn column_get_wrong_type_panics() {
+        let mut c = Column::new(TypeInfo::of::<u8>());
+        push(&mut c, 1u8);
+        let _ = c.get::<i8>(0);
+    }
+
+    #[test]
+    fn borrow_flags_allow_many_readers_or_one_writer() {
+        let b = AtomicBorrow::new();
+        assert!(b.borrow());
+        assert!(b.borrow());
+        assert!(!b.borrow_mut(), "writer must wait for readers");
+        b.release();
+        b.release();
+        assert!(b.borrow_mut());
+        assert!(!b.borrow(), "reader must not see a writer's column");
+        assert!(!b.borrow_mut());
+        b.release_mut();
+        assert!(b.is_free());
+        assert!(b.borrow());
+        b.release();
+    }
+
+    #[test]
+    fn archetype_columns_are_sorted_and_found() {
+        let mut infos = vec![
+            TypeInfo::of::<u32>(),
+            TypeInfo::of::<u8>(),
+            TypeInfo::of::<f64>(),
+        ];
+        infos.sort();
+        let a = Archetype::new(&infos);
+        assert!(a.types().windows(2).all(|w| w[0] < w[1]));
+        assert!(a.has(TypeId::of::<u8>()) && a.has(TypeId::of::<f64>()));
+        assert!(!a.has(TypeId::of::<i64>()));
+        assert_eq!(
+            a.column(TypeId::of::<u32>())
+                .unwrap()
+                .info()
+                .layout()
+                .size(),
+            4
+        );
+        assert!(a.is_empty());
+    }
+
+    #[test]
+    fn archetype_remove_row_reports_moved_entity() {
+        let mut infos = vec![TypeInfo::of::<u32>()];
+        infos.sort();
+        let mut a = Archetype::new(&infos);
+        for i in 0..3u32 {
+            a.push_entity(Entity::from_bits(i as u64));
+            push(a.column_mut(TypeId::of::<u32>()).unwrap(), i * 10);
         }
-    }
-
-    #[test]
-    #[should_panic(expected = "type size")]
-    fn column_get_wrong_type_size_panics() {
-        let mut c = Column::new(1);
-        c.push_raw(&[1]);
-        unsafe {
-            let _ = c.get::<u32>(0);
-        }
-    }
-
-    #[test]
-    fn zero_sized_column_has_len_zero() {
-        let c = Column::new(0);
-        assert_eq!(c.len(), 0);
-    }
-
-    #[test]
-    fn archetype_new_creates_columns() {
-        let ids = [(TypeId::of::<u32>(), 4), (TypeId::of::<u8>(), 1)];
-        let a = Archetype::new(ids.iter().map(|&(t, _)| t).collect(), &ids);
-        assert_eq!(a.type_ids.len(), 2);
-        assert_eq!(a.columns.len(), 2);
-        assert_eq!(a.columns[&TypeId::of::<u32>()].item_size, 4);
-        assert_eq!(a.columns[&TypeId::of::<u8>()].item_size, 1);
-        assert_eq!(a.row_count(), 0);
-    }
-
-    #[test]
-    fn archetype_row_count_tracks_entities() {
-        let mut a = Archetype::new(vec![], &[]);
-        a.entities.push(EntityId::from_bits(1));
-        a.entities.push(EntityId::from_bits(2));
-        assert_eq!(a.row_count(), 2);
+        assert_eq!(a.remove_row(0), Some(Entity::from_bits(2)));
+        assert_eq!(a.entities(), &[Entity::from_bits(2), Entity::from_bits(1)]);
+        assert_eq!(*a.column(TypeId::of::<u32>()).unwrap().get::<u32>(0), 20);
+        assert_eq!(a.remove_row(1), None, "removing the last row moves nothing");
+        a.assert_consistent();
     }
 }
