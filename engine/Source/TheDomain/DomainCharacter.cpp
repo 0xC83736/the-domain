@@ -33,22 +33,34 @@ ADomainCharacter::ADomainCharacter()
     FollowCamera->SetupAttachment(CameraBoom, USpringArmComponent::SocketName);
     FollowCamera->bUsePawnControlRotation = false;
 
-    // No spring arm: attached straight to the capsule at eye height, so it
-    // can't clip through geometry the way a third-person boom can.
-    FirstPersonCamera = CreateDefaultSubobject<UCameraComponent>(TEXT("FirstPersonCamera"));
-    FirstPersonCamera->SetupAttachment(GetCapsuleComponent());
-    FirstPersonCamera->SetRelativeLocation(FVector(0.0f, 0.0f, BaseEyeHeight));
-    FirstPersonCamera->bUsePawnControlRotation = true;
-    FirstPersonCamera->SetActive(false);
+    // Full-body mannequin, standard UE placement: feet at the capsule bottom
+    // (capsule half-height 96), facing +X.
+    GetMesh()->SetRelativeLocationAndRotation(FVector(0.0f, 0.0f, -96.0f), FRotator(0.0f, -90.0f, 0.0f));
 
-    // Owner-only arms mesh: other clients never see it (SetOnlyOwnerSee),
-    // and it has no bearing on the owner's own body mesh visibility, which
-    // is handled separately by GetMesh()->SetOwnerNoSee in ToggleCameraView.
+    // UE 5.6+ first-person setup (mirrors Epic's First Person template): a
+    // second copy of the body mesh, attached to the body and driven by a
+    // copy-pose anim BP, rendered with FirstPersonPrimitiveType::FirstPerson
+    // so it uses the camera's first-person FOV/scale and never clips into
+    // walls. Only the owner sees it, and only while in first person.
     FirstPersonMesh = CreateDefaultSubobject<USkeletalMeshComponent>(TEXT("FirstPersonMesh"));
-    FirstPersonMesh->SetupAttachment(FirstPersonCamera);
+    FirstPersonMesh->SetupAttachment(GetMesh());
     FirstPersonMesh->SetOnlyOwnerSee(true);
+    FirstPersonMesh->FirstPersonPrimitiveType = EFirstPersonPrimitiveType::FirstPerson;
+    FirstPersonMesh->SetCollisionProfileName(FName("NoCollision"));
     FirstPersonMesh->SetCastShadow(false);
     FirstPersonMesh->SetVisibility(false);
+
+    // Rides the first-person mesh's head bone so the view follows the body's
+    // animation; transform and FOV values match Epic's template.
+    FirstPersonCamera = CreateDefaultSubobject<UCameraComponent>(TEXT("FirstPersonCamera"));
+    FirstPersonCamera->SetupAttachment(FirstPersonMesh, FName("head"));
+    FirstPersonCamera->SetRelativeLocationAndRotation(FVector(-2.8f, 5.89f, 0.0f), FRotator(0.0f, 90.0f, -90.0f));
+    FirstPersonCamera->bUsePawnControlRotation = true;
+    FirstPersonCamera->bEnableFirstPersonFieldOfView = true;
+    FirstPersonCamera->bEnableFirstPersonScale = true;
+    FirstPersonCamera->FirstPersonFieldOfView = 70.0f;
+    FirstPersonCamera->FirstPersonScale = 0.6f;
+    FirstPersonCamera->SetActive(false);
 }
 
 void ADomainCharacter::NotifyControllerChanged()
@@ -133,8 +145,11 @@ void ADomainCharacter::ToggleCameraView()
     FirstPersonCamera->SetActive(bIsFirstPerson);
     FirstPersonMesh->SetVisibility(bIsFirstPerson, true);
 
-    // Hide the body from the owning client's own camera in first person so
-    // it doesn't clip into view; other clients (in multiplayer) still see it.
+    // First person: the body becomes the world-space representation — hidden
+    // from its owner's view but still seen by other players and still casting
+    // the owner's shadow. Third person: a normal mesh the owner sees.
+    GetMesh()->SetFirstPersonPrimitiveType(bIsFirstPerson ? EFirstPersonPrimitiveType::WorldSpaceRepresentation
+                                                          : EFirstPersonPrimitiveType::None);
     GetMesh()->SetOwnerNoSee(bIsFirstPerson);
 
     // Third person: body turns to face its movement direction. First person:

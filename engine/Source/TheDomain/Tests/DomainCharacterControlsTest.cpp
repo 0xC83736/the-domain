@@ -14,6 +14,7 @@
 #if WITH_DEV_AUTOMATION_TESTS && WITH_EDITOR
 
 #include "Camera/CameraComponent.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "../DomainCharacter.h"
 #include "Editor.h"
 #include "Engine/World.h"
@@ -306,6 +307,30 @@ bool FDomainPlayerControlsTest::RunTest(const FString& Parameters)
                 T->TestEqual(FString::Printf(TEXT("C -> %s: FirstPersonCamera active"), Mode), FirstPerson->IsActive(), bExpectFirstPerson);
                 T->TestEqual(FString::Printf(TEXT("C -> %s: FollowCamera active"), Mode), Follow->IsActive(), !bExpectFirstPerson);
                 T->TestEqual(FString::Printf(TEXT("C -> %s: body follows view yaw"), Mode), Char->bUseControllerRotationYaw, bExpectFirstPerson);
+            }
+
+            // Meshes: body visible to the owner only in third person, the
+            // first-person copy only in first person; both have a mesh assigned.
+            USkeletalMeshComponent* Body = Char->GetMesh();
+            USkeletalMeshComponent* FPMesh = nullptr;
+            TInlineComponentArray<USkeletalMeshComponent*> Meshes(Char);
+            for (USkeletalMeshComponent* M : Meshes)
+            {
+                if (M->GetName() == TEXT("FirstPersonMesh"))
+                {
+                    FPMesh = M;
+                }
+            }
+            const TCHAR* Mode = bExpectFirstPerson ? TEXT("first person") : TEXT("third person");
+            if (T->TestNotNull(TEXT("FirstPersonMesh"), FPMesh))
+            {
+                T->TestNotNull(TEXT("Body has a skeletal mesh"), Body->GetSkeletalMeshAsset());
+                T->TestNotNull(TEXT("FirstPersonMesh has a skeletal mesh"), FPMesh->GetSkeletalMeshAsset());
+                T->TestNotNull(TEXT("Body has an anim instance"), Body->GetAnimInstance());
+                T->TestNotNull(TEXT("FirstPersonMesh has an anim instance"), FPMesh->GetAnimInstance());
+                T->TestTrue(TEXT("FirstPersonMesh has a head socket for the camera"), FPMesh->DoesSocketExist(TEXT("head")));
+                T->TestEqual(FString::Printf(TEXT("%s: owner sees body"), Mode), !Body->bOwnerNoSee, !bExpectFirstPerson);
+                T->TestEqual(FString::Printf(TEXT("%s: first-person mesh visible"), Mode), FPMesh->IsVisible(), bExpectFirstPerson);
             }
             return true;
         });

@@ -30,19 +30,14 @@ struct FInputActionValue;
  *      directly) and assign DefaultMappingContext/MoveAction/LookAction/
  *      JumpAction/ToggleCameraAction to the assets created above.
  *
- * Body/arms setup (skeletal mesh assets, also can't be authored from
- * source):
- *   1. Content Browser -> Add -> Add Feature or Content Pack -> "Third
- *      Person" gives a full-body mannequin mesh + animation blueprint;
- *      "First Person" gives a dedicated arms-only mesh + animation
- *      blueprint sized for a camera-attached view.
- *   2. On the Character Blueprint: set the inherited Mesh component
- *      (the body, already hidden from the owner's own camera in first
- *      person via SetOwnerNoSee) to the Third Person mesh + anim
- *      blueprint.
- *   3. Set the FirstPersonMesh component to the First Person arms mesh +
- *      its anim blueprint, then adjust its relative transform in the
- *      viewport until the hands line up with FirstPersonCamera.
+ * Body/first-person meshes are assigned on the /Game/player Blueprint,
+ * using Epic's mannequin (copied from the engine's template packs):
+ *   - Mesh (body): /Game/Characters/Mannequins/Meshes/SKM_Manny_Simple
+ *     with ABP_Unarmed (locomotion + jump).
+ *   - FirstPersonMesh: the same SKM_Manny_Simple with
+ *     /Game/FirstPerson/Anims/ABP_FP_Copy, which copies the body's pose
+ *     and warps it for the first-person view. FirstPersonCamera sits on
+ *     its "head" socket, so any replacement mesh needs that socket.
  */
 UCLASS(Blueprintable)
 class THEDOMAIN_API ADomainCharacter : public ACharacter
@@ -69,15 +64,14 @@ protected:
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Camera")
     TObjectPtr<UCameraComponent> FollowCamera;
 
-    /** Attached directly to the capsule at eye height — no spring arm, so it can't clip through walls. */
+    /** On FirstPersonMesh's "head" socket; uses first-person FOV/scale so the view model doesn't clip walls. */
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Camera")
     TObjectPtr<UCameraComponent> FirstPersonCamera;
 
     /**
-     * Arms-only mesh attached to FirstPersonCamera, visible only to the
-     * owning client (SetOnlyOwnerSee) so other players never see it
-     * floating in front of the camera. Assign a dedicated first-person
-     * arms mesh/anim blueprint in the editor — see class comment.
+     * Owner-only first-person copy of the body (FirstPersonPrimitiveType::
+     * FirstPerson), attached to the body mesh and shown only in first
+     * person. Other players see the regular body instead. See class comment.
      */
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Camera")
     TObjectPtr<USkeletalMeshComponent> FirstPersonMesh;
