@@ -32,6 +32,8 @@ inside it.
 """
 
 import math
+import os
+import shutil
 
 import unreal
 
@@ -40,6 +42,11 @@ LOG = lambda msg: unreal.log("CONCOURSE " + str(msg))
 MAP_PATH = "/Game/Maps/L_Concourse"
 MAT_DIR = "/Game/Concourse/Materials"
 M = 100.0  # cm per metre
+
+# Dusk lighting.
+SUN_PITCH = 7.0       # degrees above the horizon
+SUN_LUX = 4.0
+EXPOSURE_EV100 = 2.0  # pinned exposure; lower is brighter
 
 eal = unreal.EditorAssetLibrary
 mel = unreal.MaterialEditingLibrary
@@ -198,27 +205,43 @@ def build():
     # Fresh World Partition map (realms are World Partition levels).
     if eal.does_asset_exist(MAP_PATH):
         eal.delete_asset(MAP_PATH)
-    for d in ("/Game/__ExternalActors__/Maps/L_Concourse", "/Game/__ExternalObjects__/Maps/L_Concourse"):
-        if eal.does_directory_exist(d):
-            eal.delete_directory(d)
+    # Deleting the map normally takes its external actor files with it, but
+    # the asset registry can still list them, so sweep the folders on disk.
+    content = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_content_dir())
+    for d in ("__ExternalActors__/Maps/L_Concourse", "__ExternalObjects__/Maps/L_Concourse"):
+        shutil.rmtree(os.path.join(content, d), ignore_errors=True)
     if not level_editor.new_level(MAP_PATH, True):
         raise RuntimeError("could not create " + MAP_PATH)
     LOG("created " + MAP_PATH)
 
     # --- Sky and light: dusk, so the neon reads -----------------------------
-    sun = actors.spawn_actor_from_class(unreal.DirectionalLight, unreal.Vector(0, 0, 3000), rot(yaw=-40, pitch=-22))
+    # A low sun behind the skyline, and exposure pinned so the engine does not
+    # brighten the dusk back up to daylight.
+    sun = actors.spawn_actor_from_class(unreal.DirectionalLight, unreal.Vector(0, 0, 3000), rot(yaw=-150, pitch=-SUN_PITCH))
     sun.light_component.set_editor_property("atmosphere_sun_light", True)
-    sun.light_component.set_intensity(6.0)
+    sun.light_component.set_intensity(SUN_LUX)
+    sun.light_component.set_light_color(unreal.LinearColor(1.0, 0.62, 0.42, 1.0))
     finish(sun, "Sun", "Lighting")
     finish(actors.spawn_actor_from_class(unreal.SkyAtmosphere, unreal.Vector(0, 0, 0)), "SkyAtmosphere", "Lighting")
     sky = actors.spawn_actor_from_class(unreal.SkyLight, unreal.Vector(0, 0, 3000))
     sky.light_component.set_editor_property("real_time_capture", True)
     sky.light_component.set_mobility(unreal.ComponentMobility.MOVABLE)
+    sky.light_component.set_intensity(2.0)
     finish(sky, "SkyLight", "Lighting")
     fog = actors.spawn_actor_from_class(unreal.ExponentialHeightFog, unreal.Vector(0, 0, 0))
-    fog.component.set_editor_property("fog_density", 0.03)
+    fog.component.set_editor_property("fog_density", 0.02)
+    fog.component.set_editor_property("fog_inscattering_luminance", unreal.LinearColor(0.10, 0.12, 0.25, 1.0))
     fog.component.set_editor_property("enable_volumetric_fog", True)
     finish(fog, "HeightFog", "Lighting")
+    ppv = actors.spawn_actor_from_class(unreal.PostProcessVolume, unreal.Vector(0, 0, 0))
+    ppv.set_editor_property("unbound", True)
+    pp = ppv.get_editor_property("settings")
+    for prop, value in (("auto_exposure_min_brightness", EXPOSURE_EV100), ("auto_exposure_max_brightness", EXPOSURE_EV100),
+                        ("bloom_intensity", 1.2)):
+        pp.set_editor_property("override_" + prop, True)
+        pp.set_editor_property(prop, value)
+    ppv.set_editor_property("settings", pp)
+    finish(ppv, "PostProcess_Dusk", "Lighting")
 
     # --- Ground, with a hole for the sunken Creator Plot -------------------
     G = 150.0                          # ground half-size
