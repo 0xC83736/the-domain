@@ -12,6 +12,8 @@ engine/Intermediate/
 engine/Saved/
 engine/.vs/
 engine/*.sln
+engine/*.slnx
+engine/.mcp.json
 engine/*.xcworkspace
 engine/*.xcodeproj
 plugins/*/Binaries/
