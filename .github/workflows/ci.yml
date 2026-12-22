@@ -44,34 +44,16 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
 
-      - name: Install critcmp
-        run: cargo install critcmp --locked
-
-      # Only nexus_ecs has real benchmarks today; the other Phase 1 stub
-      # crates carry a criterion dev-dependency but no [[bench]] target, so
-      # `--workspace` would try (and fail) to bench their plain lib via the
-      # default libtest harness. Target the known bench explicitly instead —
-      # this also keeps the baseline step working against the base branch's
-      # Cargo.toml, whatever state it's in.
-      - name: Bench baseline (target branch)
-        run: |
-          git checkout ${{ github.base_ref }}
-          cargo bench -p nexus_ecs --bench ecs_bench -- --save-baseline base
-
-      - name: Bench PR
-        run: |
-          git checkout ${{ github.head_ref }}
-          cargo bench -p nexus_ecs --bench ecs_bench -- --save-baseline pr
-
-      # critcmp's own `--threshold` flag only hides small diffs from its
-      # printed table — it is not a pass/fail gate, and critcmp exits
-      # non-zero whenever nothing is left to show after filtering, i.e.
-      # exactly when there is *no* regression. Do the actual check in
-      # tools/ci/bench_regression_gate.py instead.
-      - name: Compare — fail if >10% regression
-        run: |
-          critcmp base pr
-          python3 tools/ci/bench_regression_gate.py base pr --threshold 10
+      # Shared runners drift by tens of percent over a job, so a single
+      # base-then-PR run compared on means failed PRs at random (identical
+      # code measured +38%). bench_rounds.sh builds both sides first, then
+      # benchmarks them interleaved (base1, pr1, base2, pr2, ...), and the
+      # gate compares medians: a benchmark fails only if it's >10% slower
+      # AND slower in every round. Only nexus_ecs has [[bench]] targets
+      # today, so it's targeted explicitly. The PR side is the checked-out
+      # merge commit, i.e. what would actually land on the base branch.
+      - name: Benchmark base vs PR (interleaved) — fail on consistent >10% regression
+        run: bash tools/ci/bench_rounds.sh origin/${{ github.base_ref }} 4 10
 
   # ─── Asset validation ──────────────────────────────────────────────────────
   asset-validation:
