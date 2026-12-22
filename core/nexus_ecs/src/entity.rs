@@ -48,12 +48,33 @@ impl EntityId {
 /// world's generation table on every access.
 pub type Entity = EntityId;
 
-/// Per-index bookkeeping in the generation table.
+/// Where a live entity's components are stored: archetype index and row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EntityLocation {
+    pub archetype: u32,
+    pub row: u32,
+}
+
+impl EntityLocation {
+    /// Marks a dead slot.  No archetype ever gets this index.
+    const DEAD: u32 = u32::MAX;
+}
+
+/// Per-index bookkeeping in the generation table: 12 bytes, so the table of
+/// a million entities stays cache-friendly.  Liveness is encoded in the
+/// location (`archetype == DEAD`) rather than a separate flag.
 #[derive(Clone, Copy)]
 struct Slot {
     /// Generation of the entity currently (or next) occupying this index.
     generation: u32,
-    alive: bool,
+    location: EntityLocation,
+}
+
+impl Slot {
+    #[inline]
+    fn is_alive(&self) -> bool {
+        self.location.archetype != EntityLocation::DEAD
+    }
 }
 
 /// Entity allocator and generation table.  Used internally by
@@ -84,12 +105,20 @@ impl EntityAllocator {
 
     /// Allocate a fresh entity, reusing a freed index (with a newer
     /// generation) when one is available.
+    #[cfg(test)]
     pub fn allocate(&mut self) -> EntityId {
+        self.allocate_at(EntityLocation::default())
+    }
+
+    /// Allocate a fresh entity stored at `location`.
+    #[inline]
+    pub fn allocate_at(&mut self, location: EntityLocation) -> EntityId {
+        debug_assert_ne!(location.archetype, EntityLocation::DEAD);
+        self.alive += 1;
         if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
-            debug_assert!(!slot.alive);
-            slot.alive = true;
-            self.alive += 1;
+            debug_assert!(!slot.is_alive());
+            slot.location = location;
             EntityId::new(index, slot.generation)
         } else {
             let index = u32::try_from(self.slots.len())
@@ -98,33 +127,56 @@ impl EntityAllocator {
                 .expect("nexus_ecs: entity index space exhausted");
             self.slots.push(Slot {
                 generation: 0,
-                alive: true,
+                location,
             });
-            self.alive += 1;
             EntityId::new(index, 0)
         }
     }
 
     /// Free a live entity.  Returns `false` (and does nothing) if the handle
     /// is stale, already freed, or was never allocated.
+    #[cfg(test)]
     pub fn free(&mut self, entity: EntityId) -> bool {
-        if !self.is_alive(entity) {
-            return false;
+        self.free_with_location(entity).is_some()
+    }
+
+    /// Free a live entity, returning where it was stored, or `None` (doing
+    /// nothing) if the handle is stale, already freed, or never allocated.
+    #[inline]
+    pub fn free_with_location(&mut self, entity: EntityId) -> Option<EntityLocation> {
+        let slot = self.slots.get_mut(entity.index() as usize)?;
+        if !slot.is_alive() || slot.generation != entity.generation() {
+            return None;
         }
-        let slot = &mut self.slots[entity.index() as usize];
-        slot.alive = false;
+        let location = slot.location;
+        slot.location.archetype = EntityLocation::DEAD;
         // bump generation so old handles are dead
         slot.generation = slot.generation.wrapping_add(1);
         self.free.push(entity.index());
         self.alive -= 1;
-        true
+        Some(location)
     }
 
     #[inline]
     pub fn is_alive(&self, entity: EntityId) -> bool {
+        self.location(entity).is_some()
+    }
+
+    /// Storage location of a live entity, or `None` for stale/unknown handles.
+    #[inline]
+    pub fn location(&self, entity: EntityId) -> Option<EntityLocation> {
         self.slots
             .get(entity.index() as usize)
-            .is_some_and(|s| s.alive && s.generation == entity.generation())
+            .filter(|s| s.is_alive() && s.generation == entity.generation())
+            .map(|s| s.location)
+    }
+
+    /// Record where the live entity at `index` is stored.
+    #[inline]
+    pub fn set_location(&mut self, index: u32, location: EntityLocation) {
+        let slot = &mut self.slots[index as usize];
+        debug_assert!(slot.is_alive());
+        slot.location = location;
     }
 
     /// Number of live entities.
