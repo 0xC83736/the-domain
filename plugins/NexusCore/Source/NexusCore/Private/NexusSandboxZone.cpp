@@ -7,6 +7,7 @@
 #include "GameFramework/PlayerController.h"
 #include "InputCoreTypes.h"
 #include "Materials/MaterialInterface.h"
+#include "NexusZoneRegistry.h"
 #include "ProceduralMeshComponent.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogNexusSandboxZone, Log, All);
@@ -175,6 +176,14 @@ void ANexusSandboxZone::RemeshChunks(const FIntVector& Min, const FIntVector& Ma
 
 void ANexusSandboxZone::ApplySphereEdit(FVector WorldLocation, float Radius, bool bAdd)
 {
+    // ADR-003: voxel edits are only legal inside a sandbox zone volume.
+    if (const UNexusZoneRegistry* Registry = UNexusZoneRegistry::Get(this))
+    {
+        if (!Registry->IsBuildingAllowedAt(WorldLocation))
+        {
+            return;
+        }
+    }
     if (!Zone.IsValid())
     {
         RebuildZone();
