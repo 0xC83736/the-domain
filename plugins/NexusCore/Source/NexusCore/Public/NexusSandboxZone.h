@@ -76,6 +76,8 @@ public:
      * Adds (bAdd = true) or removes a sphere of material at a world-space
      * location and re-meshes only the affected chunks. Radius is in world
      * units (non-uniform actor scale uses its largest axis).
+     * During play the edit is ignored unless UNexusZoneRegistry allows
+     * building at WorldLocation (a Sandbox zone volume, or a level with none).
      */
     UFUNCTION(BlueprintCallable, Category = "Nexus|Sandbox Zone")
     void ApplySphereEdit(FVector WorldLocation, float Radius, bool bAdd);
