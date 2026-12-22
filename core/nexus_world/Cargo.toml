@@ -1,6 +1,6 @@
 [package]
 name        = "nexus_world"
-description = "The Domain — nexus_world subsystem (Phase 1 stub)"
+description = "The Domain — sandbox-zone voxel terrain (SVO + marching cubes)"
 version.workspace    = true
 edition.workspace    = true
 authors.workspace    = true
@@ -8,18 +8,13 @@ license.workspace    = true
 repository.workspace = true
 
 [lib]
+# staticlib: linked into the NexusCore UE plugin (see NexusCore.Build.cs).
 crate-type = ["rlib", "staticlib"]
 bench      = false
 
+# Deliberately dependency-light. In particular nexus_world must NOT depend
+# on nexus_ecs: both crates are linked into UE as separate staticlibs, and
+# pulling nexus_ecs in here would re-export its #[no_mangle] nexus_world_*
+# symbols from this library too (duplicate-symbol risk at link time).
 [dependencies]
-nexus_ecs    = { path = "../nexus_ecs" }
-glam.workspace       = true
-parking_lot.workspace = true
-tokio.workspace      = true
-tracing.workspace    = true
 thiserror.workspace  = true
-anyhow.workspace     = true
-
-[dev-dependencies]
-criterion.workspace  = true
-tokio = { version = "1", features = ["full", "test-util"] }

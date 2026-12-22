@@ -1,11 +1,25 @@
 //! # nexus_world
 //!
-//! Phase 1 stub — implementation driven by Phase 1 engineering prompts.
-//! Public API surfaces are defined here so dependent crates can compile
-//! and CI can verify the workspace builds clean before any implementation
-//! is written.
+//! Sandbox-zone voxel terrain (ADR-003): the editable half of the hybrid
+//! world model. A [`Zone`] stores signed density in a sparse voxel octree
+//! ([`Octree`]), is filled with procedural terrain, supports additive /
+//! subtractive sphere edits, and is meshed per chunk with marching cubes
+//! ([`ChunkMesh`]).
+//!
+//! The C ABI used by the NexusCore UE plugin lives in [`ffi`].
+//!
+//! Module map:
+//! - [`octree`]: SVO storage (uniform / branch / dense-brick nodes).
+//! - [`zone`]: zone bounds, terrain fill, edits, chunk addressing.
+//! - [`mesher`]: marching cubes with a generated, watertight case table.
+//! - [`noise`]: small deterministic value-noise fBm for terrain.
 
-#![allow(dead_code, unused_variables)]
+pub mod ffi;
+pub mod mesher;
+pub mod noise;
+pub mod octree;
+pub mod zone;
 
-/// Placeholder to ensure crate compiles in workspace.
-pub fn stub() {}
+pub use mesher::ChunkMesh;
+pub use octree::Octree;
+pub use zone::{ChunkRange, EditMode, Zone, ZoneConfig, ZoneError, CHUNK_SIZE};
