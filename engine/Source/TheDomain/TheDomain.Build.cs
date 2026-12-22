@@ -11,5 +11,11 @@ public class TheDomain : ModuleRules
             "NexusCore",
             "EnhancedInput",
         });
+
+        // Automation tests (Tests/) drive PIE through UnrealEd's latent commands.
+        if (Target.bBuildEditor)
+        {
+            PrivateDependencyModuleNames.Add("UnrealEd");
+        }
     }
 }

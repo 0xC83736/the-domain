@@ -1,25 +1,48 @@
 {
-    "FileVersion": 3,
-    "EngineAssociation": "5.8",
-    "Category": "",
-    "Description": "The Domain — Oasis-scale open world sandbox",
-    "Modules": [
-        {
-            "Name": "TheDomain",
-            "Type": "Runtime",
-            "LoadingPhase": "Default",
-            "AdditionalDependencies": [
-                "Engine",
-                "NexusCore"
-            ]
-        }
-    ],
-    "Plugins": [
-        { "Name": "NexusCore",     "Enabled": true },
-        { "Name": "DLSS",          "Enabled": true, "Optional": true },
-        { "Name": "FSR3",          "Enabled": true, "Optional": true }
-    ],
-    "AdditionalPluginDirectories": [
-        "../plugins"
-    ]
+	"FileVersion": 3,
+	"EngineAssociation": "5.8",
+	"Category": "",
+	"Description": "The Domain — Oasis-scale open world sandbox",
+	"Modules": [
+		{
+			"Name": "TheDomain",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"AdditionalDependencies": [
+				"Engine",
+				"NexusCore"
+			]
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "NexusCore",
+			"Enabled": true
+		},
+		{
+			"Name": "DLSS",
+			"Enabled": true,
+			"Optional": true
+		},
+		{
+			"Name": "FSR3",
+			"Enabled": true,
+			"Optional": true
+		},
+		{
+			"Name": "MCPClientToolset",
+			"Enabled": true
+		},
+		{
+			"Name": "ModelContextProtocol",
+			"Enabled": true
+		},
+		{
+			"Name": "AndroidFileServer",
+			"Enabled": false
+		}
+	],
+	"AdditionalPluginDirectories": [
+		"../plugins"
+	]
 }
