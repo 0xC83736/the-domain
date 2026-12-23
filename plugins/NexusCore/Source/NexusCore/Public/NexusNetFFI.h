@@ -9,7 +9,9 @@
  * Poll-style: create a client from a connect ticket, call
  * nexus_net_poll_events once per tick (it exchanges packets and hands back
  * what happened), and send every request through nexus_net_send_request as
- * bytes from a request encoder (nexus_net_encode_*).
+ * bytes from a request encoder (nexus_net_encode_*). Report the player's
+ * movement with nexus_net_send_move every frame or so, and read the other
+ * players near them with nexus_net_remote_players (ADR-010).
  *
  * Ownership: nexus_net_client_connect -> owned client, release with
  * nexus_net_client_destroy. Every function is null-safe. A client has no
@@ -36,6 +38,14 @@ extern "C"
         NEXUS_NET_EVENT_CLAIM_RESULT = 3,
         NEXUS_NET_EVENT_CELL_CLAIMED = 4,
         NEXUS_NET_EVENT_REFUSED = 5,
+        /** The server rejected a move: put the character at pos. */
+        NEXUS_NET_EVENT_CORRECTED = 6,
+    };
+
+    enum : uint32_t
+    {
+        /** NexusNetMove::flags: in the air (jumping or falling). */
+        NEXUS_NET_MOVE_AIRBORNE = 1,
     };
 
     enum : uint32_t
@@ -58,10 +68,32 @@ extern "C"
         /** CLAIM_RESULT: a NEXUS_NET_CLAIM_* value. */
         uint32_t code;
         int32_t cell[3];
+        /** CORRECTED: where the character should be (world cm). */
+        float pos[3];
         /** CONNECTED: this player. CLAIM_RESULT and CELL_CLAIMED: the cell's owner. */
         uint64_t player;
         /** UTF-8, NUL-terminated. CONNECTED: realm. DISCONNECTED, REFUSED: reason. CELL_CLAIMED: zone. */
         char text[NEXUS_NET_TEXT_BYTES];
+    };
+
+    /** A character's movement. */
+    struct NexusNetMove
+    {
+        /** World position, cm. */
+        float pos[3];
+        /** Velocity, cm/s. */
+        float vel[3];
+        /** Facing, degrees. */
+        float yaw;
+        /** NEXUS_NET_MOVE_* bits. */
+        uint32_t flags;
+    };
+
+    /** Another player near this one, where to show them now. */
+    struct NexusNetRemotePlayer
+    {
+        uint64_t player;
+        NexusNetMove state;
     };
 
     /** DEVELOPMENT ONLY: a ticket for a server started with --dev. Returns its length, 0 on failure. */
@@ -77,11 +109,14 @@ extern "C"
     /** Returns the request id, or 0 if not sent. */
     uint32_t nexus_net_send_request(NexusNetClient* client, const uint8_t* request, size_t len);
 
+    /** Reports the player's movement; returns its sequence number, 0 if not connected. */
+    uint32_t nexus_net_send_move(NexusNetClient* client, const NexusNetMove* state);
+
     /**
-     * Tells the server where this player is (world cm), for area of interest
-     * (ADR-009). Unreliable: send it a few times a second. False if not connected.
+     * Copies up to cap of the players near this one, interpolated to the last
+     * poll, into out, ordered by id. Returns how many there are in all.
      */
-    bool nexus_net_send_position(NexusNetClient* client, float x, float y, float z);
+    size_t nexus_net_remote_players(const NexusNetClient* client, NexusNetRemotePlayer* out, size_t cap);
 
     /** Exchanges packets, then copies up to cap events into out; returns how many. */
     size_t nexus_net_poll_events(NexusNetClient* client, float dt_seconds, NexusNetEvent* out, size_t cap);

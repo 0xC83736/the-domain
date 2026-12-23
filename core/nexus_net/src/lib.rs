@@ -18,10 +18,14 @@
 //! Slice 1 of the networking plan built the transport, the reliable
 //! channel and one real request (`ClaimCell`); slice 2 adds area of
 //! interest: clients report positions and the realm decides who hears each
-//! notice ([`Outgoing`]). Movement prediction and instancing follow.
+//! notice ([`Outgoing`]); slice 3 adds movement (ADR-010): clients
+//! report moves the realm accepts or corrects, and see the other players
+//! near them through snapshots, interpolated ([`interp`]). Instancing
+//! follows.
 
 pub mod client;
 pub mod ffi;
+pub mod interp;
 pub mod protocol;
 pub mod server;
 pub mod ticket;

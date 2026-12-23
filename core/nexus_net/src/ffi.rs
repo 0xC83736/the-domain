@@ -32,6 +32,8 @@ pub const NEXUS_NET_EVENT_CLAIM_RESULT: u32 = 3;
 pub const NEXUS_NET_EVENT_CELL_CLAIMED: u32 = 4;
 /// A request the server refused; `text` says why.
 pub const NEXUS_NET_EVENT_REFUSED: u32 = 5;
+/// The server rejected a move: put the character at `pos` (ADR-010).
+pub const NEXUS_NET_EVENT_CORRECTED: u32 = 6;
 
 pub const NEXUS_NET_CLAIM_GRANTED: u32 = 0;
 pub const NEXUS_NET_CLAIM_ALREADY_YOURS: u32 = 1;
@@ -49,6 +51,8 @@ pub struct NexusNetEvent {
     /// CLAIM_RESULT: a NEXUS_NET_CLAIM_* value.
     pub code: u32,
     pub cell: [i32; 3],
+    /// CORRECTED: where the character should be (world cm).
+    pub pos: [f32; 3],
     /// CONNECTED: this player. CLAIM_RESULT and CELL_CLAIMED: the cell's owner.
     pub player: u64,
     /// UTF-8, NUL-terminated (cut short if needed). CONNECTED: the realm.
@@ -63,6 +67,7 @@ impl NexusNetEvent {
             request_id: 0,
             code: 0,
             cell: [0; 3],
+            pos: [0.0; 3],
             player: 0,
             text: [0; NEXUS_NET_TEXT_BYTES],
         }
@@ -120,6 +125,10 @@ impl NexusNetEvent {
                 ..Self::new(NEXUS_NET_EVENT_CELL_CLAIMED)
             }
             .with_text(&cell.zone),
+            ClientEvent::Corrected { pos } => Self {
+                pos: *pos,
+                ..Self::new(NEXUS_NET_EVENT_CORRECTED)
+            },
         }
     }
 }
@@ -264,26 +273,94 @@ pub unsafe extern "C" fn nexus_net_send_request(
     c.client.send(request).unwrap_or(0)
 }
 
-/// Reports the player's position (world cm) for area of interest; call it
-/// a few times a second. Returns false unless connected.
+/// A character's movement, flattened for C (see [`MoveState`]).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NexusNetMove {
+    /// World position, cm.
+    pub pos: [f32; 3],
+    /// Velocity, cm/s.
+    pub vel: [f32; 3],
+    /// Facing, degrees.
+    pub yaw: f32,
+    /// NEXUS_NET_MOVE_* bits.
+    pub flags: u32,
+}
+
+pub const NEXUS_NET_MOVE_AIRBORNE: u32 = MOVE_AIRBORNE as u32;
+
+impl From<&NexusNetMove> for MoveState {
+    fn from(m: &NexusNetMove) -> Self {
+        Self {
+            pos: m.pos,
+            vel: m.vel,
+            yaw: m.yaw,
+            flags: m.flags as u8,
+        }
+    }
+}
+
+impl From<&MoveState> for NexusNetMove {
+    fn from(m: &MoveState) -> Self {
+        Self {
+            pos: m.pos,
+            vel: m.vel,
+            yaw: m.yaw,
+            flags: m.flags as u32,
+        }
+    }
+}
+
+/// Another player near this one, where the game should show them now.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NexusNetRemotePlayer {
+    pub player: u64,
+    pub state: NexusNetMove,
+}
+
+/// Reports the player's movement; call it every frame or so (ADR-010).
+/// Returns the move's sequence number, or 0 unless connected.
 ///
 /// # Safety
-/// `client` must be a live client from [`nexus_net_client_connect`] (or null).
+/// `client` must be a live client from [`nexus_net_client_connect`] (or
+/// null); `state` must point to a move (or be null).
 #[no_mangle]
-pub unsafe extern "C" fn nexus_net_send_position(
+pub unsafe extern "C" fn nexus_net_send_move(
     client: *mut NexusNetClient,
-    x: f32,
-    y: f32,
-    z: f32,
-) -> bool {
-    let Some(c) = client.as_mut() else {
-        return false;
+    state: *const NexusNetMove,
+) -> u32 {
+    let (Some(c), Some(state)) = (client.as_mut(), state.as_ref()) else {
+        return 0;
     };
-    if !c.client.is_connected() {
-        return false;
+    c.client.send_move(state.into()).unwrap_or(0)
+}
+
+/// Copies up to `cap` of the players near this one, interpolated to the
+/// last [`nexus_net_poll_events`], into `out`, ordered by id. Returns how
+/// many there are in all (which may be more than `cap`).
+///
+/// # Safety
+/// `client` must be a live client (or null); `out` must hold `cap` entries.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_remote_players(
+    client: *const NexusNetClient,
+    out: *mut NexusNetRemotePlayer,
+    cap: usize,
+) -> usize {
+    let Some(c) = client.as_ref() else {
+        return 0;
+    };
+    let players = c.client.remote_players();
+    if !out.is_null() {
+        for (i, p) in players.iter().take(cap).enumerate() {
+            out.add(i).write(NexusNetRemotePlayer {
+                player: p.player,
+                state: (&p.state).into(),
+            });
+        }
     }
-    c.client.send_position([x, y, z]);
-    true
+    players.len()
 }
 
 /// Exchanges packets (`dt_seconds` since the last call), then copies up to

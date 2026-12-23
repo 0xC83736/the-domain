@@ -1,10 +1,12 @@
 //! The game client's side of the connection.
 
+use crate::interp::RemoteView;
 use crate::protocol::*;
 use crate::ticket::{now, Ticket};
 use crate::NetError;
 use renet::{ConnectionConfig, RenetClient};
 use renet_netcode::{ClientAuthentication, NetcodeClientTransport};
+use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
 
@@ -25,7 +27,16 @@ pub enum ClientEvent {
         response: Response,
     },
     Notice(Notice),
+    /// The server rejected one of this player's moves: put the character at
+    /// `pos`. That is the server's position plus everything moved since the
+    /// rejected move (reconciliation), so legitimate movement isn't lost.
+    Corrected {
+        pos: [f32; 3],
+    },
 }
+
+/// Moves remembered for reconciliation: a couple of seconds' worth.
+const MOVE_HISTORY: usize = 128;
 
 /// A connection to one realm server. Call [`NetClient::update`] once per
 /// frame and handle the events it returns.
@@ -35,6 +46,11 @@ pub struct NetClient {
     next_id: RequestId,
     welcomed: bool,
     ended: bool,
+    epoch: u16,
+    next_seq: u32,
+    /// (seq, position) of recent moves, oldest first.
+    sent: VecDeque<(u32, [f32; 3])>,
+    remotes: RemoteView,
 }
 
 impl NetClient {
@@ -55,6 +71,10 @@ impl NetClient {
             next_id: 1,
             welcomed: false,
             ended: false,
+            epoch: 0,
+            next_seq: 1,
+            sent: VecDeque::new(),
+            remotes: RemoteView::default(),
         })
     }
 
@@ -82,13 +102,30 @@ impl NetClient {
         Some(id)
     }
 
-    /// Reports where the player is (world cm), for area of interest. Sent
-    /// unreliably: call it a few times a second. Ignored unless connected.
-    pub fn send_position(&mut self, pos: [f32; 3]) {
-        if self.is_connected() {
-            self.client
-                .send_message(CHANNEL_SNAPSHOTS, encode(&ClientMessage::Position { pos }));
+    /// Reports the player's movement, unreliably: call it every frame or
+    /// so. Returns the move's sequence number, or None unless connected.
+    pub fn send_move(&mut self, state: MoveState) -> Option<u32> {
+        if !self.is_connected() {
+            return None;
         }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let epoch = self.epoch;
+        self.client.send_message(
+            CHANNEL_SNAPSHOTS,
+            encode(&ClientMessage::Move { epoch, seq, state }),
+        );
+        if self.sent.len() == MOVE_HISTORY {
+            self.sent.pop_front();
+        }
+        self.sent.push_back((seq, state.pos));
+        Some(seq)
+    }
+
+    /// The other players in range, interpolated for this frame (ADR-010),
+    /// ordered by id.
+    pub fn remote_players(&self) -> Vec<PlayerSnapshot> {
+        self.remotes.sample()
     }
 
     /// Exchanges packets and returns what happened. `dt` is the time since
@@ -115,9 +152,26 @@ impl NetClient {
                     events.push(ClientEvent::Response { id, response })
                 }
                 Some(ServerMessage::Notice(notice)) => events.push(ClientEvent::Notice(notice)),
-                None => failure = Some("the server sent a message this client can't read".into()),
+                Some(ServerMessage::Correction { epoch, seq, pos }) => {
+                    events.push(ClientEvent::Corrected {
+                        pos: self.reconcile(epoch, seq, pos),
+                    })
+                }
+                Some(ServerMessage::Snapshot { .. }) | None => {
+                    failure = Some("the server sent a message this client can't read".into())
+                }
             }
         }
+
+        while let Some(bytes) = self.client.receive_message(CHANNEL_SNAPSHOTS) {
+            match decode::<ServerMessage>(&bytes) {
+                Some(ServerMessage::Snapshot { time, players }) => {
+                    self.remotes.push(time, &players)
+                }
+                _ => failure = Some("the server sent a message this client can't read".into()),
+            }
+        }
+        self.remotes.advance(dt.as_secs_f64());
 
         if failure.is_none() && !self.client.is_disconnected() {
             if let Err(e) = self.transport.send_packets(&mut self.client) {
@@ -131,9 +185,23 @@ impl NetClient {
                 .unwrap_or_else(|| "disconnected".into());
             self.transport.disconnect();
             self.ended = true;
+            self.remotes.clear();
             events.push(ClientEvent::Disconnected { reason });
         }
         events
+    }
+
+    /// Adopts a correction's epoch and works out where the player should be
+    /// now: the server's position, plus what was moved since move `seq`.
+    fn reconcile(&mut self, epoch: u16, seq: u32, pos: [f32; 3]) -> [f32; 3] {
+        self.epoch = epoch;
+        let at_seq = self.sent.iter().find(|(s, _)| *s == seq).map(|(_, p)| *p);
+        let newest = self.sent.back().map(|(_, p)| *p);
+        self.sent.clear();
+        match (at_seq, newest) {
+            (Some(then), Some(now)) => std::array::from_fn(|i| pos[i] + (now[i] - then[i])),
+            _ => pos,
+        }
     }
 
     /// Sends raw bytes as if they were a message: for testing how servers
@@ -149,6 +217,7 @@ impl NetClient {
             self.client.disconnect();
             self.transport.disconnect();
             self.ended = true;
+            self.remotes.clear();
         }
     }
 }
