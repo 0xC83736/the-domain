@@ -30,6 +30,11 @@ Layout (metres, +X = north, plaza centre at the origin):
 Zone volumes: one Authored volume ("Concourse", safe zone: no combat, no
 building) covers the whole map; the plaza, gates and creator plot nest
 inside it.
+
+Realm: the script also creates or updates the realm manifest
+/Game/Realms/RM_Concourse and places a Nexus Realm Info actor naming it.
+Each gate has a PlayerStart in front of it, tagged with the gate's realm,
+where players coming back from that realm arrive.
 """
 
 import math
@@ -42,6 +47,8 @@ LOG = lambda msg: unreal.log("CONCOURSE " + str(msg))
 
 MAP_PATH = "/Game/Maps/L_Concourse"
 MAT_DIR = "/Game/Concourse/Materials"
+REALM_DIR = "/Game/Realms"
+MANIFEST_NAME = "RM_Concourse"
 M = 100.0  # cm per metre
 
 # Dusk lighting.
@@ -62,6 +69,32 @@ CONE = eal.load_asset("/Engine/BasicShapes/Cone.Cone")
 FONT = eal.load_asset("/Engine/EngineFonts/RobotoDistanceField.RobotoDistanceField")
 TEXT_MAT = None  # set in build(): glowing sign text
 GRID = eal.load_asset("/Engine/EngineMaterials/WorldGridMaterial.WorldGridMaterial")
+
+
+# --------------------------------------------------------------------------
+# Realm manifest
+# --------------------------------------------------------------------------
+
+def realm_manifest(name, settings):
+    """Creates or updates the realm manifest at REALM_DIR/name, in place so
+    that references to it stay valid."""
+    eal.make_directory(REALM_DIR)
+    path = REALM_DIR + "/" + name
+    manifest = eal.load_asset(path) if eal.does_asset_exist(path) else None
+    if manifest is None:
+        factory = unreal.DataAssetFactory()
+        factory.set_editor_property("data_asset_class", unreal.NexusRealmManifest)
+        manifest = asset_tools.create_asset(name, REALM_DIR, unreal.NexusRealmManifest, factory)
+    for prop, value in settings.items():
+        manifest.set_editor_property(prop, value)
+    return manifest
+
+
+def zone_rules(combat=False, building=False):
+    rules = unreal.NexusZoneRules()
+    rules.set_editor_property("allow_combat", combat)
+    rules.set_editor_property("allow_building", building)
+    return rules
 
 
 # --------------------------------------------------------------------------
@@ -207,10 +240,7 @@ def zone(label, centre_m, half_m, kind, zone_id, combat=False, building=False, r
         unreal.Vector(half_m[0] * M, half_m[1] * M, half_m[2] * M), False)
     a.set_editor_property("kind", kind)
     a.set_editor_property("zone_id", zone_id)
-    rules = unreal.NexusZoneRules()
-    rules.set_editor_property("allow_combat", combat)
-    rules.set_editor_property("allow_building", building)
-    a.set_editor_property("rules", rules)
+    a.set_editor_property("rules", zone_rules(combat, building))
     if realm:
         a.set_editor_property("destination_realm", realm)
     return finish(a, label, "Zones")
@@ -479,6 +509,24 @@ def build():
         raise RuntimeError("could not create " + MAP_PATH)
     LOG("created " + MAP_PATH)
 
+    # --- Realm: the manifest UNexusZoneRegistry applies at play start -------
+    manifest = realm_manifest(MANIFEST_NAME, {
+        "realm_id": "Concourse",
+        "display_name": "The Concourse",
+        "map": eal.load_asset(MAP_PATH),
+        "gravity_scale": 1.0,
+        "jump_velocity_scale": 1.0,
+        "air_control": -1.0,
+        "lighting_preset": "Dusk",
+        "world_mode": unreal.NexusWorldMode.MIXED,
+        "max_players_per_zone": 100,
+        "max_npcs_per_zone": 200,
+        "default_rules": zone_rules(combat=False, building=False),
+    })
+    info = actors.spawn_actor_from_class(unreal.NexusRealmInfo, unreal.Vector(0, 0, 0))
+    info.set_editor_property("manifest", manifest)
+    finish(info, "RealmInfo", "Realm")
+
     # --- Sky and light: dusk, so the neon reads -----------------------------
     # A low sun behind the skyline, and exposure pinned so the engine does not
     # brighten the dusk back up to daylight.
@@ -544,6 +592,13 @@ def build():
         point_light("Gate_%s_Glow" % g.tag, g.folder, g.world((-3.5, 0, 4.0)), rgb, 250.0, 20.0)
         zone("Zone_Portal_" + g.tag, g.world((0, 0, 5.0)), (1.5, 4.0, 5.0), unreal.NexusZoneKind.PORTAL,
              "Concourse.Gate." + g.tag, realm=name, yaw=g.yaw)
+        # Players coming back from this realm spawn in front of its gate,
+        # facing the plaza (portal travel tags the URL with the realm left).
+        back = g.world((-8.0, 0, 1.2))
+        ret = actors.spawn_actor_from_class(unreal.PlayerStart, unreal.Vector(back[0] * M, back[1] * M, back[2] * M),
+                                            rot(yaw=g.yaw + 180.0))
+        ret.set_editor_property("player_start_tag", name)
+        finish(ret, "PlayerStart_From" + g.tag, g.folder)
 
     # --- Market Row: shopfronts along the south boulevard ------------------
     f = "MarketRow"
