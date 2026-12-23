@@ -15,7 +15,7 @@ public class TheDomain : ModuleRules
         // Automation tests (Tests/) drive PIE through UnrealEd's latent commands.
         if (Target.bBuildEditor)
         {
-            PrivateDependencyModuleNames.Add("UnrealEd");
+            PrivateDependencyModuleNames.AddRange(new string[] { "UnrealEd", "Json" });
         }
     }
 }

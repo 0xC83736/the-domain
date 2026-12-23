@@ -14,14 +14,17 @@
 //! - [`mesher`]: marching cubes with a generated, watertight case table.
 //! - [`noise`]: small deterministic value-noise fBm for terrain.
 //! - [`persist`]: saving a zone's edit log and replaying it on load.
+//! - [`grid`]: the realm-wide chunk grid ([`ChunkCoord`]) for area of interest.
 
 pub mod ffi;
+pub mod grid;
 pub mod mesher;
 pub mod noise;
 pub mod octree;
 pub mod persist;
 pub mod zone;
 
+pub use grid::{ChunkCoord, REALM_CHUNK_CM};
 pub use mesher::ChunkMesh;
 pub use octree::Octree;
 pub use persist::PersistError;

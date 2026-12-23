@@ -10,15 +10,15 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 1;
+pub const PROTOCOL_VERSION: u64 = 2;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
 
 /// Requests, responses and notices: reliable and ordered.
 pub const CHANNEL_RELIABLE: u8 = 0;
-/// Movement and other snapshots, where a late packet is simply dropped
-/// (unreliable; unused until slice 3).
+/// Positions and other snapshots, where a late packet is simply dropped
+/// (unreliable).
 pub const CHANNEL_SNAPSHOTS: u8 = 2;
 
 /// A player, as named by their connect ticket.
@@ -73,7 +73,17 @@ pub enum Notice {
 
 #[derive(Encode, Decode, Clone, Debug, PartialEq)]
 pub enum ClientMessage {
-    Request { id: RequestId, request: Request },
+    Request {
+        id: RequestId,
+        request: Request,
+    },
+    /// Where the player is (world cm), sent a few times a second on
+    /// [`CHANNEL_SNAPSHOTS`]. The realm uses it only to decide what the
+    /// player hears about (area of interest); authoritative movement
+    /// replaces it in slice 3.
+    Position {
+        pos: [f32; 3],
+    },
 }
 
 #[derive(Encode, Decode, Clone, Debug, PartialEq)]

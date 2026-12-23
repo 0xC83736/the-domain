@@ -82,6 +82,15 @@ impl NetClient {
         Some(id)
     }
 
+    /// Reports where the player is (world cm), for area of interest. Sent
+    /// unreliably: call it a few times a second. Ignored unless connected.
+    pub fn send_position(&mut self, pos: [f32; 3]) {
+        if self.is_connected() {
+            self.client
+                .send_message(CHANNEL_SNAPSHOTS, encode(&ClientMessage::Position { pos }));
+        }
+    }
+
     /// Exchanges packets and returns what happened. `dt` is the time since
     /// the last update.
     pub fn update(&mut self, dt: Duration) -> Vec<ClientEvent> {

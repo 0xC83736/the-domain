@@ -15,9 +15,10 @@
 //!   [`client::NetClient`] runs inside the game, behind the poll-style FFI
 //!   in [`ffi`].
 //!
-//! This is slice 1 of the networking plan: the transport, the reliable
-//! channel and one real request (`ClaimCell`). Snapshots, area of
-//! interest, movement prediction and instancing follow.
+//! Slice 1 of the networking plan built the transport, the reliable
+//! channel and one real request (`ClaimCell`); slice 2 adds area of
+//! interest: clients report positions and the realm decides who hears each
+//! notice ([`Outgoing`]). Movement prediction and instancing follow.
 
 pub mod client;
 pub mod ffi;
@@ -27,7 +28,7 @@ pub mod ticket;
 
 pub use client::{ClientEvent, NetClient};
 pub use protocol::*;
-pub use server::{NetServer, Realm};
+pub use server::{NetServer, Outgoing, Realm};
 pub use ticket::{Ticket, DEV_KEY};
 
 use thiserror::Error;

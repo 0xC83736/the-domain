@@ -64,7 +64,7 @@ Both cost under a microsecond per snapshot, which is negligible even at 30 Hz. S
 | `ClientMessage::Request { id, request }` | client to server | The client picks the id; the `Request` variant says which system handles it. |
 | `ServerMessage::Welcome { player, realm }` | server to client | The first message on every connection. |
 | `ServerMessage::Response { id, response }` | server to client | The answer to one request. |
-| `ServerMessage::Notice(..)` | server to clients | What changed. It goes to everyone in the realm for now; area of interest arrives in slice 2. |
+| `ServerMessage::Notice(..)` | server to clients | What changed. Since slice 2 it goes only to nearby players (ADR-009). |
 
 Slice 1 has one request:
 
@@ -126,6 +126,6 @@ nexus.Claim Regolith.DigSite 1 0 2
 ## Next slices
 Following the reference's order:
 
-1. **Slice 2: area of interest.** Fan notices and deltas out by chunk and claim cell, not to the whole realm. This needs a shared chunk-coordinate type in `nexus_world`.
+1. **Slice 2: area of interest.** Done: see ADR-009.
 2. **Slice 3: movement.** Prediction and reconciliation on the unreliable channel, and remote players interpolated (other players visible in the world).
 3. **Slice 4: instances.** Instance handoff and the gateway.
