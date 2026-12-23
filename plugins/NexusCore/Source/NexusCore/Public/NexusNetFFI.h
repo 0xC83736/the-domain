@@ -40,6 +40,8 @@ extern "C"
         NEXUS_NET_EVENT_REFUSED = 5,
         /** The server rejected a move: put the character at pos. */
         NEXUS_NET_EVENT_CORRECTED = 6,
+        /** A request done with nothing more to say (SetLook). */
+        NEXUS_NET_EVENT_OK = 7,
     };
 
     enum : uint32_t
@@ -94,6 +96,8 @@ extern "C"
     {
         uint64_t player;
         NexusNetMove state;
+        /** Their look hash (0: none yet); read it with nexus_net_look. */
+        uint64_t look;
     };
 
     /** DEVELOPMENT ONLY: a ticket for a server started with --dev. Returns its length, 0 on failure. */
@@ -105,6 +109,12 @@ extern "C"
 
     /** Encodes a ClaimCell request into out; returns its length, 0 on failure. */
     size_t nexus_net_encode_claim_cell(const char* zone, int32_t x, int32_t y, int32_t z, uint8_t* out, size_t cap);
+
+    /** Encodes a SetLook request carrying an appearance block; returns its length, 0 on failure. */
+    size_t nexus_net_encode_set_look(const uint8_t* block, size_t len, uint8_t* out, size_t cap);
+
+    /** Copies the appearance block a look hash names into out; returns its length, 0 if it hasn't arrived. */
+    size_t nexus_net_look(const NexusNetClient* client, uint64_t hash, uint8_t* out, size_t cap);
 
     /** Returns the request id, or 0 if not sent. */
     uint32_t nexus_net_send_request(NexusNetClient* client, const uint8_t* request, size_t len);

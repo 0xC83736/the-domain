@@ -52,6 +52,24 @@ bool FAvatarAppearanceTest::RunTest(const FString& Parameters)
 
     TestFalse(TEXT("garbage is rejected"), FNexusAvatarAppearance::FromJson(TEXT("not json"), Back));
 
+    // The network block (ADR-011).
+    const TArray<uint8> Block = A.ToBlock();
+    TestEqual(TEXT("a look is 25 bytes"), Block.Num(), 25);
+    FNexusAvatarAppearance FromNet;
+    TestTrue(TEXT("block reads back"), FNexusAvatarAppearance::FromBlock(Block, FromNet));
+    TestTrue(TEXT("block round trip keeps every field"), FromNet == A);
+    TestTrue(TEXT("same look, same block"), FromNet.ToBlock() == Block);
+    TestNotEqual(TEXT("another look, another block"), FNexusAvatarAppearance().ToBlock(), Block);
+    TArray<uint8> Future = Block;
+    Future[0] = 99;
+    TestFalse(TEXT("unknown block versions are refused"), FNexusAvatarAppearance::FromBlock(Future, FromNet));
+    TestFalse(TEXT("short blocks are refused"),
+              FNexusAvatarAppearance::FromBlock(TConstArrayView<uint8>(Block.GetData(), 10), FromNet));
+    TArray<uint8> Hostile = Block;
+    Hostile[1] = 200; // no such body
+    TestTrue(TEXT("hostile enum values read"), FNexusAvatarAppearance::FromBlock(Hostile, FromNet));
+    TestEqual(TEXT("and are sanitized"), FromNet.Body, ENexusAvatarBody::Quinn);
+
     FNexusAvatarAppearance Partial;
     TestTrue(TEXT("partial JSON reads"),
              FNexusAvatarAppearance::FromJson(TEXT("{\"body\":\"Quinn\",\"headgear\":\"Crown\",\"height\":7}"), Partial));

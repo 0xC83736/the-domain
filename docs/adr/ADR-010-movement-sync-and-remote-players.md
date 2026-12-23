@@ -38,5 +38,5 @@ The master build reference makes movement the one exception to wait-for-the-serv
 ## Consequences
 - A modified client can still walk through walls within the speed limits. Collision on the server closes that, and it is now the main open item for movement.
 - Anything that teleports the local pawn while connected (respawn, debug teleports) needs a server-side counterpart, or it gets corrected back. Realm travel is unaffected: it reconnects.
-- Remote players all look the same until appearance travels. The reference's compact appearance block, sent on entering interest and cached by hash, is the next step for this slice.
+- Remote players wore the default avatar until appearance travelled. ADR-011 adds that.
 - UE tests: `TheDomain.Net.Movement` covers a remote player walking, a correction after a 50 m teleport, the pause menu staying unpaused online, and the remote player leaving. `TheDomain.Net.ClaimCell` now brings its third player in near instead of teleporting.

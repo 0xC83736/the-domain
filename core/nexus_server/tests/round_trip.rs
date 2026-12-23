@@ -385,3 +385,63 @@ fn an_impossible_move_is_corrected_and_later_moves_reconciled() {
         "{events:?}"
     );
 }
+
+#[test]
+fn a_look_set_by_one_player_reaches_another_once() {
+    let server = TestServer::start();
+    let mut alice = connect(server.addr, 1001, &DEV_KEY);
+    let mut bob = connect(server.addr, 1002, &DEV_KEY);
+    welcomed(&mut alice);
+    welcomed(&mut bob);
+    stand_at(&mut alice, NEAR);
+    stand_at(&mut bob, NEAR);
+
+    let block = b"\x01quinn, red suit, helmet".to_vec();
+    let id = alice.send(Request::SetLook(block.clone())).unwrap();
+    let ok = wait_for(
+        &mut alice,
+        "the look accepted",
+        |e| matches!(e, ClientEvent::Response { id: i, .. } if *i == id),
+    );
+    assert_eq!(
+        ok,
+        ClientEvent::Response {
+            id,
+            response: Response::Ok
+        }
+    );
+
+    let hash = look_hash(&block);
+    let alice_ref = &mut alice;
+    wait_to_see(
+        &mut bob,
+        "alice's look",
+        || {
+            alice_ref.send_move(MoveState::default());
+            alice_ref.update(STEP);
+        },
+        |seen| seen.len() == 1 && seen[0].look == hash,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while bob.look(hash).is_none() && Instant::now() < deadline {
+        bob.update(STEP);
+        std::thread::sleep(STEP);
+    }
+    assert_eq!(bob.look(hash), Some(block.as_slice()));
+
+    let too_big = alice
+        .send(Request::SetLook(vec![0; MAX_LOOK_BYTES + 1]))
+        .unwrap();
+    let refused = wait_for(
+        &mut alice,
+        "a refusal",
+        |e| matches!(e, ClientEvent::Response { id: i, .. } if *i == too_big),
+    );
+    assert!(matches!(
+        refused,
+        ClientEvent::Response {
+            response: Response::Refused { .. },
+            ..
+        }
+    ));
+}

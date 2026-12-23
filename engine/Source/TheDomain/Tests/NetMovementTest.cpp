@@ -2,7 +2,8 @@
 // player connects from Regolith's dig site, and a second player (a raw
 // nexus_net client) walks nearby. The game shows them as an
 // ANexusRemotePlayer that follows their walk, with their velocity on its
-// movement for the animation. Teleporting the local pawn 50 m gets it
+// movement for the animation, wearing the look they set; and they get the
+// local player's look (ADR-011). Teleporting the local pawn 50 m gets it
 // corrected back. The pause menu doesn't pause the world while online.
 // When the second player leaves, their character goes.
 //
@@ -19,6 +20,7 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "HAL/PlatformProcess.h"
 #include "Misc/Paths.h"
+#include "NexusAvatarComponent.h"
 #include "NexusNetFFI.h"
 #include "NexusNetSubsystem.h"
 #include "NexusPauseMenuComponent.h"
@@ -38,6 +40,18 @@ namespace NetMovementTest
     const FVector BobStart(400.0, -300.0, 100.0);
     constexpr double BobSpeed = 300.0;
 
+    /** How Bob looks. */
+    FNexusAvatarAppearance BobLook()
+    {
+        FNexusAvatarAppearance A;
+        A.Body = ENexusAvatarBody::Quinn;
+        A.SuitColor = FLinearColor(0.80f, 0.12f, 0.10f);
+        A.Headgear = ENexusAvatarHeadgear::Helmet;
+        A.Backpack = ENexusAvatarBackpack::Jetpack;
+        A.Height = 0.95f;
+        return A;
+    }
+
     UNexusNetSubsystem* Net()
     {
         UWorld* World = PIEWorld();
@@ -50,6 +64,7 @@ namespace NetMovementTest
         FProcHandle Server;
         NexusNetClient* Bob = nullptr;
         double BobWalked = 0.0;
+        bool bBobLookSent = false;
         double Deadline = 0.0;
         FVector Before = FVector::ZeroVector;
         TWeakObjectPtr<ANexusRemotePlayer> Shown;
@@ -83,6 +98,13 @@ namespace NetMovementTest
             if (nexus_net_client_state(Bob) == NEXUS_NET_CONNECTED)
             {
                 BobWalked += BobSpeed * Dt;
+                if (!bBobLookSent)
+                {
+                    const TArray<uint8> Block = BobLook().ToBlock();
+                    uint8 Bytes[256];
+                    const size_t Len = nexus_net_encode_set_look(Block.GetData(), Block.Num(), Bytes, sizeof(Bytes));
+                    bBobLookSent = nexus_net_send_request(Bob, Bytes, Len) != 0;
+                }
             }
             const FVector P = BobAt();
             const NexusNetMove Move{{float(P.X), float(P.Y), float(P.Z)}, {0.f, float(BobSpeed), 0.f}, 90.f, 0u};
@@ -139,7 +161,7 @@ bool FNetMovementTest::RunTest(const FString& Parameters)
     {
         S->StepBob(Dt);
         ANexusRemotePlayer* Shown = Net()->GetState() == ENexusNetState::Connected ? Net()->FindRemotePlayer(1002) : nullptr;
-        if ((!Shown || S->BobWalked < 300.0) && !S->TimedOut())
+        if ((!Shown || S->BobWalked < 300.0 || Shown->GetAppliedLook() == 0) && !S->TimedOut())
         {
             return false;
         }
@@ -160,6 +182,30 @@ bool FNetMovementTest::RunTest(const FString& Parameters)
                         !Shown->GetCharacterMovement()->GetCurrentAcceleration().IsNearlyZero());
         T->TestNotNull(TEXT("with a body mesh"), Shown->GetMesh()->GetSkeletalMeshAsset());
         T->TestEqual(TEXT("no corrections while walking normally"), Net()->GetCorrectionCount(), 0);
+        T->TestTrue(TEXT("wearing the look he set"), Shown->Avatar->GetAppearance() == BobLook());
+        S->Arm(5.0);
+        return true;
+    });
+
+    // Bob sees us in our own look.
+    Steps.Add([T, S, Dt](int32)
+    {
+        S->StepBob(Dt);
+        NexusNetRemotePlayer Seen[8];
+        const size_t N = nexus_net_remote_players(S->Bob, Seen, UE_ARRAY_COUNT(Seen));
+        uint8 Block[256];
+        const size_t Len = N == 1 && Seen[0].look ? nexus_net_look(S->Bob, Seen[0].look, Block, sizeof(Block)) : 0;
+        if (Len == 0 && !S->TimedOut())
+        {
+            return false;
+        }
+        T->TestEqual(TEXT("Bob sees one player"), N, size_t(1));
+        T->TestEqual(TEXT("us"), Seen[0].player, uint64(1001));
+        FNexusAvatarAppearance Ours;
+        T->TestTrue(TEXT("our look reached Bob"),
+                    FNexusAvatarAppearance::FromBlock(TConstArrayView<uint8>(Block, static_cast<int32>(Len)), Ours));
+        const UNexusAvatarComponent* Avatar = Character()->FindComponentByClass<UNexusAvatarComponent>();
+        T->TestTrue(TEXT("as we look"), Avatar && Ours == Avatar->GetAppearance());
         return true;
     });
 

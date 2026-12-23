@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 3;
+pub const PROTOCOL_VERSION: u64 = 4;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -41,12 +41,30 @@ pub struct CellRef {
 pub enum Request {
     /// Stake a claim on a cell. (Its Shard cost arrives with nexus_economy.)
     ClaimCell(CellRef),
+    /// Sets how this player looks to others: an avatar appearance block,
+    /// at most [`MAX_LOOK_BYTES`]. The server doesn't read it; the game
+    /// encodes and decodes it (ADR-011).
+    SetLook(Vec<u8>),
+}
+
+/// The largest appearance block a player may set.
+pub const MAX_LOOK_BYTES: usize = 256;
+
+/// Names an appearance block in snapshots, so clients fetch each look once
+/// and cache it (FNV-1a, 64-bit; never 0, which means "no look").
+pub fn look_hash(block: &[u8]) -> u64 {
+    let h = block.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    h.max(1)
 }
 
 /// The realm server's answer to a [`Request`].
 #[derive(Encode, Decode, Clone, Debug, PartialEq)]
 pub enum Response {
     ClaimCell(ClaimOutcome),
+    /// Done, nothing more to say (SetLook).
+    Ok,
     /// The request was well-formed but this server can't serve it
     /// (e.g. no such zone in this realm).
     Refused {
@@ -68,7 +86,16 @@ pub enum ClaimOutcome {
 /// Something that changed in the realm, pushed to the clients that need it.
 #[derive(Encode, Decode, Clone, Debug, PartialEq)]
 pub enum Notice {
-    CellClaimed { cell: CellRef, owner: PlayerId },
+    CellClaimed {
+        cell: CellRef,
+        owner: PlayerId,
+    },
+    /// The appearance block a snapshot's `look` hash names. Sent to each
+    /// player once per hash, before or with the first snapshot that uses it.
+    Look {
+        hash: u64,
+        block: Vec<u8>,
+    },
 }
 
 /// [`MoveState::flags`]: the character is in the air (jumping or falling).
@@ -93,6 +120,8 @@ pub struct MoveState {
 pub struct PlayerSnapshot {
     pub player: PlayerId,
     pub state: MoveState,
+    /// Their [`look_hash`], or 0 if they haven't set a look.
+    pub look: u64,
 }
 
 #[derive(Encode, Decode, Clone, Debug, PartialEq)]
@@ -177,6 +206,7 @@ mod tests {
                     yaw: 90.0,
                     flags: MOVE_AIRBORNE,
                 },
+                look: 42,
             }],
         };
         assert_eq!(decode::<ServerMessage>(&encode(&s)), Some(s));
@@ -193,10 +223,18 @@ mod tests {
                     yaw: i as f32,
                     flags: 0,
                 },
+                look: look_hash(&[i as u8]),
             })
             .collect();
         let bytes = encode(&ServerMessage::Snapshot { time: 1.0, players });
         assert!(bytes.len() < 4000, "{} bytes", bytes.len());
+    }
+
+    #[test]
+    fn look_hashes_differ_and_are_never_zero() {
+        assert_ne!(look_hash(b"a"), look_hash(b"b"));
+        assert_ne!(look_hash(&[]), 0);
+        assert_eq!(look_hash(b"same"), look_hash(b"same"));
     }
 
     #[test]

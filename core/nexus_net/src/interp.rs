@@ -18,6 +18,8 @@ pub struct RemoteView {
     latest: Option<f64>,
     render_time: f64,
     samples: HashMap<PlayerId, VecDeque<(f64, MoveState)>>,
+    /// Each player's look hash, from the newest snapshot.
+    looks: HashMap<PlayerId, u64>,
 }
 
 impl RemoteView {
@@ -34,6 +36,7 @@ impl RemoteView {
         self.latest = Some(time);
         self.samples
             .retain(|id, _| players.iter().any(|p| p.player == *id));
+        self.looks = players.iter().map(|p| (p.player, p.look)).collect();
         for p in players {
             let s = self.samples.entry(p.player).or_default();
             s.push_back((time, p.state));
@@ -75,7 +78,11 @@ impl RemoteView {
                         lerp(&a, &b, ((t - t0) / (t1 - t0)) as f32)
                     }
                 };
-                Some(PlayerSnapshot { player: *id, state })
+                Some(PlayerSnapshot {
+                    player: *id,
+                    state,
+                    look: self.looks.get(id).copied().unwrap_or(0),
+                })
             })
             .collect();
         out.sort_by_key(|p| p.player);
@@ -107,6 +114,7 @@ mod tests {
                 yaw,
                 ..Default::default()
             },
+            look: player,
         }
     }
 
@@ -131,6 +139,7 @@ mod tests {
         v.push(2.1, &[at(2, 10.0, 0.0)]);
         let ids: Vec<_> = v.sample().iter().map(|p| p.player).collect();
         assert_eq!(ids, vec![2]);
+        assert_eq!(v.sample()[0].look, 2);
     }
 
     #[test]

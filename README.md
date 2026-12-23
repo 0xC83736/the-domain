@@ -87,6 +87,7 @@ See [docs/adr/](docs/adr/) for full rationale on:
 - ADR-008: Networking transport, wire format and the first request
 - ADR-009: Area of interest and the realm chunk grid
 - ADR-010: Movement sync and remote players
+- ADR-011: Avatar appearance over the network
 
 ## CI
 
