@@ -7,9 +7,10 @@
 //! encrypted part, so it can't change who it is; a realm server accepts each
 //! ticket from one address only.
 //!
-//! There is no gateway yet. Until there is, a server started with `--dev`
-//! accepts tickets minted with [`DEV_KEY`], which anyone can mint: never use
-//! it outside development.
+//! The gateway is `nexus_gateway` (ADR-014): players sign in there and get
+//! a ticket whose player id is their account id. A server started with
+//! `--dev` accepts tickets minted with [`DEV_KEY`] instead, which anyone can
+//! mint: never use it outside development.
 
 use crate::protocol::{PlayerId, PROTOCOL_ID};
 use crate::NetError;
