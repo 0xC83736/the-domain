@@ -63,19 +63,6 @@ public:
     bool bGenerateInEditor = true;
 
     /**
-     * During play, left mouse digs and right mouse builds where the player's
-     * view ray hits this zone. Handy for trying edits without any Blueprint
-     * wiring; turn off once real gameplay drives ApplySphereEdit.
-     */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Nexus|Sandbox Zone|Debug")
-    bool bEnableMouseEditing = true;
-
-    /** Radius used by the mouse editing above, in cm. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Nexus|Sandbox Zone|Debug",
-              meta = (ClampMin = "1.0", Units = "cm"))
-    float MouseEditRadius = 150.f;
-
-    /**
      * Saves this zone's edits under this id (e.g. "Regolith.DigSite"), so
      * they survive leaving the level. The edits are replayed on top of the
      * seeded terrain when play starts. Leave empty for a zone whose edits
@@ -120,9 +107,11 @@ public:
      * units (non-uniform actor scale uses its largest axis).
      * During play the edit is ignored unless UNexusZoneRegistry allows
      * building at WorldLocation (a Sandbox zone volume, or a level with none).
+     * Returns true if any voxel changed. Players edit through
+     * UNexusTerrainToolComponent, which calls this.
      */
     UFUNCTION(BlueprintCallable, Category = "Nexus|Sandbox Zone")
-    void ApplySphereEdit(FVector WorldLocation, float Radius, bool bAdd);
+    bool ApplySphereEdit(FVector WorldLocation, float Radius, bool bAdd);
 
     /** Regenerates the terrain from the current properties (drops edits). */
     UFUNCTION(BlueprintCallable, CallInEditor, Category = "Nexus|Sandbox Zone")
@@ -142,9 +131,6 @@ private:
     void RemeshChunks(const FIntVector& Min, const FIntVector& Max);
     int32 SectionIndex(const FIntVector& Chunk) const;
     FIntVector ClampedChunkCounts() const;
-    void HandleMouseEdit(bool bAdd);
-    void OnDigPressed() { HandleMouseEdit(false); }
-    void OnBuildPressed() { HandleMouseEdit(true); }
     void LoadSavedEdits();
     void Autosave();
 

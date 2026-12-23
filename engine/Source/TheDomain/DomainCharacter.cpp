@@ -8,6 +8,7 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/SpringArmComponent.h"
 #include "InputActionValue.h"
+#include "NexusTerrainToolComponent.h"
 
 ADomainCharacter::ADomainCharacter()
 {
@@ -61,6 +62,8 @@ ADomainCharacter::ADomainCharacter()
     FirstPersonCamera->FirstPersonFieldOfView = 70.0f;
     FirstPersonCamera->FirstPersonScale = 0.6f;
     FirstPersonCamera->SetActive(false);
+
+    TerrainTool = CreateDefaultSubobject<UNexusTerrainToolComponent>(TEXT("TerrainTool"));
 }
 
 void ADomainCharacter::NotifyControllerChanged()
@@ -107,7 +110,36 @@ void ADomainCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputCom
             EnhancedInputComponent->BindAction(ToggleCameraAction, ETriggerEvent::Started, this,
                                                 &ADomainCharacter::ToggleCameraView);
         }
+        if (DigAction)
+        {
+            EnhancedInputComponent->BindAction(DigAction, ETriggerEvent::Started, this, &ADomainCharacter::Dig);
+        }
+        if (BuildAction)
+        {
+            EnhancedInputComponent->BindAction(BuildAction, ETriggerEvent::Started, this, &ADomainCharacter::Build);
+        }
+        if (BrushSizeAction)
+        {
+            EnhancedInputComponent->BindAction(BrushSizeAction, ETriggerEvent::Started, this,
+                                               &ADomainCharacter::AdjustBrush);
+        }
     }
+}
+
+void ADomainCharacter::Dig()
+{
+    TerrainTool->Dig();
+}
+
+void ADomainCharacter::Build()
+{
+    TerrainTool->Build();
+}
+
+void ADomainCharacter::AdjustBrush(const FInputActionValue& Value)
+{
+    // One step per wheel notch or d-pad press, whatever the axis magnitude.
+    TerrainTool->AdjustBrush(FMath::Sign(Value.Get<float>()));
 }
 
 void ADomainCharacter::Move(const FInputActionValue& Value)

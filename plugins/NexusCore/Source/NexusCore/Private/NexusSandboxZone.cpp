@@ -1,12 +1,10 @@
 #include "NexusSandboxZone.h"
 
 #include "Async/ParallelFor.h"
-#include "Components/InputComponent.h"
 #include "Engine/CollisionProfile.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/FileManager.h"
-#include "InputCoreTypes.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
@@ -84,19 +82,6 @@ void ANexusSandboxZone::BeginPlay()
                                         /*bLoop=*/true);
     }
 
-    if (bEnableMouseEditing)
-    {
-        if (APlayerController* PC = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr)
-        {
-            EnableInput(PC);
-            if (InputComponent)
-            {
-                InputComponent->BindKey(EKeys::LeftMouseButton, IE_Pressed, this, &ANexusSandboxZone::OnDigPressed);
-                InputComponent->BindKey(EKeys::RightMouseButton, IE_Pressed, this,
-                                        &ANexusSandboxZone::OnBuildPressed);
-            }
-        }
-    }
 }
 
 void ANexusSandboxZone::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -190,14 +175,14 @@ void ANexusSandboxZone::RemeshChunks(const FIntVector& Min, const FIntVector& Ma
     }
 }
 
-void ANexusSandboxZone::ApplySphereEdit(FVector WorldLocation, float Radius, bool bAdd)
+bool ANexusSandboxZone::ApplySphereEdit(FVector WorldLocation, float Radius, bool bAdd)
 {
     // ADR-003: voxel edits are only legal inside a sandbox zone volume.
     if (const UNexusZoneRegistry* Registry = UNexusZoneRegistry::Get(this))
     {
         if (!Registry->IsBuildingAllowedAt(WorldLocation))
         {
-            return;
+            return false;
         }
     }
     if (!Zone.IsValid())
@@ -205,7 +190,7 @@ void ANexusSandboxZone::ApplySphereEdit(FVector WorldLocation, float Radius, boo
         RebuildZone();
         if (!Zone.IsValid())
         {
-            return;
+            return false;
         }
     }
     const FTransform& ActorXf = GetActorTransform();
@@ -218,7 +203,9 @@ void ANexusSandboxZone::ApplySphereEdit(FVector WorldLocation, float Radius, boo
     {
         bEditsDirty = true;
         RemeshChunks(Min, Max);
+        return true;
     }
+    return false;
 }
 
 FString ANexusSandboxZone::GetSaveDirectory()
@@ -316,24 +303,4 @@ void ANexusSandboxZone::ClearSavedEdits()
     }
     bEditsDirty = false;
     RebuildZone();
-}
-
-void ANexusSandboxZone::HandleMouseEdit(bool bAdd)
-{
-    const APlayerController* PC = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr;
-    if (!PC)
-    {
-        return;
-    }
-    FVector ViewLoc;
-    FRotator ViewRot;
-    PC->GetPlayerViewPoint(ViewLoc, ViewRot);
-    const FVector End = ViewLoc + ViewRot.Vector() * 100000.0;
-
-    FHitResult Hit;
-    FCollisionQueryParams Params(SCENE_QUERY_STAT(NexusSandboxZoneEdit), /*bTraceComplex=*/true);
-    if (Mesh->LineTraceComponent(Hit, ViewLoc, End, Params))
-    {
-        ApplySphereEdit(Hit.ImpactPoint, MouseEditRadius, bAdd);
-    }
 }
