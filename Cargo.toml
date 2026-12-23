@@ -7,6 +7,7 @@ members = [
     "core/nexus_net",
     "core/nexus_worldgen",
     "core/nexus_assets",
+    "core/nexus_server",
 ]
 
 [workspace.package]
@@ -22,6 +23,10 @@ tokio        = { version = "1", features = ["full"] }
 # Serialisation
 bincode      = "2"
 serde        = { version = "1", features = ["derive"] }
+bitcode      = "0.6"
+# Networking (ADR-008)
+renet        = "2"
+renet_netcode = "2"
 # Math
 glam         = { version = "0.27", features = ["bytemuck"] }
 bytemuck     = { version = "1", features = ["derive"] }

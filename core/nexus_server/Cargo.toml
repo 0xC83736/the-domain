@@ -1,0 +1,19 @@
+[package]
+name        = "nexus_server"
+description = "The Domain — headless realm server (ADR-008)"
+version.workspace    = true
+edition.workspace    = true
+authors.workspace    = true
+license.workspace    = true
+repository.workspace = true
+
+[[bin]]
+name  = "nexus_server"
+path  = "src/main.rs"
+bench = false
+
+[lib]
+bench = false
+
+[dependencies]
+nexus_net = { path = "../nexus_net" }

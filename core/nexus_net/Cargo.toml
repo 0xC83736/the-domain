@@ -1,6 +1,6 @@
 [package]
 name        = "nexus_net"
-description = "The Domain — nexus_net subsystem (Phase 1 stub)"
+description = "The Domain — networking: transport, connect tickets, request/response protocol (ADR-008)"
 version.workspace    = true
 edition.workspace    = true
 authors.workspace    = true
@@ -8,18 +8,12 @@ license.workspace    = true
 repository.workspace = true
 
 [lib]
+# staticlib: linked into the NexusCore UE plugin (see NexusCore.Build.cs).
 crate-type = ["rlib", "staticlib"]
 bench      = false
 
 [dependencies]
-nexus_ecs    = { path = "../nexus_ecs" }
-glam.workspace       = true
-parking_lot.workspace = true
-tokio.workspace      = true
-tracing.workspace    = true
-thiserror.workspace  = true
-anyhow.workspace     = true
-
-[dev-dependencies]
-criterion.workspace  = true
-tokio = { version = "1", features = ["full", "test-util"] }
+bitcode.workspace       = true
+renet.workspace         = true
+renet_netcode.workspace = true
+thiserror.workspace     = true
