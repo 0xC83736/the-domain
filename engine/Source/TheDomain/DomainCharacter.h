@@ -9,6 +9,7 @@ class UCameraComponent;
 class USkeletalMeshComponent;
 class UInputMappingContext;
 class UInputAction;
+class UNexusTerrainToolComponent;
 struct FInputActionValue;
 
 /**
@@ -94,4 +95,24 @@ protected:
 
     UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Input")
     TObjectPtr<UInputAction> ToggleCameraAction;
+
+    /** Digs where the terrain tool points (IA_Dig: left mouse, right trigger). */
+    UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Input")
+    TObjectPtr<UInputAction> DigAction;
+
+    /** Builds where the terrain tool points (IA_Build: right mouse, left trigger). */
+    UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Input")
+    TObjectPtr<UInputAction> BuildAction;
+
+    /** Grows or shrinks the brush (IA_BrushSize, Axis1D: mouse wheel, d-pad up and down). */
+    UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Input")
+    TObjectPtr<UInputAction> BrushSizeAction;
+
+    /** Dig and build tool for sandbox zones, with its brush preview. */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Terrain")
+    TObjectPtr<UNexusTerrainToolComponent> TerrainTool;
+
+    void Dig();
+    void Build();
+    void AdjustBrush(const FInputActionValue& Value);
 };

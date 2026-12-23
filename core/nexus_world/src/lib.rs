@@ -13,13 +13,16 @@
 //! - [`zone`]: zone bounds, terrain fill, edits, chunk addressing.
 //! - [`mesher`]: marching cubes with a generated, watertight case table.
 //! - [`noise`]: small deterministic value-noise fBm for terrain.
+//! - [`persist`]: saving a zone's edit log and replaying it on load.
 
 pub mod ffi;
 pub mod mesher;
 pub mod noise;
 pub mod octree;
+pub mod persist;
 pub mod zone;
 
 pub use mesher::ChunkMesh;
 pub use octree::Octree;
-pub use zone::{ChunkRange, EditMode, Zone, ZoneConfig, ZoneError, CHUNK_SIZE};
+pub use persist::PersistError;
+pub use zone::{ChunkRange, EditMode, SphereEdit, Zone, ZoneConfig, ZoneError, CHUNK_SIZE};

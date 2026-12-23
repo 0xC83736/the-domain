@@ -113,3 +113,32 @@ bool FNexusVoxelZone::MeshChunk(const FIntVector& Chunk, FNexusChunkMeshData& Ou
     nexus_zone_mesh_destroy(Mesh);
     return true;
 }
+
+int32 FNexusVoxelZone::GetEditCount() const
+{
+    return static_cast<int32>(nexus_zone_edit_count(Handle));
+}
+
+bool FNexusVoxelZone::SaveEdits(TArray<uint8>& OutBytes) const
+{
+    OutBytes.Reset();
+    const size_t Size = nexus_zone_save_edits(Handle, nullptr, 0);
+    if (Size == 0 || Size > static_cast<size_t>(MAX_int32))
+    {
+        return false;
+    }
+    OutBytes.SetNumUninitialized(static_cast<int32>(Size));
+    return nexus_zone_save_edits(Handle, OutBytes.GetData(), Size) == Size;
+}
+
+FNexusVoxelZone::ELoadResult FNexusVoxelZone::LoadEdits(const TArray<uint8>& Bytes, int32& OutEditCount)
+{
+    OutEditCount = 0;
+    const int64_t Result = nexus_zone_load_edits(Handle, Bytes.GetData(), static_cast<size_t>(Bytes.Num()));
+    if (Result >= 0)
+    {
+        OutEditCount = static_cast<int32>(Result);
+        return ELoadResult::Loaded;
+    }
+    return Result == NEXUS_ZONE_LOAD_CONFIG_MISMATCH ? ELoadResult::ConfigMismatch : ELoadResult::Corrupt;
+}
