@@ -233,12 +233,13 @@ pub enum ServerMessage {
         response: Response,
     },
     Notice(Notice),
-    /// Reliable. The server rejected move `seq` as implausible: the player
-    /// is at `pos`. Moves now carry `epoch`.
+    /// Reliable. The server rejected move `seq`: the player's character is
+    /// in `state` (position, velocity, and whether it is in the air; its
+    /// yaw means nothing). Moves now carry `epoch`.
     Correction {
         epoch: u16,
         seq: u32,
-        pos: [f32; 3],
+        state: MoveState,
     },
     /// Unreliable, every server tick: the other players near this one, at
     /// server time `time` (seconds). Anyone not listed is out of range.

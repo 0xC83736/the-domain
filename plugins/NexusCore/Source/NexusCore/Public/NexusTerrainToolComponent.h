@@ -38,6 +38,11 @@ enum class ENexusTerrainEditResult : uint8
     NoChange,
     /** The tool is holstered: equip it first. */
     NotEquipped,
+    /**
+     * Sent to the realm server, which owns this zone's terrain: the edit
+     * shows when the server sends it back (or OnEditRefused says why not).
+     */
+    Sent,
 };
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FNexusTerrainEditRefused, ENexusTerrainTarget, Target, const FText&,
@@ -176,6 +181,11 @@ protected:
 
 private:
     ENexusTerrainEditResult Edit(bool bAdd);
+    /** Raises OnEditRefused and shows Reason to the player. */
+    void ShowRefusal(ENexusTerrainTarget InTarget, const FText& Reason);
+    /** The server refused an edit (ours, if we sent RequestId). */
+    UFUNCTION()
+    void HandleServerRefusal(int32 RequestId, const FString& Reason);
     bool IsLocallyControlled() const;
     void UpdatePreview();
     void SetEquipped(bool bNew);
@@ -204,6 +214,9 @@ private:
 
     UPROPERTY(Transient)
     TWeakObjectPtr<ANexusSandboxZone> TargetZone;
+
+    /** Edits sent to the realm server and not yet answered. */
+    TSet<int32> PendingServerEdits;
 
     ENexusTerrainTarget Target = ENexusTerrainTarget::None;
     FVector TargetLocation = FVector::ZeroVector;

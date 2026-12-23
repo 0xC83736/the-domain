@@ -40,7 +40,7 @@ impl Default for MoveRules {
             max_fall_cm_s: 6000.0,
             slack_cm: 150.0,
             max_elapsed_s: 0.5,
-            tolerance_cm: 30.0,
+            tolerance_cm: 50.0,
             input_slack_s: 0.25,
         }
     }

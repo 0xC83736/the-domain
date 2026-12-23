@@ -28,10 +28,13 @@ pub enum ClientEvent {
     },
     Notice(Notice),
     /// The server rejected one of this player's moves: put the character at
-    /// `pos`. That is the server's position plus everything moved since the
-    /// rejected move (reconciliation), so legitimate movement isn't lost.
+    /// `pos`, moving at `vel`, in the air or not. `pos` is the server's
+    /// position plus everything moved since the rejected move
+    /// (reconciliation), so legitimate movement isn't lost.
     Corrected {
         pos: [f32; 3],
+        vel: [f32; 3],
+        airborne: bool,
     },
 }
 
@@ -221,9 +224,11 @@ impl NetClient {
                     self.cache_look(hash, block)
                 }
                 Some(ServerMessage::Notice(notice)) => events.push(ClientEvent::Notice(notice)),
-                Some(ServerMessage::Correction { epoch, seq, pos }) => {
+                Some(ServerMessage::Correction { epoch, seq, state }) => {
                     events.push(ClientEvent::Corrected {
-                        pos: self.reconcile(epoch, seq, pos),
+                        pos: self.reconcile(epoch, seq, state.pos),
+                        vel: state.vel,
+                        airborne: state.flags & MOVE_AIRBORNE != 0,
                     })
                 }
                 Some(ServerMessage::Snapshot { .. }) | None => {

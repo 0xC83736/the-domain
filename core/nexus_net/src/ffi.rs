@@ -66,6 +66,9 @@ pub struct NexusNetEvent {
     pub pos: [f32; 3],
     /// TERRAIN_EDITED: the edit's radius.
     pub value: f32,
+    /// CORRECTED: the character's velocity (cm/s); code is 1 if it is in
+    /// the air.
+    pub vel: [f32; 3],
     /// CONNECTED: this player. CLAIM_RESULT and CELL_CLAIMED: the cell's owner.
     pub player: u64,
     /// UTF-8, NUL-terminated (cut short if needed). CONNECTED: the realm.
@@ -82,6 +85,7 @@ impl NexusNetEvent {
             cell: [0; 3],
             pos: [0.0; 3],
             value: 0.0,
+            vel: [0.0; 3],
             player: 0,
             text: [0; NEXUS_NET_TEXT_BYTES],
         }
@@ -186,8 +190,10 @@ impl NexusNetEvent {
                 ..Self::new(NEXUS_NET_EVENT_CELL_CLAIMED)
             }
             .with_text(&cell.zone),
-            ClientEvent::Corrected { pos } => Self {
+            ClientEvent::Corrected { pos, vel, airborne } => Self {
                 pos: *pos,
+                vel: *vel,
+                code: u32::from(*airborne),
                 ..Self::new(NEXUS_NET_EVENT_CORRECTED)
             },
         }

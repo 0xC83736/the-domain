@@ -47,13 +47,13 @@ pub trait Realm {
     /// `player` reported a move (reports come in the order the player made
     /// them). Accept it with `Ok`, and what they should now hear about
     /// (e.g. the state of the area they just moved into), or reject it with
-    /// `Err` and where they really are; the server then sends a
-    /// [`ServerMessage::Correction`].
+    /// `Err` and the state their character is really in; the server then
+    /// sends a [`ServerMessage::Correction`].
     fn player_moved(
         &mut self,
         _player: PlayerId,
         _report: &MoveReport,
-    ) -> Result<Vec<Outgoing>, [f32; 3]> {
+    ) -> Result<Vec<Outgoing>, MoveState> {
         Ok(Vec::new())
     }
 
@@ -188,10 +188,10 @@ impl NetServer {
                 };
                 match realm.player_moved(player, &report) {
                     Ok(out) => self.send_all(out),
-                    Err(pos) => {
+                    Err(state) => {
                         let epoch = epoch.wrapping_add(1);
                         self.epochs.insert(player, epoch);
-                        let correction = ServerMessage::Correction { epoch, seq, pos };
+                        let correction = ServerMessage::Correction { epoch, seq, state };
                         self.server
                             .send_message(player, CHANNEL_RELIABLE, encode(&correction));
                         break; // the rest were made before the correction

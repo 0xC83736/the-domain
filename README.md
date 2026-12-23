@@ -89,6 +89,7 @@ See [docs/adr/](docs/adr/) for full rationale on:
 - ADR-010: Movement sync and remote players
 - ADR-011: Avatar appearance over the network
 - ADR-012: Server collision and character movement
+- ADR-013: Server-simulated movement and server-owned terrain
 
 ## CI
 

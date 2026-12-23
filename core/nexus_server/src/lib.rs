@@ -128,6 +128,8 @@ pub const EDIT_REACH_CM: f32 = 3100.0;
 /// Edit radius limits (the tool's brush is 0.5–6 m).
 pub const MIN_EDIT_RADIUS_CM: f32 = 25.0;
 pub const MAX_EDIT_RADIUS_CM: f32 = 600.0;
+/// Longest input frame the server applies, s.
+pub const MAX_FRAME_S: f32 = 0.5;
 /// Fastest a player may edit terrain, edits per second.
 pub const MAX_EDITS_PER_S: f64 = 20.0;
 
@@ -176,6 +178,8 @@ pub struct RealmState {
     /// Where edit logs are saved (None: not saved).
     data_dir: Option<PathBuf>,
     corrections: u64,
+    /// Print each correction and dropped input (`--verbose`).
+    verbose: bool,
 }
 
 /// A development stand-in for a player: walks a circle at walking pace, so
@@ -243,7 +247,15 @@ impl RealmState {
             last_edit: HashMap::new(),
             data_dir: None,
             corrections: 0,
+            verbose: false,
         }
+    }
+
+    /// Prints each correction, and input dropped for claiming more time
+    /// than has passed.
+    pub fn with_verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
     }
 
     /// Sets how far (in realm chunks) players hear about changes.
@@ -645,19 +657,28 @@ impl RealmState {
         rules: &MoveRules,
         p: &mut Player,
         report: &MoveReport,
+        verbose: bool,
     ) -> bool {
         let skip = p.next_frame.wrapping_sub(report.first_frame);
         if report.inputs.is_empty() || skip as usize > report.inputs.len() || skip >= 1 << 31 {
             return false;
         }
         for f in &report.inputs[skip as usize..] {
+            // Unreal lets a hitch run to 0.4 s (8 steps of 0.05), and so does the mover.
             let dt = if f.dt.is_finite() {
-                f.dt.clamp(0.0, 0.1)
+                f.dt.clamp(0.0, MAX_FRAME_S)
             } else {
                 0.0
             };
             if dt > p.budget + rules.input_slack_s {
-                break; // more time than has passed: the rest is dropped
+                // More time than has passed: the rest is dropped.
+                if verbose {
+                    eprintln!(
+                        "nexus_server: input beyond the time passed dropped (budget {:.3} s)",
+                        p.budget
+                    );
+                }
+                break;
             }
             p.budget -= dt;
             let input = MoveInput {
@@ -740,14 +761,14 @@ impl Realm for RealmState {
         &mut self,
         player: PlayerId,
         report: &MoveReport,
-    ) -> Result<Vec<Outgoing>, [f32; 3]> {
+    ) -> Result<Vec<Outgoing>, MoveState> {
         let state = &report.state;
         let next_frame = report.first_frame.wrapping_add(report.inputs.len() as u32);
         let Some(mut p) = self.players.get(&player).copied() else {
             // The first move places the player. (Checking it against the
             // realm's spawn points waits for the gateway.)
             if !movement::finite(state) {
-                return Err([0.0; 3]);
+                return Err(MoveState::default());
             }
             let now = ChunkCoord::from_world(state.pos);
             self.players.insert(
@@ -772,6 +793,7 @@ impl Realm for RealmState {
                 &self.def.movement,
                 &mut p,
                 report,
+                self.verbose,
             ),
             None => false,
         };
@@ -809,11 +831,31 @@ impl Realm for RealmState {
             }
             Err(sim) => {
                 self.corrections += 1;
-                p.state.pos = sim.position;
-                p.state.vel = sim.velocity;
+                if self.verbose {
+                    eprintln!(
+                        "nexus_server: corrected player {player} ({}): reported {:?} {}, simulated {:?} {:?} v {:?}, frame {}",
+                        if replayed { "replayed" } else { "implausible" },
+                        state.pos,
+                        if state.flags & MOVE_AIRBORNE != 0 { "airborne" } else { "grounded" },
+                        sim.position,
+                        sim.mode,
+                        sim.velocity,
+                        p.next_frame,
+                    );
+                }
+                p.state = MoveState {
+                    pos: sim.position,
+                    vel: sim.velocity,
+                    yaw: p.state.yaw,
+                    flags: if sim.mode == MoveMode::Falling {
+                        MOVE_AIRBORNE
+                    } else {
+                        0
+                    },
+                };
                 p.chunk = ChunkCoord::from_world(sim.position);
                 self.players.insert(player, p);
-                Err(sim.position)
+                Err(p.state)
             }
         }
     }
@@ -1015,7 +1057,8 @@ mod tests {
         assert!(r.player_moved(1, &bare([20.0, 0.0, 0.0])).is_ok());
         r.tick(Duration::from_millis(33));
         assert_eq!(
-            r.player_moved(1, &bare([5000.0, 0.0, 0.0])),
+            r.player_moved(1, &bare([5000.0, 0.0, 0.0]))
+                .map_err(|s| s.pos),
             Err([20.0, 0.0, 0.0])
         );
         assert_eq!(r.position(1), Some([20.0, 0.0, 0.0]));
@@ -1189,12 +1232,12 @@ mod sim_tests {
                 inputs: &self.frames[first..],
             };
             let out = r.player_moved(self.id, &report);
-            if let Err(at) = out {
-                // The game snaps to the correction; so does this client.
-                self.sim.position = at;
-                self.sim.velocity = r.players[&self.id].sim.velocity;
+            if let Err(state) = out {
+                // The game takes on the server's state; so does this client.
+                self.sim = character_from(&state);
+                assert_eq!(self.sim, r.players[&self.id].sim);
             }
-            out
+            out.map_err(|s| s.pos)
         }
     }
 

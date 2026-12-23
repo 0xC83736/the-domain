@@ -17,6 +17,7 @@
 //! --data-dir DIR   where sandbox edits are saved (default
 //!                  realm-data/<realm> beside the executable)
 //! --no-save        keep edits in memory only (tests)
+//! --verbose        print each correction
 //! --interest-radius N  how far players hear about changes, in 16 m
 //!                  realm chunks (default 8)
 //! --dev            accept tickets minted with the public development key
@@ -63,6 +64,7 @@ fn run() -> Result<(), String> {
     let mut collision_file: Option<String> = None;
     let mut data_dir: Option<PathBuf> = None;
     let mut save = true;
+    let mut verbose = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -76,6 +78,7 @@ fn run() -> Result<(), String> {
             "--collision-file" => collision_file = Some(value()?),
             "--data-dir" => data_dir = Some(value()?.into()),
             "--no-save" => save = false,
+            "--verbose" => verbose = true,
             "--interest-radius" => {
                 radius = value()?
                     .parse()
@@ -141,7 +144,9 @@ fn run() -> Result<(), String> {
         }
         c
     });
-    let mut realm = RealmState::new(def).with_interest_radius(radius);
+    let mut realm = RealmState::new(def)
+        .with_interest_radius(radius)
+        .with_verbose(verbose);
     if let Some(world) = collision {
         realm = realm.with_collision(world);
     }

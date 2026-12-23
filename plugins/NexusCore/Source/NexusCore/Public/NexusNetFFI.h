@@ -11,7 +11,9 @@
  * what happened), and send every request through nexus_net_send_request as
  * bytes from a request encoder (nexus_net_encode_*). Report the player's
  * movement with nexus_net_send_move every frame or so, and read the other
- * players near them with nexus_net_remote_players (ADR-010).
+ * players near them with nexus_net_remote_players (ADR-010). Record each
+ * frame's input with nexus_net_record_input; moves carry it, and the server
+ * replays it to check them (ADR-012).
  *
  * Ownership: nexus_net_client_connect -> owned client, release with
  * nexus_net_client_destroy. Every function is null-safe. A client has no
@@ -38,10 +40,18 @@ extern "C"
         NEXUS_NET_EVENT_CLAIM_RESULT = 3,
         NEXUS_NET_EVENT_CELL_CLAIMED = 4,
         NEXUS_NET_EVENT_REFUSED = 5,
-        /** The server rejected a move: put the character at pos. */
+        /** The server rejected a move: put the character at pos, moving at vel; code = 1 if in the air. */
         NEXUS_NET_EVENT_CORRECTED = 6,
-        /** A request done with nothing more to say (SetLook). */
+        /** A request done with nothing more to say (SetLook, EditTerrain, SyncZone). */
         NEXUS_NET_EVENT_OK = 7,
+        /** A zone's edit log follows from the start: regenerate it from its seed. text = zone. */
+        NEXUS_NET_EVENT_ZONE_RESET = 8,
+        /**
+         * One terrain edit, in the server's order. text = zone, cell[0] = its
+         * index in the zone's log, pos = centre (cm from the zone's minimum
+         * corner), value = radius, code = 1 build / 0 dig.
+         */
+        NEXUS_NET_EVENT_TERRAIN_EDITED = 9,
     };
 
     enum : uint32_t
@@ -70,8 +80,12 @@ extern "C"
         /** CLAIM_RESULT: a NEXUS_NET_CLAIM_* value. */
         uint32_t code;
         int32_t cell[3];
-        /** CORRECTED: where the character should be (world cm). */
+        /** CORRECTED: where the character should be (world cm). TERRAIN_EDITED: the edit's centre. */
         float pos[3];
+        /** TERRAIN_EDITED: the edit's radius. */
+        float value;
+        /** CORRECTED: the character's velocity, cm/s. */
+        float vel[3];
         /** CONNECTED: this player. CLAIM_RESULT and CELL_CLAIMED: the cell's owner. */
         uint64_t player;
         /** UTF-8, NUL-terminated. CONNECTED: realm. DISCONNECTED, REFUSED: reason. CELL_CLAIMED: zone. */
@@ -112,6 +126,24 @@ extern "C"
 
     /** Encodes a SetLook request carrying an appearance block; returns its length, 0 on failure. */
     size_t nexus_net_encode_set_look(const uint8_t* block, size_t len, uint8_t* out, size_t cap);
+
+    /**
+     * Encodes an EditTerrain request: a sphere of radius cm at x, y, z (cm
+     * from the zone's minimum corner); add non-zero builds, zero digs.
+     * Returns its length, 0 on failure.
+     */
+    size_t nexus_net_encode_edit_terrain(const char* zone, float x, float y, float z, float radius, uint32_t add,
+                                         uint8_t* out, size_t cap);
+
+    /** Encodes a SyncZone request (answered with ZONE_RESET then TERRAIN_EDITED events); 0 on failure. */
+    size_t nexus_net_encode_sync_zone(const char* zone, uint8_t* out, size_t cap);
+
+    /**
+     * Records one frame of input after the character moved with it: the
+     * requested direction in world XY (length up to 1), the frame's seconds,
+     * and whether a jump started.
+     */
+    void nexus_net_record_input(NexusNetClient* client, float dir_x, float dir_y, float dt, uint32_t jump);
 
     /** Copies the appearance block a look hash names into out; returns its length, 0 if it hasn't arrived. */
     size_t nexus_net_look(const NexusNetClient* client, uint64_t hash, uint8_t* out, size_t cap);

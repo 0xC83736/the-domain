@@ -129,7 +129,7 @@ bool FNetMovementTest::RunTest(const FString& Parameters)
         return true;
     }
     TSharedRef<FState> S = MakeShared<FState>();
-    S->Server = FPlatformProcess::CreateProc(*Exe, TEXT("--realm Regolith --port 5712 --dev"), false, true, true,
+    S->Server = FPlatformProcess::CreateProc(*Exe, TEXT("--realm Regolith --port 5712 --dev --no-save"), false, true, true,
                                              nullptr, 0, nullptr, nullptr);
     if (!TestTrue(TEXT("nexus_server started"), S->Server.IsValid()))
     {

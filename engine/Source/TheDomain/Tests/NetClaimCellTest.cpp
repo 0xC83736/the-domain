@@ -133,7 +133,7 @@ bool FNetClaimCellTest::RunTest(const FString& Parameters)
         return true;
     }
     TSharedRef<FState> S = MakeShared<FState>();
-    S->Server = FPlatformProcess::CreateProc(*Exe, *FString::Printf(TEXT("--realm Regolith --port 5711 --dev")),
+    S->Server = FPlatformProcess::CreateProc(*Exe, *FString::Printf(TEXT("--realm Regolith --port 5711 --dev --no-save")),
                                              /*bLaunchDetached=*/false, /*bLaunchHidden=*/true,
                                              /*bLaunchReallyHidden=*/true, nullptr, 0, nullptr, nullptr);
     if (!TestTrue(TEXT("nexus_server started"), S->Server.IsValid()))

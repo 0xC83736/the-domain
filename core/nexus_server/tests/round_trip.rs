@@ -381,22 +381,17 @@ fn an_impossible_move_is_corrected_and_later_moves_reconciled() {
     });
     // Unless the server saw the second move first (it may, being
     // unreliable): then that one was the one rejected.
-    assert!(
-        corrected
-            == ClientEvent::Corrected {
-                pos: [30.0, 0.0, 0.0]
-            }
-            || corrected
-                == ClientEvent::Corrected {
-                    pos: [0.0, 0.0, 0.0]
-                },
-        "{corrected:?}"
-    );
-
-    // Back where the server says, moves are accepted again: no more corrections.
-    let ClientEvent::Corrected { pos } = corrected else {
+    let ClientEvent::Corrected { pos, vel, airborne } = corrected else {
         unreachable!()
     };
+    assert!(
+        pos == [30.0, 0.0, 0.0] || pos == [0.0, 0.0, 0.0],
+        "{corrected:?}"
+    );
+    // Standing still, on the ground: as she last was.
+    assert_eq!((vel, airborne), ([0.0; 3], false));
+
+    // Back where the server says, moves are accepted again: no more corrections.
     let mut events = Vec::new();
     for i in 0..20 {
         alice.send_move(at(pos[0] + i as f32 * 5.0));
@@ -590,7 +585,7 @@ fn a_move_its_input_does_not_explain_is_corrected() {
     let corrected: Vec<_> = events
         .iter()
         .filter_map(|e| match e {
-            ClientEvent::Corrected { pos } => Some(*pos),
+            ClientEvent::Corrected { pos, .. } => Some(*pos),
             _ => None,
         })
         .collect();

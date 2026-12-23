@@ -25,6 +25,12 @@ class UMaterialInterface;
  * they are lost when play ends. The editor viewport never loads or saves
  * edits.
  *
+ * Online (connected to a realm server that knows the zone), the server
+ * owns the edits (ADR-012): the zone is regenerated and the server's edit
+ * log replayed onto it, edits are sent to the server rather than applied,
+ * and arrive back with everyone else's in the server's order. Nothing is
+ * saved locally then; leaving the server goes back to the local save.
+ *
  * Meshing runs in parallel across chunks (ParallelFor) and blocks the
  * calling thread until done; collision is cooked asynchronously.
  */
@@ -113,6 +119,36 @@ public:
     UFUNCTION(BlueprintCallable, Category = "Nexus|Sandbox Zone")
     bool ApplySphereEdit(FVector WorldLocation, float Radius, bool bAdd);
 
+    /** True while a realm server owns this zone's edits. */
+    UFUNCTION(BlueprintPure, Category = "Nexus|Sandbox Zone")
+    bool IsServerOwned() const { return bServerOwned; }
+
+    /**
+     * Hands the zone's edits to a realm server: stops saving locally (and
+     * saves what was pending first). The server's log arrives next.
+     */
+    void BeginServerSync();
+
+    /** The server's log follows from the start: regenerate from the seed. */
+    void ResetForServer();
+
+    /**
+     * Applies an edit the server sent (centre in cm from the zone's minimum
+     * corner, the server's frame), noting the chunks to re-mesh on the next
+     * FlushServerEdits. Index is its place in the server's log: edits
+     * already applied are skipped. Returns true if it was applied.
+     */
+    bool ApplyServerEdit(int32 Index, FVector ZoneLocalCenter, float Radius, bool bAdd);
+
+    /** Re-meshes the chunks server edits changed since the last flush. */
+    void FlushServerEdits();
+
+    /** Back to playing alone: regenerate and load the local save. */
+    void EndServerSync();
+
+    /** A world location in the server's frame for this zone: cm from its minimum corner. */
+    FVector ToZoneLocal(FVector WorldLocation) const;
+
     /** Regenerates the terrain from the current properties (drops edits). */
     UFUNCTION(BlueprintCallable, CallInEditor, Category = "Nexus|Sandbox Zone")
     void RebuildZone();
@@ -136,6 +172,10 @@ private:
 
     /** Edits made since the last save. */
     bool bEditsDirty = false;
+    bool bServerOwned = false;
+    /** Chunks server edits changed, not yet re-meshed (Min.X > Max.X: none). */
+    FIntVector PendingMin = FIntVector(INT32_MAX);
+    FIntVector PendingMax = FIntVector(INT32_MIN);
     FTimerHandle AutosaveTimer;
 
     /** Rust zone; not a UPROPERTY (rebuilt from properties on load/play). */
