@@ -642,6 +642,7 @@ def build():
     plot.set_editor_property("zone_size_in_chunks", unreal.IntVector(2, 2, 1))
     plot.set_editor_property("voxel_size", 50.0)
     plot.set_editor_property("material", mi["plot"])
+    plot.set_editor_property("persistence_id", "Concourse.CreatorPlot")  # builds survive leaving
     finish(plot, "CreatorPlot_Terrain", f)
     for i, (x0, x1, y0, y1) in enumerate([(px0 - 0.5, px1 + 0.5, py0 - 0.5, py0), (px0 - 0.5, px1 + 0.5, py1, py1 + 0.5),
                                           (px0 - 0.5, px0, py0, py1), (px1, px1 + 0.5, py0, py1)]):

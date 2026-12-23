@@ -335,6 +335,7 @@ def build():
     site.set_editor_property("voxel_size", 50.0)
     site.set_editor_property("seed", 1969)
     site.set_editor_property("material", mi["dust"])
+    site.set_editor_property("persistence_id", "Regolith.DigSite")  # digs survive leaving
     finish(site, "DigSite_Terrain", f)
     for i, (x0, x1, y0, y1) in enumerate([(-D - 0.5, D + 0.5, -D - 0.5, -D), (-D - 0.5, D + 0.5, D, D + 0.5),
                                           (-D - 0.5, -D, -D, D), (D, D + 0.5, -D, D)]):

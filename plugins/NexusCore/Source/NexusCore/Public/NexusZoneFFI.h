@@ -63,7 +63,19 @@ extern "C"
     NexusChunkMesh* nexus_zone_mesh_chunk(const NexusZone* zone, int32_t cx, int32_t cy, int32_t cz);
     bool nexus_zone_mesh_view(const NexusChunkMesh* mesh, NexusMeshView* out_view);
     void nexus_zone_mesh_destroy(NexusChunkMesh* mesh);
+
+    /** Edits in the zone's log (core/nexus_world/src/persist.rs). */
+    uint32_t nexus_zone_edit_count(const NexusZone* zone);
+    /** Writes the edit save if capacity is enough; always returns its size (0 = null zone). */
+    size_t nexus_zone_save_edits(const NexusZone* zone, uint8_t* out, size_t capacity);
+    /** Replays a save; returns the edit count, or a NEXUS_ZONE_LOAD_* code (zone unchanged). */
+    int64_t nexus_zone_load_edits(NexusZone* zone, const uint8_t* data, size_t len);
 }
+
+/** nexus_zone_load_edits results (mirror the Rust constants). */
+constexpr int64_t NEXUS_ZONE_LOAD_BAD_ARGS = -1;
+constexpr int64_t NEXUS_ZONE_LOAD_CORRUPT = -2;
+constexpr int64_t NEXUS_ZONE_LOAD_CONFIG_MISMATCH = -3;
 
 static_assert(sizeof(NexusZoneDesc) == 24, "NexusZoneDesc must match the Rust #[repr(C)] layout");
 static_assert(sizeof(NexusChunkRange) == 24, "NexusChunkRange must match the Rust #[repr(C)] layout");
@@ -118,6 +130,27 @@ public:
      * Const and thread-safe w.r.t. other MeshChunk calls on this zone.
      */
     bool MeshChunk(const FIntVector& Chunk, FNexusChunkMeshData& Out) const;
+
+    /** Edits that changed the zone since it was created (each one is saved). */
+    int32 GetEditCount() const;
+
+    /** The zone's config and edit log in the nexus_world save format. False if invalid. */
+    bool SaveEdits(TArray<uint8>& OutBytes) const;
+
+    enum class ELoadResult : uint8
+    {
+        Loaded,
+        /** Not a valid save (or no zone). */
+        Corrupt,
+        /** Saved for a zone with another size, voxel size or seed. */
+        ConfigMismatch,
+    };
+
+    /**
+     * Replays a save onto the zone (meant for a freshly created one). On
+     * anything but Loaded the zone is unchanged. Re-mesh every chunk after.
+     */
+    ELoadResult LoadEdits(const TArray<uint8>& Bytes, int32& OutEditCount);
 
 private:
     NexusZone* Handle = nullptr;

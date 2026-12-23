@@ -25,11 +25,13 @@
 //! A zone has no internal locking. `nexus_zone_mesh_chunk` only reads the
 //! zone, so it may run on several threads at once for the same zone, but
 //! never concurrently with `nexus_zone_apply_sphere` or `nexus_zone_destroy`
-//! on that zone.
+//! on that zone. The same goes for `nexus_zone_save_edits` (reads) and
+//! `nexus_zone_load_edits` (writes, like an edit).
 
 use std::ptr;
 
 use crate::mesher::ChunkMesh;
+use crate::persist::PersistError;
 use crate::zone::{EditMode, Zone, ZoneConfig};
 
 /// Zone construction parameters (C layout).
@@ -230,10 +232,154 @@ pub unsafe extern "C" fn nexus_zone_mesh_destroy(mesh: *mut ChunkMesh) {
     }
 }
 
+/// Number of edits in the zone's log (see [`crate::persist`]); 0 if `zone`
+/// is null.
+///
+/// # Safety
+/// `zone` must be null or a live zone.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_zone_edit_count(zone: *const Zone) -> u32 {
+    zone.as_ref().map_or(0, |z| z.edits().len() as u32)
+}
+
+/// Writes the zone's edit save into `out` and returns its size in bytes.
+/// Call it with a null `out` (or a too-small `capacity`) to learn the size:
+/// then nothing is written, and the size is still returned. Returns 0 only
+/// if `zone` is null (a save is never empty).
+///
+/// # Safety
+/// `zone` must be null or a live zone; `out` null or writable for
+/// `capacity` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_zone_save_edits(
+    zone: *const Zone,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    let Some(zone) = zone.as_ref() else {
+        return 0;
+    };
+    let bytes = zone.save_edits();
+    if !out.is_null() && capacity >= bytes.len() {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+    }
+    bytes.len()
+}
+
+/// `nexus_zone_load_edits`: a null zone or data pointer.
+pub const NEXUS_ZONE_LOAD_BAD_ARGS: i64 = -1;
+/// `nexus_zone_load_edits`: the bytes are not a valid save.
+pub const NEXUS_ZONE_LOAD_CORRUPT: i64 = -2;
+/// `nexus_zone_load_edits`: the save was made for a zone with another size,
+/// voxel size or seed.
+pub const NEXUS_ZONE_LOAD_CONFIG_MISMATCH: i64 = -3;
+
+/// Replays a save from [`nexus_zone_save_edits`] onto the zone. Returns the
+/// number of edits replayed, or a negative `NEXUS_ZONE_LOAD_*` code, in
+/// which case the zone is unchanged. Re-mesh every chunk after a load.
+///
+/// # Safety
+/// `zone` must be null or a live zone not used concurrently elsewhere;
+/// `data` null or readable for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_zone_load_edits(
+    zone: *mut Zone,
+    data: *const u8,
+    len: usize,
+) -> i64 {
+    let Some(zone) = zone.as_mut() else {
+        return NEXUS_ZONE_LOAD_BAD_ARGS;
+    };
+    if data.is_null() {
+        return NEXUS_ZONE_LOAD_BAD_ARGS;
+    }
+    match zone.load_edits(std::slice::from_raw_parts(data, len)) {
+        Ok(n) => n as i64,
+        Err(PersistError::ConfigMismatch { .. }) => NEXUS_ZONE_LOAD_CONFIG_MISMATCH,
+        Err(_) => NEXUS_ZONE_LOAD_CORRUPT,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::slice;
+
+    #[test]
+    fn save_and_load_edits_roundtrip() {
+        unsafe {
+            assert_eq!(nexus_zone_edit_count(ptr::null()), 0);
+            assert_eq!(nexus_zone_save_edits(ptr::null(), ptr::null_mut(), 0), 0);
+            assert_eq!(
+                nexus_zone_load_edits(ptr::null_mut(), [0u8].as_ptr(), 1),
+                NEXUS_ZONE_LOAD_BAD_ARGS
+            );
+
+            let zone = nexus_zone_create(&desc());
+            assert!(nexus_zone_apply_sphere(
+                zone,
+                800.0,
+                800.0,
+                640.0,
+                400.0,
+                false,
+                ptr::null_mut()
+            ));
+            assert!(nexus_zone_apply_sphere(
+                zone,
+                1600.0,
+                900.0,
+                900.0,
+                200.0,
+                true,
+                ptr::null_mut()
+            ));
+            assert_eq!(nexus_zone_edit_count(zone), 2);
+
+            // Ask for the size, then fill a buffer of exactly that size.
+            let size = nexus_zone_save_edits(zone, ptr::null_mut(), 0);
+            assert!(size > 0);
+            let mut small = vec![0u8; size - 1];
+            assert_eq!(
+                nexus_zone_save_edits(zone, small.as_mut_ptr(), small.len()),
+                size
+            );
+            assert!(
+                small.iter().all(|&b| b == 0),
+                "too-small buffer was written"
+            );
+            let mut buf = vec![0u8; size];
+            assert_eq!(
+                nexus_zone_save_edits(zone, buf.as_mut_ptr(), buf.len()),
+                size
+            );
+
+            let fresh = nexus_zone_create(&desc());
+            assert_eq!(
+                nexus_zone_load_edits(fresh, ptr::null(), 0),
+                NEXUS_ZONE_LOAD_BAD_ARGS
+            );
+            assert_eq!(
+                nexus_zone_load_edits(fresh, buf.as_ptr(), 3),
+                NEXUS_ZONE_LOAD_CORRUPT
+            );
+            assert_eq!(nexus_zone_load_edits(fresh, buf.as_ptr(), buf.len()), 2);
+            assert_eq!(nexus_zone_edit_count(fresh), 2);
+
+            let mut other = desc();
+            other.seed += 1;
+            let mismatched = nexus_zone_create(&other);
+            assert_eq!(
+                nexus_zone_load_edits(mismatched, buf.as_ptr(), buf.len()),
+                NEXUS_ZONE_LOAD_CONFIG_MISMATCH
+            );
+            assert_eq!(nexus_zone_edit_count(mismatched), 0);
+
+            for z in [zone, fresh, mismatched] {
+                nexus_zone_destroy(z);
+            }
+        }
+    }
 
     fn desc() -> NexusZoneDesc {
         NexusZoneDesc {

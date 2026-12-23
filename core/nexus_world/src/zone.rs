@@ -61,6 +61,19 @@ pub enum EditMode {
     Remove,
 }
 
+/// One recorded sphere edit, in zone-local world units.
+///
+/// A zone keeps every edit that changed it, in order. Replaying the log on
+/// a zone freshly built from the same [`ZoneConfig`] rebuilds the edited
+/// terrain bit for bit, because replay runs the same code as the live edit.
+/// See [`crate::persist`] for the on-disk form.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SphereEdit {
+    pub center: [f32; 3],
+    pub radius: f32,
+    pub mode: EditMode,
+}
+
 /// Inclusive range of chunk coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChunkRange {
@@ -81,6 +94,8 @@ pub struct Zone {
     /// Cells per axis (`chunks * CHUNK_SIZE`).
     dims: [i32; 3],
     octree: Octree,
+    /// Every edit that changed the zone since it was built, in order.
+    edits: Vec<SphereEdit>,
 }
 
 impl Zone {
@@ -117,6 +132,7 @@ impl Zone {
             config,
             dims,
             octree,
+            edits: Vec::new(),
         })
     }
 
@@ -128,6 +144,7 @@ impl Zone {
             config,
             dims,
             octree: Octree::new(max as u32, AIR),
+            edits: Vec::new(),
         })
     }
 
@@ -161,6 +178,11 @@ impl Zone {
 
     pub fn octree(&self) -> &Octree {
         &self.octree
+    }
+
+    /// Every edit that changed this zone since it was built, oldest first.
+    pub fn edits(&self) -> &[SphereEdit] {
+        &self.edits
     }
 
     /// Density at sample `(x, y, z)`; boundary and outside samples are air.
@@ -229,6 +251,11 @@ impl Zone {
         }
         self.octree.collapse();
         let (mn, mx) = changed?;
+        self.edits.push(SphereEdit {
+            center,
+            radius,
+            mode,
+        });
         // Cell `c` reads samples c..=c+1 for its corners and c-1..=c+2 for
         // normals, so a changed sample `s` affects cells s-2..=s+1.
         let mut range = ChunkRange {
