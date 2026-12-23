@@ -11,6 +11,12 @@
 //! --public IP      address players reach it at (default: the bind address)
 //! --realm-file F   the realm's layout (JSON, see realms/); default: the
 //!                  built-in file for --realm
+//! --collision-file F  the realm's static collision (JSON, see realms/);
+//!                  default: the built-in file for --realm. Without
+//!                  collision, moves are only checked for plausibility
+//! --data-dir DIR   where sandbox edits are saved (default
+//!                  realm-data/<realm> beside the executable)
+//! --no-save        keep edits in memory only (tests)
 //! --interest-radius N  how far players hear about changes, in 16 m
 //!                  realm chunks (default 8)
 //! --dev            accept tickets minted with the public development key
@@ -24,12 +30,18 @@
 //! Prints "nexus_server: listening on ADDR" once ready.
 
 use nexus_net::{NetServer, DEV_KEY};
-use nexus_server::{RealmDef, RealmState, DEFAULT_INTEREST_RADIUS};
+use nexus_server::{
+    builtin_collision, default_data_dir, CollisionWorld, RealmDef, RealmState,
+    DEFAULT_INTEREST_RADIUS,
+};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Server ticks per second.
 const TICK_HZ: u32 = 30;
+/// How often changed edit logs are written.
+const SAVE_EVERY: Duration = Duration::from_secs(2);
 
 fn main() {
     if let Err(e) = run() {
@@ -48,6 +60,9 @@ fn run() -> Result<(), String> {
     let mut key: Option<[u8; 32]> = None;
     let mut max_players = 64usize;
     let mut bots = 0usize;
+    let mut collision_file: Option<String> = None;
+    let mut data_dir: Option<PathBuf> = None;
+    let mut save = true;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -58,6 +73,9 @@ fn run() -> Result<(), String> {
             "--bind" => bind = value()?.parse().map_err(|e| format!("--bind: {e}"))?,
             "--public" => public = Some(value()?.parse().map_err(|e| format!("--public: {e}"))?),
             "--realm-file" => realm_file = Some(value()?),
+            "--collision-file" => collision_file = Some(value()?),
+            "--data-dir" => data_dir = Some(value()?.into()),
+            "--no-save" => save = false,
             "--interest-radius" => {
                 radius = value()?
                     .parse()
@@ -91,6 +109,17 @@ fn run() -> Result<(), String> {
         None => RealmDef::builtin(&realm_id),
     };
     let realm_id = def.realm.clone();
+    let collision = match collision_file {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("--collision-file {path}: {e}"))?;
+            Some(
+                CollisionWorld::from_json(&text)
+                    .map_err(|e| format!("--collision-file {path}: {e}"))?,
+            )
+        }
+        None => builtin_collision(&realm_id),
+    };
     let zones: Vec<_> = def.zones.iter().map(|z| z.id.clone()).collect();
 
     let mut server = NetServer::bind(
@@ -100,23 +129,43 @@ fn run() -> Result<(), String> {
         max_players,
     )
     .map_err(|e| e.to_string())?;
-    // Bots walk round the middle of the first zone, at its floor.
+    // Bots walk round the middle of the first zone: at its floor, or
+    // dropped from its top onto the terrain if the server has collision.
+    let simulates = collision.is_some();
     let centre = def.zones.first().map_or([0.0; 3], |z| {
         let mut c = z.cell_centre([z.cells[0] / 2, z.cells[1] / 2, 0]);
         c[0] -= z.cell_cm / 2.0;
         c[1] -= z.cell_cm / 2.0;
+        if simulates {
+            c[2] = z.origin_cm[2] + z.cells[2] as f32 * z.cell_cm;
+        }
         c
     });
-    let mut realm = RealmState::new(def)
-        .with_interest_radius(radius)
-        .with_bots(bots, centre);
-    println!("nexus_server: realm {realm_id}, zones {zones:?}, interest radius {radius} chunks");
+    let mut realm = RealmState::new(def).with_interest_radius(radius);
+    if let Some(world) = collision {
+        realm = realm.with_collision(world);
+    }
+    if save {
+        let dir = data_dir.unwrap_or_else(|| default_data_dir(&realm_id));
+        println!("nexus_server: saving edits in {}", dir.display());
+        realm = realm.with_data_dir(dir);
+    }
+    let mut realm = realm.with_bots(bots, centre);
+    println!(
+        "nexus_server: realm {realm_id}, zones {zones:?}, interest radius {radius} chunks, {}",
+        if simulates {
+            "simulating movement"
+        } else {
+            "no collision: plausibility checks only"
+        }
+    );
     println!("nexus_server: listening on {}", server.public_addr());
 
     let tick = Duration::from_secs(1) / TICK_HZ;
     let mut last = Instant::now();
     let mut players = 0;
     let mut claims = 0;
+    let mut saved = Instant::now();
     loop {
         let start = Instant::now();
         server
@@ -127,6 +176,12 @@ fn run() -> Result<(), String> {
             players = server.players().len();
             claims = realm.claim_count();
             println!("nexus_server: {players} players, {claims} claims");
+        }
+        if saved.elapsed() >= SAVE_EVERY {
+            saved = Instant::now();
+            for e in realm.save() {
+                eprintln!("nexus_server: not saved: {e}");
+            }
         }
         if let Some(rest) = tick.checked_sub(start.elapsed()) {
             std::thread::sleep(rest);

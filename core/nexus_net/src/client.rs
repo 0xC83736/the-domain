@@ -38,6 +38,10 @@ pub enum ClientEvent {
 /// Moves remembered for reconciliation: a couple of seconds' worth.
 const MOVE_HISTORY: usize = 128;
 
+/// How much input each move repeats, so a lost move loses none: the frames
+/// of the last quarter second, at most [`MAX_INPUT_FRAMES`].
+const INPUT_WINDOW_S: f32 = 0.25;
+
 /// Looks kept by hash; the oldest go first beyond this.
 const LOOK_CACHE: usize = 1024;
 
@@ -56,6 +60,9 @@ pub struct NetClient {
     remotes: RemoteView,
     looks: HashMap<u64, Vec<u8>>,
     look_order: VecDeque<u64>,
+    /// Recent input frames, newest last, and the number of the next one.
+    inputs: VecDeque<InputFrame>,
+    next_frame: u32,
 }
 
 impl NetClient {
@@ -82,6 +89,8 @@ impl NetClient {
             remotes: RemoteView::default(),
             looks: HashMap::new(),
             look_order: VecDeque::new(),
+            inputs: VecDeque::new(),
+            next_frame: 0,
         })
     }
 
@@ -109,8 +118,33 @@ impl NetClient {
         Some(id)
     }
 
+    /// Records one frame of the player's input, after the game has moved
+    /// their character with it (ADR-012). Call it every frame while
+    /// connected; the next [`NetClient::send_move`] sends it.
+    pub fn record_input(&mut self, frame: InputFrame) {
+        if !self.is_connected() {
+            return;
+        }
+        self.inputs.push_back(frame);
+        self.next_frame = self.next_frame.wrapping_add(1);
+        // Keep the newest frames covering the window.
+        let mut covered = 0.0;
+        let mut keep = 0;
+        for f in self.inputs.iter().rev() {
+            if keep == MAX_INPUT_FRAMES || (keep > 0 && covered >= INPUT_WINDOW_S) {
+                break;
+            }
+            covered += f.dt.max(0.0);
+            keep += 1;
+        }
+        while self.inputs.len() > keep {
+            self.inputs.pop_front();
+        }
+    }
+
     /// Reports the player's movement, unreliably: call it every frame or
-    /// so. Returns the move's sequence number, or None unless connected.
+    /// so. It carries the recent input frames. Returns the move's sequence
+    /// number, or None unless connected.
     pub fn send_move(&mut self, state: MoveState) -> Option<u32> {
         if !self.is_connected() {
             return None;
@@ -118,9 +152,17 @@ impl NetClient {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         let epoch = self.epoch;
+        let inputs: Vec<InputFrame> = self.inputs.iter().copied().collect();
+        let first_frame = self.next_frame.wrapping_sub(inputs.len() as u32);
         self.client.send_message(
             CHANNEL_SNAPSHOTS,
-            encode(&ClientMessage::Move { epoch, seq, state }),
+            encode(&ClientMessage::Move {
+                epoch,
+                seq,
+                state,
+                first_frame,
+                inputs,
+            }),
         );
         if self.sent.len() == MOVE_HISTORY {
             self.sent.pop_front();

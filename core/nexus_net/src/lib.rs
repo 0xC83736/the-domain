@@ -32,7 +32,7 @@ pub mod ticket;
 
 pub use client::{ClientEvent, NetClient};
 pub use protocol::*;
-pub use server::{NetServer, Outgoing, Realm};
+pub use server::{MoveReport, NetServer, Outgoing, Realm};
 pub use ticket::{Ticket, DEV_KEY};
 
 use thiserror::Error;

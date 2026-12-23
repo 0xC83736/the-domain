@@ -1,7 +1,8 @@
-//! Movement plausibility (ADR-010): the realm server has no collision
-//! geometry yet, so it doesn't simulate characters; it checks that each
-//! reported move could have happened in the time since the last accepted
-//! one, and rejects the rest.
+//! Movement rules. With a realm's collision the server replays players'
+//! input through the mover and allows reports within `tolerance_cm` of
+//! where it got (ADR-012). Without it, or when input is missing, it falls
+//! back to plausibility (ADR-010): could the reported move have happened in
+//! the time since the last accepted one?
 
 use nexus_net::MoveState;
 use serde::Deserialize;
@@ -23,6 +24,12 @@ pub struct MoveRules {
     /// Time stood still that counts toward the next move, at most, s; so
     /// waiting doesn't bank a teleport.
     pub max_elapsed_s: f32,
+    /// Farthest a reported position may be from the server's simulation
+    /// before the player is corrected, cm.
+    pub tolerance_cm: f32,
+    /// Input time a player may send beyond the real time that has passed,
+    /// s (their clock and ours tick at slightly different moments).
+    pub input_slack_s: f32,
 }
 
 impl Default for MoveRules {
@@ -33,6 +40,8 @@ impl Default for MoveRules {
             max_fall_cm_s: 6000.0,
             slack_cm: 150.0,
             max_elapsed_s: 0.5,
+            tolerance_cm: 30.0,
+            input_slack_s: 0.25,
         }
     }
 }

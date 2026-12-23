@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 4;
+pub const PROTOCOL_VERSION: u64 = 5;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -45,7 +45,38 @@ pub enum Request {
     /// at most [`MAX_LOOK_BYTES`]. The server doesn't read it; the game
     /// encodes and decodes it (ADR-011).
     SetLook(Vec<u8>),
+    /// Dig or build in a sandbox zone (ADR-012). The server applies it in
+    /// its order and tells everyone in the realm with
+    /// [`Notice::TerrainEdited`], the sender included; clients change their
+    /// terrain only when that arrives.
+    EditTerrain(TerrainEdit),
+    /// Send me a sandbox zone's whole edit log ([`Notice::ZoneEdits`]), so
+    /// my copy of the zone matches the server's.
+    SyncZone(String),
 }
+
+/// One sphere edit to a sandbox zone, named by its persistence id
+/// ("Regolith.DigSite"). `center` is relative to the zone's minimum corner,
+/// in cm, as the zone's own edit log stores it.
+#[derive(Encode, Decode, Clone, Debug, PartialEq)]
+pub struct TerrainEdit {
+    pub zone: String,
+    pub center: [f32; 3],
+    pub radius: f32,
+    /// Build (true) or dig (false).
+    pub add: bool,
+}
+
+/// An edit in a zone's log, without the zone's name.
+#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq)]
+pub struct ZoneEdit {
+    pub center: [f32; 3],
+    pub radius: f32,
+    pub add: bool,
+}
+
+/// Most edits one [`Notice::ZoneEdits`] carries; longer logs come in parts.
+pub const ZONE_EDITS_PER_NOTICE: usize = 1024;
 
 /// The largest appearance block a player may set.
 pub const MAX_LOOK_BYTES: usize = 256;
@@ -96,6 +127,19 @@ pub enum Notice {
         hash: u64,
         block: Vec<u8>,
     },
+    /// The server applied a terrain edit; it is edit number `index` (from
+    /// 0) of the zone's log.
+    TerrainEdited {
+        index: u32,
+        edit: TerrainEdit,
+    },
+    /// Part of a zone's edit log, from edit number `from`. `from == 0`
+    /// starts over: rebuild the zone's terrain, then apply these.
+    ZoneEdits {
+        zone: String,
+        from: u32,
+        edits: Vec<ZoneEdit>,
+    },
 }
 
 /// [`MoveState::flags`]: the character is in the air (jumping or falling).
@@ -115,6 +159,36 @@ pub struct MoveState {
     pub flags: u8,
 }
 
+/// One frame of the player's input, for the server to move their
+/// character with (ADR-012): the direction they asked to move in, how long
+/// the frame was, and whether jump was pressed.
+#[derive(Encode, Decode, Clone, Copy, Debug, Default, PartialEq)]
+pub struct InputFrame {
+    /// World XY, length up to 1, in 1/32767ths.
+    pub dir: [i16; 2],
+    /// Seconds.
+    pub dt: f32,
+    pub jump: bool,
+}
+
+impl InputFrame {
+    pub fn new(dir: [f32; 2], dt: f32, jump: bool) -> Self {
+        let q = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        Self {
+            dir: [q(dir[0]), q(dir[1])],
+            dt,
+            jump,
+        }
+    }
+
+    pub fn direction(&self) -> [f32; 2] {
+        self.dir.map(|v| f32::from(v) / 32767.0)
+    }
+}
+
+/// Most input frames one move carries.
+pub const MAX_INPUT_FRAMES: usize = 64;
+
 /// One other player in a [`ServerMessage::Snapshot`].
 #[derive(Encode, Decode, Clone, Copy, Debug, PartialEq)]
 pub struct PlayerSnapshot {
@@ -133,11 +207,16 @@ pub enum ClientMessage {
     /// The player's own movement, every frame or so, on
     /// [`CHANNEL_SNAPSHOTS`] (ADR-010). `seq` counts up per move; `epoch`
     /// is the last [`ServerMessage::Correction`]'s, so the server can ignore
-    /// moves made before the client heard of a correction.
+    /// moves made before the client heard of a correction. `inputs` are the
+    /// player's most recent input frames, numbered from `first_frame`; they
+    /// overlap the previous moves' so a lost packet loses no input
+    /// (ADR-012).
     Move {
         epoch: u16,
         seq: u32,
         state: MoveState,
+        first_frame: u32,
+        inputs: Vec<InputFrame>,
     },
 }
 
@@ -228,6 +307,49 @@ mod tests {
             .collect();
         let bytes = encode(&ServerMessage::Snapshot { time: 1.0, players });
         assert!(bytes.len() < 4000, "{} bytes", bytes.len());
+    }
+
+    #[test]
+    fn input_frames_keep_direction_to_a_thirty_thousandth() {
+        let f = InputFrame::new([std::f32::consts::FRAC_1_SQRT_2, -1.0], 1.0 / 60.0, true);
+        let d = f.direction();
+        assert!((d[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 2.0e-5);
+        assert_eq!(d[1], -1.0);
+        let m = ClientMessage::Move {
+            epoch: 1,
+            seq: 2,
+            state: MoveState::default(),
+            first_frame: 40,
+            inputs: vec![f; 8],
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+    }
+
+    #[test]
+    fn terrain_messages_round_trip() {
+        let edit = TerrainEdit {
+            zone: "Regolith.DigSite".into(),
+            center: [100.0, 200.0, 300.0],
+            radius: 150.0,
+            add: false,
+        };
+        let m = ServerMessage::Notice(Notice::TerrainEdited { index: 3, edit });
+        assert_eq!(decode::<ServerMessage>(&encode(&m)), Some(m));
+        let log = ServerMessage::Notice(Notice::ZoneEdits {
+            zone: "Regolith.DigSite".into(),
+            from: 0,
+            edits: vec![
+                ZoneEdit {
+                    center: [1.0, 2.0, 3.0],
+                    radius: 50.0,
+                    add: true,
+                };
+                ZONE_EDITS_PER_NOTICE
+            ],
+        });
+        let bytes = encode(&log);
+        assert!(bytes.len() < 20 * 1024, "{} bytes", bytes.len());
+        assert_eq!(decode::<ServerMessage>(&bytes), Some(log));
     }
 
     #[test]

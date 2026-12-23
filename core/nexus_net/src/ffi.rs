@@ -17,7 +17,7 @@ use std::time::Duration;
 /// A client and the events not yet handed to the game.
 pub struct NexusNetClient {
     client: NetClient,
-    pending: VecDeque<ClientEvent>,
+    pending: VecDeque<NexusNetEvent>,
 }
 
 pub const NEXUS_NET_CONNECTING: u32 = 0;
@@ -34,8 +34,16 @@ pub const NEXUS_NET_EVENT_CELL_CLAIMED: u32 = 4;
 pub const NEXUS_NET_EVENT_REFUSED: u32 = 5;
 /// The server rejected a move: put the character at `pos` (ADR-010).
 pub const NEXUS_NET_EVENT_CORRECTED: u32 = 6;
-/// A request done with nothing more to say (SetLook).
+/// A request done with nothing more to say (SetLook, EditTerrain, SyncZone).
 pub const NEXUS_NET_EVENT_OK: u32 = 7;
+/// Start a sandbox zone over from its generated terrain: the server's
+/// edit log follows as TERRAIN_EDITED events. `text`: the zone.
+pub const NEXUS_NET_EVENT_ZONE_RESET: u32 = 8;
+/// Apply an edit to a sandbox zone (ADR-012). `text`: the zone; `cell[0]`:
+/// the edit's number in the zone's log; `pos`: its centre, relative to the
+/// zone's minimum corner (cm); `value`: its radius (cm); `code`: 1 to
+/// build, 0 to dig.
+pub const NEXUS_NET_EVENT_TERRAIN_EDITED: u32 = 9;
 
 pub const NEXUS_NET_CLAIM_GRANTED: u32 = 0;
 pub const NEXUS_NET_CLAIM_ALREADY_YOURS: u32 = 1;
@@ -53,8 +61,11 @@ pub struct NexusNetEvent {
     /// CLAIM_RESULT: a NEXUS_NET_CLAIM_* value.
     pub code: u32,
     pub cell: [i32; 3],
-    /// CORRECTED: where the character should be (world cm).
+    /// CORRECTED: where the character should be (world cm). TERRAIN_EDITED:
+    /// the edit's centre.
     pub pos: [f32; 3],
+    /// TERRAIN_EDITED: the edit's radius.
+    pub value: f32,
     /// CONNECTED: this player. CLAIM_RESULT and CELL_CLAIMED: the cell's owner.
     pub player: u64,
     /// UTF-8, NUL-terminated (cut short if needed). CONNECTED: the realm.
@@ -70,6 +81,7 @@ impl NexusNetEvent {
             code: 0,
             cell: [0; 3],
             pos: [0.0; 3],
+            value: 0.0,
             player: 0,
             text: [0; NEXUS_NET_TEXT_BYTES],
         }
@@ -85,7 +97,44 @@ impl NexusNetEvent {
         self
     }
 
-    fn from_event(event: &ClientEvent) -> Self {
+    fn terrain(zone: &str, index: u32, center: [f32; 3], radius: f32, add: bool) -> Self {
+        Self {
+            cell: [index as i32, 0, 0],
+            pos: center,
+            value: radius,
+            code: u32::from(add),
+            ..Self::new(NEXUS_NET_EVENT_TERRAIN_EDITED)
+        }
+        .with_text(zone)
+    }
+
+    /// The events a client event becomes: usually one; a zone's edit log
+    /// becomes one per edit; looks become none (the client caches them).
+    fn from_event(event: &ClientEvent) -> Vec<Self> {
+        match event {
+            ClientEvent::Notice(Notice::Look { .. }) => Vec::new(),
+            ClientEvent::Notice(Notice::TerrainEdited { index, edit }) => vec![Self::terrain(
+                &edit.zone,
+                *index,
+                edit.center,
+                edit.radius,
+                edit.add,
+            )],
+            ClientEvent::Notice(Notice::ZoneEdits { zone, from, edits }) => {
+                let reset =
+                    (*from == 0).then(|| Self::new(NEXUS_NET_EVENT_ZONE_RESET).with_text(zone));
+                reset
+                    .into_iter()
+                    .chain(edits.iter().enumerate().map(|(i, e)| {
+                        Self::terrain(zone, from + i as u32, e.center, e.radius, e.add)
+                    }))
+                    .collect()
+            }
+            other => vec![Self::from_single(other)],
+        }
+    }
+
+    fn from_single(event: &ClientEvent) -> Self {
         match event {
             ClientEvent::Connected { player, realm } => Self {
                 player: *player,
@@ -128,8 +177,9 @@ impl NexusNetEvent {
                 request_id: *id,
                 ..Self::new(NEXUS_NET_EVENT_OK)
             },
-            // Looks are cached by the client, never handed over as events.
-            ClientEvent::Notice(Notice::Look { .. }) => Self::new(0),
+            ClientEvent::Notice(
+                Notice::Look { .. } | Notice::TerrainEdited { .. } | Notice::ZoneEdits { .. },
+            ) => unreachable!("handled by from_event"),
             ClientEvent::Notice(Notice::CellClaimed { cell, owner }) => Self {
                 cell: cell.cell,
                 player: *owner,
@@ -396,6 +446,74 @@ pub unsafe extern "C" fn nexus_net_encode_set_look(
     write_out(&encode(&request), out, cap)
 }
 
+/// Encodes an EditTerrain request (ADR-012) for [`nexus_net_send_request`]:
+/// a sphere of `radius` cm at `x, y, z`, relative to the zone's minimum
+/// corner; `add` non-zero builds, zero digs. Returns its length, or 0 if
+/// `zone` is bad or `out` too small.
+///
+/// # Safety
+/// `zone` must be a NUL-terminated string; `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_edit_terrain(
+    zone: *const c_char,
+    x: f32,
+    y: f32,
+    z: f32,
+    radius: f32,
+    add: u32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let Some(zone) = str_arg(zone) else {
+        return 0;
+    };
+    let request = Request::EditTerrain(TerrainEdit {
+        zone: zone.to_owned(),
+        center: [x, y, z],
+        radius,
+        add: add != 0,
+    });
+    write_out(&encode(&request), out, cap)
+}
+
+/// Encodes a SyncZone request: the server answers with the zone's whole
+/// edit log, as a ZONE_RESET event and then TERRAIN_EDITED events.
+///
+/// # Safety
+/// `zone` must be a NUL-terminated string; `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_sync_zone(
+    zone: *const c_char,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let Some(zone) = str_arg(zone) else {
+        return 0;
+    };
+    write_out(&encode(&Request::SyncZone(zone.to_owned())), out, cap)
+}
+
+/// Records one frame of the player's input after the game moved their
+/// character with it: the requested direction in world XY (length up to
+/// 1), the frame's length in seconds, and whether jump was pressed
+/// (ADR-012). Call it every frame while connected; moves carry it.
+///
+/// # Safety
+/// `client` must be a live client (or null).
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_record_input(
+    client: *mut NexusNetClient,
+    dir_x: f32,
+    dir_y: f32,
+    dt: f32,
+    jump: u32,
+) {
+    if let Some(c) = client.as_mut() {
+        c.client
+            .record_input(InputFrame::new([dir_x, dir_y], dt, jump != 0));
+    }
+}
+
 /// Copies the appearance block `hash` names into `out` (up to `cap`
 /// bytes) and returns its length, or 0 if it hasn't arrived.
 ///
@@ -432,7 +550,8 @@ pub unsafe extern "C" fn nexus_net_poll_events(
     };
     let dt = Duration::from_secs_f32(dt_seconds.clamp(0.0, 1.0));
     let events = c.client.update(dt);
-    c.pending.extend(events);
+    c.pending
+        .extend(events.iter().flat_map(NexusNetEvent::from_event));
     if out.is_null() {
         return 0;
     }
@@ -441,8 +560,94 @@ pub unsafe extern "C" fn nexus_net_poll_events(
         let Some(event) = c.pending.pop_front() else {
             break;
         };
-        out.add(n).write(NexusNetEvent::from_event(&event));
+        out.add(n).write(event);
         n += 1;
     }
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(e: &NexusNetEvent) -> &str {
+        let end = e.text.iter().position(|b| *b == 0).unwrap_or(e.text.len());
+        std::str::from_utf8(&e.text[..end]).unwrap()
+    }
+
+    #[test]
+    fn a_zone_log_becomes_a_reset_then_one_event_per_edit() {
+        let edit = |x: f32, add| ZoneEdit {
+            center: [x, 2.0, 3.0],
+            radius: 150.0,
+            add,
+        };
+        let log = ClientEvent::Notice(Notice::ZoneEdits {
+            zone: "Regolith.DigSite".into(),
+            from: 0,
+            edits: vec![edit(1.0, false), edit(5.0, true)],
+        });
+        let events = NexusNetEvent::from_event(&log);
+        let kinds: Vec<_> = events.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                NEXUS_NET_EVENT_ZONE_RESET,
+                NEXUS_NET_EVENT_TERRAIN_EDITED,
+                NEXUS_NET_EVENT_TERRAIN_EDITED
+            ]
+        );
+        assert!(events.iter().all(|e| text(e) == "Regolith.DigSite"));
+        let last = &events[2];
+        assert_eq!(
+            (last.cell[0], last.pos, last.value, last.code),
+            (1, [5.0, 2.0, 3.0], 150.0, 1)
+        );
+
+        // A later part carries on numbering, without a reset.
+        let more = ClientEvent::Notice(Notice::ZoneEdits {
+            zone: "Regolith.DigSite".into(),
+            from: 1024,
+            edits: vec![edit(9.0, false)],
+        });
+        let events = NexusNetEvent::from_event(&more);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            (events[0].kind, events[0].cell[0], events[0].code),
+            (NEXUS_NET_EVENT_TERRAIN_EDITED, 1024, 0)
+        );
+
+        // Looks are kept by the client, not passed on.
+        let look = ClientEvent::Notice(Notice::Look {
+            hash: 1,
+            block: vec![1],
+        });
+        assert!(NexusNetEvent::from_event(&look).is_empty());
+    }
+
+    #[test]
+    fn terrain_requests_encode_and_bad_arguments_are_refused() {
+        let mut out = [0u8; 256];
+        let zone = c"Regolith.DigSite";
+        let n = unsafe {
+            nexus_net_encode_edit_terrain(
+                zone.as_ptr(),
+                1.0,
+                2.0,
+                3.0,
+                150.0,
+                1,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert!(n > 0);
+        let n = unsafe { nexus_net_encode_sync_zone(zone.as_ptr(), out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        let n =
+            unsafe { nexus_net_encode_sync_zone(std::ptr::null(), out.as_mut_ptr(), out.len()) };
+        assert_eq!(n, 0);
+        let n = unsafe { nexus_net_encode_sync_zone(zone.as_ptr(), out.as_mut_ptr(), 2) };
+        assert_eq!(n, 0);
+    }
 }

@@ -1,10 +1,12 @@
 //! Real clients and a real server over UDP on loopback: connect with a
 //! ticket, claim cells, hear about nearby claims (and only nearby ones),
 //! see nearby players move, get corrected after an impossible move; bad
-//! tickets and hostile messages get nowhere.
+//! tickets and hostile messages get nowhere; terrain edits reach everyone
+//! holding the zone; with collision, input that doesn't match the reported
+//! position is corrected.
 
 use nexus_net::*;
-use nexus_server::{MoveRules, RealmDef, RealmState};
+use nexus_server::{CollisionWorld, MoveRules, RealmDef, RealmState};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -33,15 +35,39 @@ impl TestServer {
     }
 
     fn start_with(rules: MoveRules) -> Self {
+        Self::launch(rules, false)
+    }
+
+    /// A Regolith server that simulates movement on a floor whose top is
+    /// at z = 0 (plus the dig site's terrain).
+    fn start_simulating() -> Self {
+        Self::launch(
+            MoveRules {
+                max_speed_cm_s: 1.0e9,
+                max_rise_cm_s: 1.0e9,
+                max_fall_cm_s: 1.0e9,
+                ..MoveRules::default()
+            },
+            true,
+        )
+    }
+
+    fn launch(rules: MoveRules, simulate: bool) -> Self {
         let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let mut server = NetServer::bind(local, local, DEV_KEY, 8).unwrap();
         let addr = server.public_addr();
+        // Built before the clients start: the terrain takes a while.
+        let mut def = RealmDef::builtin("Regolith");
+        def.movement = rules;
+        let mut realm = RealmState::new(def).with_interest_radius(2);
+        if simulate {
+            let floor = r#"{"realm":"Regolith","shapes":[
+                {"actor":"Floor","box":{"centre":[0,0,-50],"half":[20000,20000,50]}}]}"#;
+            realm = realm.with_collision(CollisionWorld::from_json(floor).unwrap());
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = std::thread::spawn(move || {
-            let mut def = RealmDef::builtin("Regolith");
-            def.movement = rules;
-            let mut realm = RealmState::new(def).with_interest_radius(2);
             let mut last = Instant::now();
             while !flag.load(Ordering::Relaxed) {
                 let now = Instant::now();
@@ -444,4 +470,131 @@ fn a_look_set_by_one_player_reaches_another_once() {
             ..
         }
     ));
+}
+
+/// Sends a request and returns its response, and whether a notice
+/// matching `then` came with it or soon after.
+fn ask(
+    client: &mut NetClient,
+    request: Request,
+    then: impl Fn(&ClientEvent) -> bool,
+) -> (Response, bool) {
+    let id = client.send(request).expect("connected");
+    let mut response = None;
+    let mut heard = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && (response.is_none() || !heard) {
+        for e in client.update(STEP) {
+            match e {
+                ClientEvent::Response { id: i, response: r } if i == id => response = Some(r),
+                e if then(&e) => heard = true,
+                _ => {}
+            }
+        }
+        std::thread::sleep(STEP);
+    }
+    (response.expect("a response"), heard)
+}
+
+/// Sends a request and waits for its response and a notice matching
+/// `then` (which may arrive with the response, or before it).
+fn request_then(
+    client: &mut NetClient,
+    request: Request,
+    then: impl Fn(&ClientEvent) -> bool,
+) -> Response {
+    let (response, heard) = ask(client, request, then);
+    assert!(heard, "no notice; the response was {response:?}");
+    response
+}
+
+#[test]
+fn terrain_edits_reach_everyone_holding_the_zone() {
+    let server = TestServer::start_simulating();
+    let mut alice = connect(server.addr, 1001, &DEV_KEY);
+    let mut bob = connect(server.addr, 1002, &DEV_KEY);
+    welcomed(&mut alice);
+    welcomed(&mut bob);
+    stand_at(&mut alice, NEAR);
+    stand_at(&mut bob, FAR);
+    let zone = "Regolith.DigSite".to_owned();
+
+    // Bob holds the zone (from far away); its log is empty so far.
+    let empty_log = |e: &ClientEvent| matches!(e, ClientEvent::Notice(Notice::ZoneEdits { from: 0, edits, .. }) if edits.is_empty());
+    assert_eq!(
+        request_then(&mut bob, Request::SyncZone(zone.clone()), empty_log),
+        Response::Ok
+    );
+
+    // Build a lump in the middle of the site (an edit that changes
+    // nothing, such as digging air, is answered but not passed on).
+    let dig = TerrainEdit {
+        zone: zone.clone(),
+        center: [3200.0, 3200.0, 800.0],
+        radius: 200.0,
+        add: true,
+    };
+    let heard = ClientEvent::Notice(Notice::TerrainEdited {
+        index: 0,
+        edit: dig.clone(),
+    });
+    assert_eq!(
+        request_then(&mut alice, Request::EditTerrain(dig.clone()), |e| *e
+            == heard),
+        Response::Ok
+    );
+    wait_for(&mut bob, "alice's edit", |e| *e == heard);
+
+    // Out of reach is refused.
+    let far = TerrainEdit {
+        center: [100.0, 100.0, 800.0],
+        ..dig
+    };
+    let (refused, heard) = ask(&mut alice, Request::EditTerrain(far), |e| {
+        matches!(e, ClientEvent::Notice(Notice::TerrainEdited { .. }))
+    });
+    assert!(matches!(refused, Response::Refused { .. }) && !heard);
+
+    // Someone joining later gets the log.
+    let mut carol = connect(server.addr, 1003, &DEV_KEY);
+    welcomed(&mut carol);
+    let one_edit = |e: &ClientEvent| matches!(e, ClientEvent::Notice(Notice::ZoneEdits { from: 0, edits, .. }) if edits.len() == 1);
+    assert_eq!(
+        request_then(&mut carol, Request::SyncZone(zone), one_edit),
+        Response::Ok
+    );
+}
+
+#[test]
+fn a_move_its_input_does_not_explain_is_corrected() {
+    let server = TestServer::start_simulating();
+    let mut alice = connect(server.addr, 1001, &DEV_KEY);
+    welcomed(&mut alice);
+    // Standing on the floor, outside the dig site.
+    let standing = [5000.0, 0.0, 90.15];
+    stand_at(&mut alice, standing);
+
+    // Input says stand still; the reports say she ran 5 m. The
+    // plausibility rules here would allow it; the simulation doesn't.
+    let mut events = Vec::new();
+    for i in 0..15 {
+        alice.record_input(InputFrame::new([0.0, 0.0], 1.0 / 30.0, false));
+        alice.send_move(MoveState {
+            pos: [standing[0] + 35.0 * i as f32, 0.0, standing[2]],
+            ..Default::default()
+        });
+        events.extend(alice.update(STEP));
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    events.extend(listen(&mut alice, 200));
+    let corrected: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            ClientEvent::Corrected { pos } => Some(*pos),
+            _ => None,
+        })
+        .collect();
+    assert!(!corrected.is_empty(), "{events:?}");
+    // Put back near where she stood (the client adds what it has moved since).
+    assert!((corrected[0][2] - standing[2]).abs() < 5.0, "{corrected:?}");
 }

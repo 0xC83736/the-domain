@@ -21,9 +21,11 @@ const BRAKING_SUB_STEP: f32 = 1.0 / 33.0;
 const FLOOR_SWEEP_INSET: f32 = 0.5;
 
 /// The tuning of one character, in Unreal's names and units. The defaults
-/// are Unreal's, with this project's jump and air control.
+/// are Unreal's, with this project's jump and air control. Realm files
+/// (`core/nexus_server/realms/*.json`) set the fields that differ.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+#[serde(default)]
 pub struct MoveParams {
     pub capsule_radius: f32,
     /// Half the capsule's full height, hemispheres included (Unreal's).
@@ -904,5 +906,30 @@ mod tests {
         assert_eq!(s.mode, MoveMode::Walking, "{:?}", s);
         let s = run(&w, &p, s, FORWARD, 3.0);
         assert!(s.position[2] > -1000.0, "{:?}", s);
+    }
+
+    #[test]
+    fn walks_on_a_keyed_triangle_mesh_until_it_is_removed() {
+        let mut w = CollisionWorld::default();
+        // A 40 m square of two triangles, its corner at (-2000, -2000, 0).
+        let verts = [
+            [0.0, 0.0, 0.0],
+            [4000.0, 0.0, 0.0],
+            [4000.0, 4000.0, 0.0],
+            [0.0, 4000.0, 0.0],
+        ];
+        assert!(w.set_keyed_mesh(7, [-2000.0, -2000.0, 0.0], &verts, &[0, 1, 2, 0, 2, 3]));
+        assert_eq!(w.len(), 1);
+        let p = MoveParams::default();
+        let s = run(&w, &p, standing(&p, 0.0, 0.0, 0.0), FORWARD, 1.0);
+        assert_eq!(s.mode, MoveMode::Walking, "{s:?}");
+        assert!(s.position[0] > 400.0);
+        let feet = s.position[2] - p.capsule_half_height;
+        assert!((feet - 2.15).abs() < 0.6, "feet at {feet}");
+
+        w.set_keyed_mesh(7, [0.0; 3], &[], &[]);
+        assert!(w.is_empty());
+        let s = step(&w, &p, &s, &MoveInput::default(), DT);
+        assert_eq!(s.mode, MoveMode::Falling);
     }
 }

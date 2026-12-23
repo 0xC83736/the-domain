@@ -1,0 +1,17 @@
+{
+  "realm": "Concourse",
+  "zones": [
+    {
+      "id": "Concourse.CreatorPlot",
+      "origin_cm": [-7600.0, -7600.0, -650.0],
+      "cell_cm": 1600.0,
+      "cells": [2, 2, 1],
+      "voxel_cm": 50.0,
+      "seed": 1337
+    }
+  ],
+  "character": {
+    "capsule_radius": 34.0,
+    "capsule_half_height": 88.0
+  }
+}
