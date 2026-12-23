@@ -18,6 +18,18 @@ pub struct Outgoing {
     pub notice: Notice,
 }
 
+/// One move a player reported: where their game put them, and the input
+/// that got them there (ADR-012).
+#[derive(Clone, Copy, Debug)]
+pub struct MoveReport<'a> {
+    pub state: MoveState,
+    /// The number of `inputs[0]`; later frames count up from it.
+    pub first_frame: u32,
+    /// Recent input frames, oldest first, at most [`MAX_INPUT_FRAMES`].
+    /// They overlap earlier reports'; skip the ones already applied.
+    pub inputs: &'a [InputFrame],
+}
+
 /// A realm's authoritative state, as far as the network is concerned: it
 /// answers requests, says what changed and decides who hears about it
 /// (area of interest). `nexus_server` implements it.
@@ -32,15 +44,16 @@ pub trait Realm {
     /// Time passed (once per update, before any message is handled).
     fn tick(&mut self, _dt: Duration) {}
 
-    /// `player` reported a move. Accept it with `Ok`, and what they should
-    /// now hear about (e.g. the state of the area they just moved into), or
-    /// reject it as implausible with `Err` and where they really are; the
-    /// server then sends a [`ServerMessage::Correction`].
+    /// `player` reported a move (reports come in the order the player made
+    /// them). Accept it with `Ok`, and what they should now hear about
+    /// (e.g. the state of the area they just moved into), or reject it with
+    /// `Err` and the state their character is really in; the server then
+    /// sends a [`ServerMessage::Correction`].
     fn player_moved(
         &mut self,
         _player: PlayerId,
-        _state: &MoveState,
-    ) -> Result<Vec<Outgoing>, [f32; 3]> {
+        _report: &MoveReport,
+    ) -> Result<Vec<Outgoing>, MoveState> {
         Ok(Vec::new())
     }
 
@@ -136,37 +149,52 @@ impl NetServer {
 
         for player in self.server.clients_id() {
             // Moves first, so a request in the same tick is judged with the
-            // player where they now are. Only the newest current-epoch move
-            // matters: the realm judges it against the time since the last
-            // one it accepted.
+            // player where they now are. Every current-epoch move counts, in
+            // the order they were made: each carries input the realm
+            // replays (ADR-012).
             let epoch = self.epochs.get(&player).copied().unwrap_or(0);
-            let mut latest: Option<(u32, MoveState)> = None;
+            let mut moves: Vec<(u32, MoveState, u32, Vec<InputFrame>)> = Vec::new();
+            let mut crafted = false;
             while let Some(bytes) = self.server.receive_message(player, CHANNEL_SNAPSHOTS) {
                 match decode::<ClientMessage>(&bytes) {
                     Some(ClientMessage::Move {
                         epoch: e,
                         seq,
                         state,
-                    }) => {
-                        if e == epoch && latest.is_none_or(|(s, _)| seq > s) {
-                            latest = Some((seq, state));
+                        first_frame,
+                        inputs,
+                    }) if inputs.len() <= MAX_INPUT_FRAMES => {
+                        if e == epoch {
+                            moves.push((seq, state, first_frame, inputs));
                         }
                     }
                     _ => {
-                        self.server.disconnect(player); // crafted: see below
+                        crafted = true; // see below
                         break;
                     }
                 }
             }
-            if let Some((seq, state)) = latest {
-                match realm.player_moved(player, &state) {
+            if crafted {
+                self.server.disconnect(player);
+                continue;
+            }
+            moves.sort_by_key(|m| m.0);
+            moves.dedup_by_key(|m| m.0);
+            for (seq, state, first_frame, inputs) in moves {
+                let report = MoveReport {
+                    state,
+                    first_frame,
+                    inputs: &inputs,
+                };
+                match realm.player_moved(player, &report) {
                     Ok(out) => self.send_all(out),
-                    Err(pos) => {
+                    Err(state) => {
                         let epoch = epoch.wrapping_add(1);
                         self.epochs.insert(player, epoch);
-                        let correction = ServerMessage::Correction { epoch, seq, pos };
+                        let correction = ServerMessage::Correction { epoch, seq, state };
                         self.server
                             .send_message(player, CHANNEL_RELIABLE, encode(&correction));
+                        break; // the rest were made before the correction
                     }
                 }
             }

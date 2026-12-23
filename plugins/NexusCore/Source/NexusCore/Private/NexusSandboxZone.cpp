@@ -88,7 +88,7 @@ void ANexusSandboxZone::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
     // Leaving the level (travel, quit, end of PIE): keep what was dug.
     GetWorldTimerManager().ClearTimer(AutosaveTimer);
-    if (bEditsDirty)
+    if (bEditsDirty && !bServerOwned)
     {
         SaveEdits();
     }
@@ -175,8 +175,88 @@ void ANexusSandboxZone::RemeshChunks(const FIntVector& Min, const FIntVector& Ma
     }
 }
 
+FVector ANexusSandboxZone::ToZoneLocal(FVector WorldLocation) const
+{
+    return GetActorTransform().InverseTransformPosition(WorldLocation);
+}
+
+void ANexusSandboxZone::BeginServerSync()
+{
+    if (bServerOwned)
+    {
+        return;
+    }
+    if (bEditsDirty)
+    {
+        SaveEdits(); // what was dug alone stays in the local save
+    }
+    bServerOwned = true;
+    UE_LOG(LogNexusSandboxZone, Log, TEXT("%s: the realm server owns %s's edits now"), *GetName(), *PersistenceId);
+}
+
+void ANexusSandboxZone::ResetForServer()
+{
+    RebuildZone();
+    bEditsDirty = false;
+    PendingMin = FIntVector(INT32_MAX);
+    PendingMax = FIntVector(INT32_MIN);
+}
+
+bool ANexusSandboxZone::ApplyServerEdit(int32 Index, FVector ZoneLocalCenter, float Radius, bool bAdd)
+{
+    if (!bServerOwned || !Zone.IsValid())
+    {
+        return false;
+    }
+    const int32 Have = Zone.GetEditCount();
+    if (Index < Have)
+    {
+        return false; // already applied
+    }
+    UE_CLOG(Index > Have, LogNexusSandboxZone, Warning, TEXT("%s: server edit %d arrived after %d: some are missing"),
+            *GetName(), Index, Have);
+    FIntVector Min, Max;
+    if (!Zone.ApplySphere(ZoneLocalCenter, Radius, bAdd, Min, Max))
+    {
+        // The server applies only edits that change something, so this
+        // shouldn't happen; keep the log aligned anyway.
+        UE_LOG(LogNexusSandboxZone, Warning, TEXT("%s: server edit %d changed nothing here"), *GetName(), Index);
+        return false;
+    }
+    PendingMin = PendingMin.ComponentMin(Min);
+    PendingMax = PendingMax.ComponentMax(Max);
+    return true;
+}
+
+void ANexusSandboxZone::FlushServerEdits()
+{
+    if (PendingMin.X <= PendingMax.X)
+    {
+        RemeshChunks(PendingMin, PendingMax);
+    }
+    PendingMin = FIntVector(INT32_MAX);
+    PendingMax = FIntVector(INT32_MIN);
+}
+
+void ANexusSandboxZone::EndServerSync()
+{
+    if (!bServerOwned)
+    {
+        return;
+    }
+    bServerOwned = false;
+    RebuildZone();
+    bEditsDirty = false;
+    LoadSavedEdits();
+    UE_LOG(LogNexusSandboxZone, Log, TEXT("%s: back to the local save"), *GetName());
+}
+
 bool ANexusSandboxZone::ApplySphereEdit(FVector WorldLocation, float Radius, bool bAdd)
 {
+    if (bServerOwned)
+    {
+        return false; // edits go through the server (UNexusNetSubsystem::RequestTerrainEdit)
+    }
     // ADR-003: voxel edits are only legal inside a sandbox zone volume.
     if (const UNexusZoneRegistry* Registry = UNexusZoneRegistry::Get(this))
     {
@@ -267,6 +347,10 @@ void ANexusSandboxZone::LoadSavedEdits()
 
 bool ANexusSandboxZone::SaveEdits()
 {
+    if (bServerOwned)
+    {
+        return false; // the server keeps these
+    }
     const FString Path = GetSaveFilePath();
     TArray<uint8> Bytes;
     if (Path.IsEmpty() || !Zone.SaveEdits(Bytes))
@@ -288,7 +372,7 @@ bool ANexusSandboxZone::SaveEdits()
 
 void ANexusSandboxZone::Autosave()
 {
-    if (bEditsDirty)
+    if (bEditsDirty && !bServerOwned)
     {
         SaveEdits();
     }
@@ -302,5 +386,8 @@ void ANexusSandboxZone::ClearSavedEdits()
         IFileManager::Get().Delete(*Path, /*bRequireExists=*/false, /*bEvenReadOnly=*/true, /*bQuiet=*/true);
     }
     bEditsDirty = false;
-    RebuildZone();
+    if (!bServerOwned) // online, the terrain shown is the server's
+    {
+        RebuildZone();
+    }
 }

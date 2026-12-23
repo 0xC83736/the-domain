@@ -7,6 +7,7 @@
 
 struct NexusNetClient;
 class ANexusRemotePlayer;
+class ANexusSandboxZone;
 
 DECLARE_LOG_CATEGORY_EXTERN(LogNexusNet, Log, All);
 
@@ -56,6 +57,8 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FNexusNetDisconnected, const FString
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FNexusNetClaimAnswered, const FNexusClaimResult&, Result);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FNexusNetCorrected, FVector, Location);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FNexusNetRemotePlayerChanged, ANexusRemotePlayer*, Player);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FNexusNetTerrainRefused, int32, RequestId, const FString&, Reason);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FNexusNetZoneChanged, ANexusSandboxZone*, Zone);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FNexusNetCellClaimed, const FString&, Zone, FIntVector, Cell, int64,
                                                Owner);
 
@@ -73,10 +76,16 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FNexusNetCellClaimed, const FStri
  * the console: nexus.Connect 127.0.0.1:5000, nexus.Claim Regolith.DigSite 1 0 2,
  * nexus.Disconnect.
  *
- * While connected it reports the local pawn's movement every frame (up to
- * MoveRate a second). The server checks each move and corrects impossible
- * ones, and the subsystem puts the pawn where the correction says
- * (ADR-010). The server only tells a player about what happens near them
+ * While connected it records the local character's input every frame and
+ * reports its movement (up to MoveRate a second) with the recent input. The
+ * server replays the input through its own copy of the character mover and
+ * corrects moves that end up too far from where it got; the subsystem puts
+ * the pawn where the correction says (ADR-010, ADR-012).
+ *
+ * Sandbox zones with a PersistenceId are the server's while connected: the
+ * subsystem asks for each zone's edit log, replays it onto the zone, sends
+ * terrain edits to the server (RequestTerrainEdit, used by the terrain
+ * tool) and applies the edits the server sends, everyone's in one order. The server only tells a player about what happens near them
  * (area of interest, ADR-009), including the other players: each one in
  * range is shown as an ANexusRemotePlayer, interpolated between snapshots,
  * wearing their own avatar. The local pawn's avatar is sent whenever it
@@ -145,6 +154,21 @@ public:
     UFUNCTION(BlueprintPure, Category = "Nexus|Net")
     int64 GetKnownOwner(const FString& Zone, FIntVector Cell) const;
 
+    /**
+     * Asks the server to dig (bAdd false) or build a sphere of Radius cm at
+     * WorldLocation in Zone, which must be server-owned. Returns the request
+     * id, or 0 if not sent. The edit shows when the server sends it back;
+     * a refusal arrives through OnTerrainEditRefused.
+     */
+    int32 RequestTerrainEdit(ANexusSandboxZone* Zone, FVector WorldLocation, float Radius, bool bAdd);
+
+    /** True while a terrain edit request is waiting for the server's answer. */
+    bool IsTerrainRequestPending(int32 RequestId) const { return TerrainRequests.Contains(RequestId); }
+
+    /** How many server edits have been applied to the zone with this persistence id (-1: none synced). */
+    UFUNCTION(BlueprintPure, Category = "Nexus|Net")
+    int32 GetSyncedEditCount(const FString& ZoneId) const;
+
     /** Most moves reported to the server per second. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Nexus|Net")
     float MoveRate = 30.f;
@@ -185,6 +209,14 @@ public:
     UPROPERTY(BlueprintAssignable, Category = "Nexus|Net")
     FNexusNetClaimAnswered OnClaimAnswered;
 
+    /** The server refused a terrain edit this player asked for. */
+    UPROPERTY(BlueprintAssignable, Category = "Nexus|Net")
+    FNexusNetTerrainRefused OnTerrainEditRefused;
+
+    /** Server edits changed a zone (raised once per tick per zone). */
+    UPROPERTY(BlueprintAssignable, Category = "Nexus|Net")
+    FNexusNetZoneChanged OnZoneEdited;
+
     /** Somebody (perhaps this player) claimed a cell. */
     UPROPERTY(BlueprintAssignable, Category = "Nexus|Net")
     FNexusNetCellClaimed OnCellClaimed;
@@ -200,12 +232,19 @@ public:
 private:
     static FString CellKey(const FString& Zone, FIntVector Cell);
     void DropClient();
+    /** Records this frame's input of the local character. */
+    void RecordInput(float DeltaTime);
+    /** Hands the current world's zones to the server, if not done yet. */
+    void SyncZones();
+    /** Gives the zones back to their local saves. */
+    void ReleaseZones();
+    ANexusSandboxZone* SyncedZone(const FString& ZoneId) const;
     /** Reports the local pawn's movement if it's due (or Force). */
     void SendMove(float DeltaTime, bool bForce);
     /** Sends the local pawn's avatar if it changed since it was last sent. */
     void SendLookIfChanged();
-    /** Puts the local pawn where a correction says. */
-    void ApplyCorrection(const FVector& Location);
+    /** Puts the local pawn where a correction says, moving as it says. */
+    void ApplyCorrection(const FVector& Location, const FVector& Velocity, bool bAirborne);
     /** Spawns, moves and removes remote players to match the latest snapshots. */
     void SyncRemotePlayers();
     void RemoveRemotePlayers();
@@ -223,4 +262,14 @@ private:
     TMap<int64, TWeakObjectPtr<ANexusRemotePlayer>> RemotePlayers;
     TMap<int32, FNexusClaimResult> Results;
     TMap<FString, int64> KnownOwners;
+    /** Zones the server owns now, by persistence id. */
+    TMap<FString, TWeakObjectPtr<ANexusSandboxZone>> Zones;
+    /** The world those zones are in. */
+    TWeakObjectPtr<UWorld> ZonesWorld;
+    /** Terrain edit requests waiting for an answer. */
+    TSet<int32> TerrainRequests;
+    /** SyncZone requests waiting for an answer: the zone each asked for. */
+    TMap<int32, FString> SyncRequests;
+    /** JumpCurrentCount at the last recorded frame. */
+    int32 LastJumpCount = 0;
 };

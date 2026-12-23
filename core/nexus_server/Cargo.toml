@@ -17,6 +17,7 @@ bench = false
 
 [dependencies]
 nexus_net   = { path = "../nexus_net" }
+nexus_physics = { path = "../nexus_physics" }
 nexus_world = { path = "../nexus_world" }
 serde.workspace      = true
 serde_json.workspace = true

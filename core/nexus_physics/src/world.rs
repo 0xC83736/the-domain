@@ -7,6 +7,7 @@ use parry3d::math::{Pose, Rotation, Vector};
 use parry3d::query::{self, Ray, ShapeCastOptions};
 use parry3d::shape::{Capsule, SharedShape};
 use serde::Deserialize;
+use std::collections::HashMap;
 
 /// How far a sweep stops short of what it hits, so the next sweep starts
 /// clear of it. Unreal pulls hits back by about the same.
@@ -89,11 +90,16 @@ pub struct SweepHit {
     pub collider: usize,
 }
 
-/// Every static shape of a realm, ready for capsule sweeps.
+/// Every shape of a realm, ready for capsule sweeps: the level's static
+/// collision, plus keyed shapes that can be replaced, such as the meshes of
+/// sandbox terrain chunks.
 #[derive(Default)]
 pub struct CollisionWorld {
     realm: String,
-    colliders: Vec<Collider>,
+    /// Empty slots are keyed shapes that were removed.
+    colliders: Vec<Option<Collider>>,
+    keyed: HashMap<u64, usize>,
+    free: Vec<usize>,
 }
 
 impl CollisionWorld {
@@ -103,6 +109,7 @@ impl CollisionWorld {
         let mut world = CollisionWorld {
             realm: doc.realm,
             colliders: Vec::with_capacity(doc.shapes.len()),
+            ..Default::default()
         };
         for (index, s) in doc.shapes.into_iter().enumerate() {
             let (pose, shape) = match s.kind {
@@ -139,20 +146,83 @@ impl CollisionWorld {
 
     /// Adds one shape, posed in world space.
     pub fn add(&mut self, pose: Pose, shape: SharedShape) {
+        self.insert(pose, shape);
+    }
+
+    fn insert(&mut self, pose: Pose, shape: SharedShape) -> usize {
         let aabb = shape.compute_aabb(&pose);
-        self.colliders.push(Collider { pose, shape, aabb });
+        let c = Some(Collider { pose, shape, aabb });
+        match self.free.pop() {
+            Some(slot) => {
+                self.colliders[slot] = c;
+                slot
+            }
+            None => {
+                self.colliders.push(c);
+                self.colliders.len() - 1
+            }
+        }
+    }
+
+    /// Puts `shape` under `key`, replacing what was there; `None` removes
+    /// it.
+    pub fn set_keyed(&mut self, key: u64, shape: Option<(Pose, SharedShape)>) {
+        if let Some(slot) = self.keyed.remove(&key) {
+            self.colliders[slot] = None;
+            self.free.push(slot);
+        }
+        if let Some((pose, shape)) = shape {
+            let slot = self.insert(pose, shape);
+            self.keyed.insert(key, slot);
+        }
+    }
+
+    /// Adds a triangle mesh under `key` (replacing what was there), with
+    /// its vertices relative to `origin`; an empty mesh removes it. Returns
+    /// false if the mesh is malformed.
+    pub fn set_keyed_mesh(
+        &mut self,
+        key: u64,
+        origin: [f32; 3],
+        vertices: &[[f32; 3]],
+        indices: &[u32],
+    ) -> bool {
+        if indices.is_empty() {
+            self.set_keyed(key, None);
+            return true;
+        }
+        let verts = vertices.iter().map(|p| v(*p)).collect();
+        let tris = indices.as_chunks::<3>().0.to_vec();
+        match SharedShape::trimesh(verts, tris) {
+            Ok(mesh) => {
+                self.set_keyed(key, Some((Pose::from_translation(v(origin)), mesh)));
+                true
+            }
+            Err(_) => {
+                self.set_keyed(key, None);
+                false
+            }
+        }
+    }
+
+    fn live(&self) -> impl Iterator<Item = (usize, &Collider)> {
+        self.colliders
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.as_ref().map(|c| (i, c)))
     }
 
     pub fn realm(&self) -> &str {
         &self.realm
     }
 
+    /// How many shapes there are.
     pub fn len(&self) -> usize {
-        self.colliders.len()
+        self.colliders.len() - self.free.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.colliders.is_empty()
+        self.len() == 0
     }
 
     /// Sweeps `capsule`, centred at `from`, along `delta`; returns the first
@@ -171,7 +241,7 @@ impl CollisionWorld {
         };
 
         let mut best: Option<(f32, usize, query::ShapeCastHit)> = None;
-        for (i, c) in self.colliders.iter().enumerate() {
+        for (i, c) in self.live() {
             if !c.aabb.intersects(&bounds) {
                 continue;
             }
@@ -214,7 +284,7 @@ impl CollisionWorld {
     /// Normal of the face of `collider` under `point`, found by casting a
     /// short ray along `-towards`.
     pub fn face_normal(&self, collider: usize, point: Vector, towards: Vector) -> Option<Vector> {
-        let c = &self.colliders[collider];
+        let c = self.colliders.get(collider)?.as_ref()?;
         let ray = Ray::new(point + towards * 1.0, -towards);
         c.shape
             .cast_ray_and_get_normal(&c.pose, &ray, 3.0, false)
@@ -223,7 +293,7 @@ impl CollisionWorld {
 
     /// Normal of the first face straight below `point`, within `depth`.
     pub fn ground_normal(&self, collider: usize, point: Vector, depth: f32) -> Option<Vector> {
-        let c = &self.colliders[collider];
+        let c = self.colliders.get(collider)?.as_ref()?;
         let ray = Ray::new(point + Vector::Z, -Vector::Z);
         c.shape
             .cast_ray_and_get_normal(&c.pose, &ray, 1.0 + depth, false)
@@ -235,7 +305,7 @@ impl CollisionWorld {
     pub fn ray_down(&self, from: Vector, depth: f32) -> Option<(f32, Vector)> {
         let ray = Ray::new(from, -Vector::Z);
         let mut best: Option<(f32, Vector)> = None;
-        for c in &self.colliders {
+        for (_, c) in self.live() {
             if c.aabb.mins.x > from.x
                 || c.aabb.maxs.x < from.x
                 || c.aabb.mins.y > from.y
@@ -260,7 +330,7 @@ impl CollisionWorld {
         let pose = Pose::from_translation(at);
         let bounds = capsule.aabb(&pose);
         let mut worst: Option<(Vector, f32)> = None;
-        for c in &self.colliders {
+        for (_, c) in self.live() {
             if !c.aabb.intersects(&bounds) {
                 continue;
             }

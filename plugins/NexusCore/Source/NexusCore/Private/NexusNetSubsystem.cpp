@@ -1,6 +1,7 @@
 #include "NexusNetSubsystem.h"
 
 #include "Engine/GameInstance.h"
+#include "EngineUtils.h"
 #include "Engine/World.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/CharacterMovementComponent.h"
@@ -12,6 +13,7 @@
 #include "NexusAvatarComponent.h"
 #include "NexusNetFFI.h"
 #include "NexusRemotePlayer.h"
+#include "NexusSandboxZone.h"
 
 DEFINE_LOG_CATEGORY(LogNexusNet);
 
@@ -96,6 +98,7 @@ void UNexusNetSubsystem::Deinitialize()
 void UNexusNetSubsystem::DropClient()
 {
     RemoveRemotePlayers();
+    ReleaseZones();
     if (Client)
     {
         nexus_net_client_destroy(Client); // says goodbye to the server
@@ -131,6 +134,9 @@ bool UNexusNetSubsystem::ConnectWithTicket(const TArray<uint8>& Ticket)
     SinceMove = 0.f;
     CorrectionCount = 0;
     SentLook.Reset();
+    TerrainRequests.Reset();
+    SyncRequests.Reset();
+    LastJumpCount = 0;
     Client = nexus_net_client_connect(Ticket.GetData(), Ticket.Num());
     if (!Client)
     {
@@ -197,6 +203,102 @@ int64 UNexusNetSubsystem::GetKnownOwner(const FString& Zone, FIntVector Cell) co
     return Owner ? *Owner : 0;
 }
 
+int32 UNexusNetSubsystem::RequestTerrainEdit(ANexusSandboxZone* Zone, FVector WorldLocation, float Radius, bool bAdd)
+{
+    if (GetState() != ENexusNetState::Connected || !Zone || !Zone->IsServerOwned())
+    {
+        return 0;
+    }
+    const FVector Local = Zone->ToZoneLocal(WorldLocation);
+    const double Scale = FMath::Max(Zone->GetActorScale3D().GetAbsMax(), UE_KINDA_SMALL_NUMBER);
+    uint8 Bytes[256];
+    const size_t Len = nexus_net_encode_edit_terrain(TCHAR_TO_UTF8(*Zone->PersistenceId), float(Local.X),
+                                                     float(Local.Y), float(Local.Z), float(Radius / Scale),
+                                                     bAdd ? 1u : 0u, Bytes, sizeof(Bytes));
+    const int32 Id = Len ? static_cast<int32>(nexus_net_send_request(Client, Bytes, Len)) : 0;
+    if (Id)
+    {
+        TerrainRequests.Add(Id);
+    }
+    return Id;
+}
+
+int32 UNexusNetSubsystem::GetSyncedEditCount(const FString& ZoneId) const
+{
+    const ANexusSandboxZone* Zone = SyncedZone(ZoneId);
+    return Zone ? Zone->GetEditCount() : -1;
+}
+
+ANexusSandboxZone* UNexusNetSubsystem::SyncedZone(const FString& ZoneId) const
+{
+    const TWeakObjectPtr<ANexusSandboxZone>* Found = Zones.Find(ZoneId);
+    return Found ? Found->Get() : nullptr;
+}
+
+void UNexusNetSubsystem::SyncZones()
+{
+    UWorld* World = GetGameInstance() ? GetGameInstance()->GetWorld() : nullptr;
+    if (!Client || !World || ZonesWorld.Get() == World)
+    {
+        return;
+    }
+    ReleaseZones(); // another level: its zones are new
+    ZonesWorld = World;
+    for (TActorIterator<ANexusSandboxZone> It(World); It; ++It)
+    {
+        ANexusSandboxZone* Zone = *It;
+        if (Zone->PersistenceId.IsEmpty() || Zones.Contains(Zone->PersistenceId))
+        {
+            continue; // throwaway zones stay local
+        }
+        uint8 Bytes[256];
+        const size_t Len = nexus_net_encode_sync_zone(TCHAR_TO_UTF8(*Zone->PersistenceId), Bytes, sizeof(Bytes));
+        const int32 Id = Len ? static_cast<int32>(nexus_net_send_request(Client, Bytes, Len)) : 0;
+        if (Id)
+        {
+            Zone->BeginServerSync();
+            Zones.Add(Zone->PersistenceId, Zone);
+            SyncRequests.Add(Id, Zone->PersistenceId);
+        }
+    }
+}
+
+void UNexusNetSubsystem::ReleaseZones()
+{
+    for (const auto& [Id, Zone] : Zones)
+    {
+        ANexusSandboxZone* Z = Zone.Get();
+        const UWorld* World = Z ? Z->GetWorld() : nullptr;
+        if (Z && World && !World->bIsTearingDown && Z->HasActorBegunPlay() && !Z->IsActorBeingDestroyed())
+        {
+            Z->EndServerSync();
+        }
+    }
+    Zones.Reset();
+    ZonesWorld.Reset();
+}
+
+void UNexusNetSubsystem::RecordInput(float DeltaTime)
+{
+    const ACharacter* Char = Cast<ACharacter>(LocalPawn());
+    const UWorld* World = Char ? Char->GetWorld() : nullptr;
+    const UCharacterMovementComponent* Move = Char ? Char->GetCharacterMovement() : nullptr;
+    if (!Client || !Move || !World || World->IsPaused())
+    {
+        return; // the character didn't move this frame
+    }
+    // What the character was asked to do this frame, as the mover takes it:
+    // the acceleration it used, as a share of the most it may have.
+    FVector Dir = FVector::ZeroVector;
+    if (Move->GetMaxAcceleration() > 0.f)
+    {
+        Dir = Move->GetCurrentAcceleration() / Move->GetMaxAcceleration();
+    }
+    const bool bJumped = Char->JumpCurrentCount > LastJumpCount;
+    LastJumpCount = Char->JumpCurrentCount;
+    nexus_net_record_input(Client, float(Dir.X), float(Dir.Y), World->GetDeltaSeconds(), bJumped ? 1u : 0u);
+}
+
 bool UNexusNetSubsystem::GetReportedPosition(FVector& OutPosition) const
 {
     OutPosition = ReportedPosition.Get(FVector::ZeroVector);
@@ -261,7 +363,7 @@ void UNexusNetSubsystem::SendLookIfChanged()
     }
 }
 
-void UNexusNetSubsystem::ApplyCorrection(const FVector& Location)
+void UNexusNetSubsystem::ApplyCorrection(const FVector& Location, const FVector& Velocity, bool bAirborne)
 {
     ++CorrectionCount;
     FVector Target = Location;
@@ -273,6 +375,13 @@ void UNexusNetSubsystem::ApplyCorrection(const FVector& Location)
             Target += Pawn->GetActorLocation() - ReportedPosition.GetValue();
         }
         Pawn->SetActorLocation(Target, false, nullptr, ETeleportType::TeleportPhysics);
+        // And moving as the server has it, so the two carry on alike.
+        if (UCharacterMovementComponent* Move =
+                Cast<ACharacter>(Pawn) ? Cast<ACharacter>(Pawn)->GetCharacterMovement() : nullptr)
+        {
+            Move->Velocity = Velocity;
+            Move->SetMovementMode(bAirborne ? MOVE_Falling : MOVE_Walking);
+        }
         ReportedPosition = Target;
     }
     UE_LOG(LogNexusNet, Log, TEXT("the server corrected our position to %s"), *Target.ToString());
@@ -387,6 +496,7 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
 {
     NexusNetEvent Events[32];
     float Dt = DeltaTime;
+    TSet<TWeakObjectPtr<ANexusSandboxZone>> Edited;
     for (;;)
     {
         if (!Client)
@@ -413,8 +523,27 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
                 DropClient();
                 OnDisconnected.Broadcast(DisconnectReason);
                 return;
-            case NEXUS_NET_EVENT_CLAIM_RESULT:
             case NEXUS_NET_EVENT_REFUSED:
+                if (TerrainRequests.Remove(static_cast<int32>(E.request_id)))
+                {
+                    UE_LOG(LogNexusNet, Log, TEXT("terrain edit refused: %s"), *EventText(E));
+                    OnTerrainEditRefused.Broadcast(static_cast<int32>(E.request_id), EventText(E));
+                    break;
+                }
+                if (FString ZoneId; SyncRequests.RemoveAndCopyValue(static_cast<int32>(E.request_id), ZoneId))
+                {
+                    // The server doesn't hold this zone: it stays local.
+                    UE_LOG(LogNexusNet, Log, TEXT("the server doesn't hold %s (%s): it stays local"), *ZoneId,
+                           *EventText(E));
+                    if (ANexusSandboxZone* Zone = SyncedZone(ZoneId))
+                    {
+                        Zone->EndServerSync();
+                    }
+                    Zones.Remove(ZoneId);
+                    break;
+                }
+                [[fallthrough]];
+            case NEXUS_NET_EVENT_CLAIM_RESULT:
             {
                 FNexusClaimResult& R = Results.FindOrAdd(static_cast<int32>(E.request_id));
                 R.RequestId = static_cast<int32>(E.request_id);
@@ -436,9 +565,28 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
                 break;
             }
             case NEXUS_NET_EVENT_OK:
+                TerrainRequests.Remove(static_cast<int32>(E.request_id));
+                SyncRequests.Remove(static_cast<int32>(E.request_id));
+                break;
+            case NEXUS_NET_EVENT_ZONE_RESET:
+                if (ANexusSandboxZone* Zone = SyncedZone(EventText(E)))
+                {
+                    Zone->ResetForServer();
+                    Edited.Add(Zone);
+                }
+                break;
+            case NEXUS_NET_EVENT_TERRAIN_EDITED:
+                if (ANexusSandboxZone* Zone = SyncedZone(EventText(E)))
+                {
+                    if (Zone->ApplyServerEdit(E.cell[0], FVector(E.pos[0], E.pos[1], E.pos[2]), E.value, E.code != 0))
+                    {
+                        Edited.Add(Zone);
+                    }
+                }
                 break;
             case NEXUS_NET_EVENT_CORRECTED:
-                ApplyCorrection(FVector(E.pos[0], E.pos[1], E.pos[2]));
+                ApplyCorrection(FVector(E.pos[0], E.pos[1], E.pos[2]), FVector(E.vel[0], E.vel[1], E.vel[2]),
+                                E.code != 0);
                 break;
             case NEXUS_NET_EVENT_CELL_CLAIMED:
             {
@@ -457,8 +605,19 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
             break;
         }
     }
+    // Re-mesh each edited zone once, however many edits arrived.
+    for (const TWeakObjectPtr<ANexusSandboxZone>& Zone : Edited)
+    {
+        if (Zone.IsValid())
+        {
+            Zone->FlushServerEdits();
+            OnZoneEdited.Broadcast(Zone.Get());
+        }
+    }
     if (GetState() == ENexusNetState::Connected)
     {
+        SyncZones();
+        RecordInput(DeltaTime);
         SendMove(DeltaTime, /*bForce=*/false);
         SendLookIfChanged();
         SyncRemotePlayers();

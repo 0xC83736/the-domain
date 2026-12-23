@@ -10,7 +10,9 @@
 #include "GameFramework/Controller.h"
 #include "GameFramework/Pawn.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "Engine/GameInstance.h"
 #include "NexusAvatarComponent.h"
+#include "NexusNetSubsystem.h"
 #include "NexusSandboxZone.h"
 #include "NexusZoneBannerComponent.h"
 #include "NexusZoneRegistry.h"
@@ -186,6 +188,28 @@ void UNexusTerrainToolComponent::UpdateHeldModel()
     }
 }
 
+void UNexusTerrainToolComponent::ShowRefusal(ENexusTerrainTarget InTarget, const FText& Reason)
+{
+    OnEditRefused.Broadcast(InTarget, Reason);
+    if (UNexusZoneBannerComponent* Banner = GetOwner()->FindComponentByClass<UNexusZoneBannerComponent>())
+    {
+        Banner->ShowNotice(Reason);
+    }
+    else if (GEngine)
+    {
+        GEngine->AddOnScreenDebugMessage(static_cast<uint64>(GetUniqueID()), 2.f, ForbiddenColor.ToFColor(true),
+                                         Reason.ToString());
+    }
+}
+
+void UNexusTerrainToolComponent::HandleServerRefusal(int32 RequestId, const FString& Reason)
+{
+    if (PendingServerEdits.Remove(RequestId))
+    {
+        ShowRefusal(ENexusTerrainTarget::Forbidden, FText::FromString(Reason));
+    }
+}
+
 FText UNexusTerrainToolComponent::RefusalReason(ENexusTerrainTarget InTarget)
 {
     switch (InTarget)
@@ -209,6 +233,12 @@ bool UNexusTerrainToolComponent::IsLocallyControlled() const
 
 void UNexusTerrainToolComponent::EndPlay(const EEndPlayReason::Type Reason)
 {
+    if (UNexusNetSubsystem* Net = GetWorld() && GetWorld()->GetGameInstance()
+                                      ? GetWorld()->GetGameInstance()->GetSubsystem<UNexusNetSubsystem>()
+                                      : nullptr)
+    {
+        Net->OnTerrainEditRefused.RemoveDynamic(this, &UNexusTerrainToolComponent::HandleServerRefusal);
+    }
     if (Preview)
     {
         Preview->DestroyComponent();
@@ -356,19 +386,32 @@ ENexusTerrainEditResult UNexusTerrainToolComponent::Edit(bool bAdd)
     ANexusSandboxZone* Zone = TargetZone.Get();
     if (Target != ENexusTerrainTarget::Editable || !Zone)
     {
-        const FText Reason = RefusalReason(Target);
-        OnEditRefused.Broadcast(Target, Reason);
-        if (UNexusZoneBannerComponent* Banner = GetOwner()->FindComponentByClass<UNexusZoneBannerComponent>())
-        {
-            Banner->ShowNotice(Reason);
-        }
-        else if (GEngine)
-        {
-            GEngine->AddOnScreenDebugMessage(static_cast<uint64>(GetUniqueID()), 2.f, ForbiddenColor.ToFColor(true),
-                                             Reason.ToString());
-        }
+        ShowRefusal(Target, RefusalReason(Target));
         return Target == ENexusTerrainTarget::None ? ENexusTerrainEditResult::NoTarget
                                                    : ENexusTerrainEditResult::NotAllowed;
+    }
+    if (Zone->IsServerOwned())
+    {
+        // Online: the realm server decides, and sends the edit to everyone.
+        UGameInstance* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
+        UNexusNetSubsystem* Net = GI ? GI->GetSubsystem<UNexusNetSubsystem>() : nullptr;
+        const int32 Id = Net ? Net->RequestTerrainEdit(Zone, TargetLocation, BrushRadius, bAdd) : 0;
+        if (!Id)
+        {
+            ShowRefusal(Target, LOCTEXT("Offline", "Not connected to the realm server"));
+            return ENexusTerrainEditResult::NotAllowed;
+        }
+        Net->OnTerrainEditRefused.AddUniqueDynamic(this, &UNexusTerrainToolComponent::HandleServerRefusal);
+        // Forget the ones the server has answered.
+        for (auto It = PendingServerEdits.CreateIterator(); It; ++It)
+        {
+            if (!Net->IsTerrainRequestPending(*It))
+            {
+                It.RemoveCurrent();
+            }
+        }
+        PendingServerEdits.Add(Id);
+        return ENexusTerrainEditResult::Sent;
     }
     return Zone->ApplySphereEdit(TargetLocation, BrushRadius, bAdd) ? ENexusTerrainEditResult::Applied
                                                                     : ENexusTerrainEditResult::NoChange;

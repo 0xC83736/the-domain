@@ -1,7 +1,7 @@
 # ADR-012: Server collision and character movement
 
 ## Status
-Accepted (part 1 of 2: collision and the mover; part 2 has the server simulate players with them)
+Accepted (part 1 of 2: collision and the mover. Part 2, [ADR-013](ADR-013-server-simulated-movement-and-server-owned-terrain.md), has the server simulate players with them and own the sandbox terrain.)
 
 ## Context
 ADR-010 left the server unable to simulate characters because it had no collision. It checks the speed of each reported move and corrects teleports, but it can't tell when a player walks through a wall. Simulating from input needs two things in Rust: the levels' collision, and a character mover that agrees with Unreal's `UCharacterMovementComponent`. Without that agreement, the server would correct honest players. The master build reference names Rapier for physics.
@@ -32,8 +32,8 @@ Walkability is judged by the face that was hit. At a box edge, that face is foun
 - **Approximate movement with a generous tolerance.** A loose tolerance hides wall clipping, which is the reason to simulate at all. Porting Unreal's routines costs a few hundred lines and keeps the tolerance tight.
 
 ## Consequences
-- The server can tell where a player can be. Part 2 loads the sandbox voxels and saved edits, then has `player_moved` simulate from input in place of the speed checks.
+- The server can tell where a player can be. Part 2 (ADR-013) loads the sandbox voxels and saved edits, then has `player_moved` simulate from input in place of the speed checks.
 - Level changes need `tools/setup/export_collision.py`. `TheDomain.Net.CollisionFiles`, in the Unreal test suite, catches a forgotten export.
 - `nexus_physics` builds as a staticlib linked into NexusCore, like the other crates, and the game calls it only from the test.
-- Regolith's ground is voxel terrain, which isn't in its collision file yet. The comparison runs on the Concourse, and changes gravity and jump to Regolith's for one scenario.
+- Regolith's ground is voxel terrain, which isn't in its collision file: the server builds it from the zone's seed and edit log (ADR-013). The comparison runs on the Concourse, and changes gravity and jump to Regolith's for one scenario.
 - Moving platforms, crouching, swimming and root motion aren't ported. Nothing in the game uses them yet.

@@ -2,26 +2,34 @@
 //!
 //! The headless realm server (ADR-008): one process per realm shard,
 //! authoritative for that realm, no Unreal Engine. It holds the realm's
-//! mining claims, in memory, checks players' moves (ADR-010), and decides
-//! who hears about each change and sees whom (area of interest, ADR-009).
-//! The ECS world, terrain edits and the persistence tier move in behind the
-//! same `Realm` interface later.
+//! mining claims and sandbox terrain, moves players' characters from their
+//! input against the level's collision (ADR-012), and decides who hears
+//! about each change and sees whom (area of interest, ADR-009). The ECS
+//! world and the persistence tier move in behind the same `Realm` interface
+//! later.
 
 pub mod movement;
+pub mod terrain;
 
 pub use movement::MoveRules;
+pub use nexus_physics::{CollisionWorld, MoveParams};
 
 use nexus_net::{
-    look_hash, CellRef, ClaimOutcome, MoveState, Notice, Outgoing, PlayerId, PlayerSnapshot, Realm,
-    Request, Response, MAX_LOOK_BYTES,
+    look_hash, CellRef, ClaimOutcome, MoveReport, MoveState, Notice, Outgoing, PlayerId,
+    PlayerSnapshot, Realm, Request, Response, TerrainEdit, MAX_LOOK_BYTES, MOVE_AIRBORNE,
+    ZONE_EDITS_PER_NOTICE,
 };
-use nexus_world::ChunkCoord;
+use nexus_physics::{CharacterState, MoveInput, MoveMode};
+use nexus_world::{ChunkCoord, ChunkRange};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+use terrain::ZoneState;
 
-/// A sandbox zone as the server sees it: where its claim cells are.
+/// A sandbox zone as the server sees it: where its claim cells are, and
+/// how to build its terrain.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct ZoneDef {
     /// The zone's persistence id ("Regolith.DigSite").
@@ -32,6 +40,20 @@ pub struct ZoneDef {
     pub cell_cm: f32,
     /// How many cells the zone has along each axis.
     pub cells: [i32; 3],
+    /// Edge length of one voxel, cm (the zone actor's VoxelSize).
+    #[serde(default = "default_voxel_cm")]
+    pub voxel_cm: f32,
+    /// Terrain seed (the zone actor's Seed).
+    #[serde(default = "default_seed")]
+    pub seed: u64,
+}
+
+fn default_voxel_cm() -> f32 {
+    50.0
+}
+
+fn default_seed() -> u64 {
+    1337
 }
 
 impl ZoneDef {
@@ -53,9 +75,13 @@ impl ZoneDef {
 pub struct RealmDef {
     pub realm: String,
     pub zones: Vec<ZoneDef>,
-    /// How fast characters may move here (defaults if left out).
+    /// How far reported moves may stray (defaults if left out).
     #[serde(default)]
     pub movement: MoveRules,
+    /// The player character's movement tuning in this realm: capsule,
+    /// speeds, gravity, jump (Unreal's defaults if left out).
+    #[serde(default)]
+    pub character: MoveParams,
 }
 
 impl RealmDef {
@@ -68,6 +94,7 @@ impl RealmDef {
     pub fn builtin(realm: &str) -> Self {
         let text = match realm {
             "Regolith" => Some(include_str!("../realms/Regolith.json")),
+            "Concourse" => Some(include_str!("../realms/Concourse.json")),
             _ => None,
         };
         text.and_then(|t| Self::from_json(t).ok())
@@ -75,24 +102,56 @@ impl RealmDef {
                 realm: realm.to_owned(),
                 zones: Vec::new(),
                 movement: MoveRules::default(),
+                character: MoveParams::default(),
             })
     }
+}
+
+/// The built-in static collision of a launch realm, exported from its
+/// level (`realms/<Realm>.collision.json`, ADR-012).
+pub fn builtin_collision(realm: &str) -> Option<CollisionWorld> {
+    let text = match realm {
+        "Regolith" => include_str!("../realms/Regolith.collision.json"),
+        "Concourse" => include_str!("../realms/Concourse.collision.json"),
+        _ => return None,
+    };
+    CollisionWorld::from_json(text).ok()
 }
 
 /// How far players hear about changes by default: 8 realm chunks (128 m)
 /// in every direction.
 pub const DEFAULT_INTEREST_RADIUS: u32 = 8;
 
+/// Farthest from a player an edit may be centred: the terrain tool's reach
+/// (25 m), plus room for the third-person camera.
+pub const EDIT_REACH_CM: f32 = 3100.0;
+/// Edit radius limits (the tool's brush is 0.5–6 m).
+pub const MIN_EDIT_RADIUS_CM: f32 = 25.0;
+pub const MAX_EDIT_RADIUS_CM: f32 = 600.0;
+/// Longest input frame the server applies, s.
+pub const MAX_FRAME_S: f32 = 0.5;
+/// Fastest a player may edit terrain, edits per second.
+pub const MAX_EDITS_PER_S: f64 = 20.0;
+
 /// A player the realm has seen move.
 #[derive(Clone, Copy, Debug)]
 struct Player {
+    /// What others see: their last accepted report, or where the server
+    /// put them.
     state: MoveState,
     chunk: ChunkCoord,
     /// Realm clock when their last move was accepted.
     accepted_at: f64,
+    /// The server's own copy of their character (ADR-012).
+    sim: CharacterState,
+    /// The number of the next input frame the server will apply.
+    next_frame: u32,
+    /// Seconds of input the player may still send: real time passed, less
+    /// the input applied. Stops a client claiming more time than passed.
+    budget: f32,
 }
 
-/// A realm's claims, and where its players are.
+/// A realm's claims, terrain, and where its players are.
 pub struct RealmState {
     def: RealmDef,
     claims: HashMap<CellRef, PlayerId>,
@@ -107,6 +166,20 @@ pub struct RealmState {
     looks: HashMap<PlayerId, (u64, Vec<u8>)>,
     /// The look hashes each player has been sent.
     looks_sent: HashMap<PlayerId, HashSet<u64>>,
+    /// The level's collision and the zones' terrain, if this realm has
+    /// collision; without it moves are only checked for plausibility.
+    physics: Option<CollisionWorld>,
+    /// Sandbox terrain, in `def.zones` order.
+    zones: Vec<ZoneState>,
+    /// The zones each player has asked for (SyncZone), so they hear edits.
+    synced: HashMap<PlayerId, HashSet<usize>>,
+    /// When each player last edited terrain.
+    last_edit: HashMap<PlayerId, f64>,
+    /// Where edit logs are saved (None: not saved).
+    data_dir: Option<PathBuf>,
+    corrections: u64,
+    /// Print each correction and dropped input (`--verbose`).
+    verbose: bool,
 }
 
 /// A development stand-in for a player: walks a circle at walking pace, so
@@ -122,8 +195,43 @@ struct Bot {
 /// Bots' player ids count down from here: far from any real player's, and still positive as an int64 in the game.
 pub const FIRST_BOT_ID: PlayerId = 9_000_000_000_000_000_000;
 
+/// Bots walk at half speed.
+const BOT_PACE: f32 = 0.5;
+
+fn character_from(state: &MoveState) -> CharacterState {
+    CharacterState {
+        position: state.pos,
+        velocity: state.vel,
+        mode: if state.flags & MOVE_AIRBORNE != 0 {
+            MoveMode::Falling
+        } else {
+            MoveMode::Walking
+        },
+    }
+}
+
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
+}
+
+fn zone_chunk_key(zone: usize, chunk: [i32; 3]) -> u64 {
+    // Chunk coordinates are at most 32 per axis.
+    ((zone as u64) << 32) | ((chunk[0] as u64) << 16) | ((chunk[1] as u64) << 8) | chunk[2] as u64
+}
+
 impl RealmState {
     pub fn new(def: RealmDef) -> Self {
+        let zones = def
+            .zones
+            .iter()
+            .filter_map(|z| match ZoneState::build(z) {
+                Ok(zone) => Some(zone),
+                Err(e) => {
+                    eprintln!("nexus_server: zone left out: {e}");
+                    None
+                }
+            })
+            .collect();
         Self {
             def,
             claims: HashMap::new(),
@@ -133,13 +241,81 @@ impl RealmState {
             bots: Vec::new(),
             looks: HashMap::new(),
             looks_sent: HashMap::new(),
+            physics: None,
+            zones,
+            synced: HashMap::new(),
+            last_edit: HashMap::new(),
+            data_dir: None,
+            corrections: 0,
+            verbose: false,
         }
+    }
+
+    /// Prints each correction, and input dropped for claiming more time
+    /// than has passed.
+    pub fn with_verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
     }
 
     /// Sets how far (in realm chunks) players hear about changes.
     pub fn with_interest_radius(mut self, radius: u32) -> Self {
         self.radius = radius;
         self
+    }
+
+    /// Moves characters against `world` (the level's static collision)
+    /// and the zones' terrain, from players' input (ADR-012).
+    pub fn with_collision(mut self, world: CollisionWorld) -> Self {
+        self.physics = Some(world);
+        for i in 0..self.zones.len() {
+            let all = self.zones[i].all_chunks();
+            self.remesh(i, all);
+        }
+        self
+    }
+
+    /// Loads the zones' saved edit logs from `dir`, and saves them there
+    /// from now on ([`RealmState::save`]).
+    pub fn with_data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        for i in 0..self.zones.len() {
+            let path = self.zones[i].save_path(&dir);
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            match self.zones[i].load(&bytes) {
+                Ok(n) => {
+                    println!("nexus_server: {n} edits from {}", path.display());
+                    let all = self.zones[i].all_chunks();
+                    self.remesh(i, all);
+                }
+                Err(e) => {
+                    // Keep it aside rather than overwrite it with the next save.
+                    eprintln!(
+                        "nexus_server: {} not loaded ({e}); kept as .stale",
+                        path.display()
+                    );
+                    std::fs::rename(&path, path.with_extension("nxze.stale")).ok();
+                }
+            }
+        }
+        self.data_dir = Some(dir);
+        self
+    }
+
+    /// Writes the edit logs that changed since the last save.
+    pub fn save(&mut self) -> Vec<String> {
+        let Some(dir) = self.data_dir.clone() else {
+            return Vec::new();
+        };
+        let mut errors = Vec::new();
+        for z in &mut self.zones {
+            if let Err(e) = z.save_if_dirty(&dir) {
+                errors.push(format!("{}: {e}", z.def.id));
+            }
+        }
+        errors
     }
 
     /// Adds `count` development bots walking circles around `centre`
@@ -153,14 +329,18 @@ impl RealmState {
                 phase: i as f32 * 2.1,
             });
         }
-        self.move_bots();
+        self.move_bots(0.0);
         self
     }
 
-    fn move_bots(&mut self) {
-        const SPEED: f32 = 300.0; // cm/s
-                                  // The server knows no ground: walk at the height of the first real
-                                  // player, who is presumably standing on it.
+    fn move_bots(&mut self, dt: f32) {
+        if self.physics.is_some() {
+            self.walk_bots(dt);
+            return;
+        }
+        let speed = BOT_PACE * self.def.character.max_walk_speed;
+        // Without collision the server knows no ground: walk at the height
+        // of the first real player, who is presumably standing on it.
         let ground = self
             .players
             .iter()
@@ -168,7 +348,7 @@ impl RealmState {
             .min_by_key(|(id, _)| **id)
             .map(|(_, p)| p.state.pos[2]);
         for b in &self.bots {
-            let angle = b.phase + self.clock as f32 * SPEED / b.radius;
+            let angle = b.phase + self.clock as f32 * speed / b.radius;
             let (sin, cos) = angle.sin_cos();
             let state = MoveState {
                 pos: [
@@ -176,7 +356,7 @@ impl RealmState {
                     b.centre[1] + b.radius * sin,
                     ground.unwrap_or(b.centre[2]),
                 ],
-                vel: [-SPEED * sin, SPEED * cos, 0.0],
+                vel: [-speed * sin, speed * cos, 0.0],
                 yaw: (angle.to_degrees() + 90.0).rem_euclid(360.0),
                 flags: 0,
             };
@@ -186,8 +366,73 @@ impl RealmState {
                     state,
                     chunk: ChunkCoord::from_world(state.pos),
                     accepted_at: self.clock,
+                    sim: character_from(&state),
+                    next_frame: 0,
+                    budget: 0.0,
                 },
             );
+        }
+    }
+
+    /// With collision, bots walk on the ground like players: each steers
+    /// along its circle and the mover does the rest.
+    fn walk_bots(&mut self, dt: f32) {
+        let Some(world) = &self.physics else {
+            return;
+        };
+        for b in &self.bots {
+            let p = self.players.entry(b.id).or_insert_with(|| {
+                let (sin, cos) = b.phase.sin_cos();
+                let pos = [
+                    b.centre[0] + b.radius * cos,
+                    b.centre[1] + b.radius * sin,
+                    b.centre[2] + 300.0,
+                ];
+                let state = MoveState {
+                    pos,
+                    flags: MOVE_AIRBORNE,
+                    ..Default::default()
+                };
+                Player {
+                    state,
+                    chunk: ChunkCoord::from_world(pos),
+                    accepted_at: 0.0,
+                    sim: character_from(&state),
+                    next_frame: 0,
+                    budget: 0.0,
+                }
+            });
+            if dt > 0.0 {
+                let [x, y, _] = p.sim.position;
+                let (rx, ry) = (x - b.centre[0], y - b.centre[1]);
+                let r = rx.hypot(ry).max(1.0);
+                // Along the circle, leaning back onto it if pushed off.
+                let pull = ((r - b.radius) / b.radius).clamp(-1.0, 1.0);
+                let dir = [-ry / r - pull * rx / r, rx / r - pull * ry / r];
+                let len = dir[0].hypot(dir[1]).max(1e-6);
+                let input = MoveInput {
+                    direction: [BOT_PACE * dir[0] / len, BOT_PACE * dir[1] / len],
+                    jump: false,
+                };
+                p.sim = nexus_physics::step(world, &self.def.character, &p.sim, &input, dt);
+            }
+            let v = p.sim.velocity;
+            p.state = MoveState {
+                pos: p.sim.position,
+                vel: v,
+                yaw: if v[0].hypot(v[1]) > 1.0 {
+                    v[1].atan2(v[0]).to_degrees().rem_euclid(360.0)
+                } else {
+                    p.state.yaw
+                },
+                flags: if p.sim.mode == MoveMode::Falling {
+                    MOVE_AIRBORNE
+                } else {
+                    0
+                },
+            };
+            p.chunk = ChunkCoord::from_world(p.state.pos);
+            p.accepted_at = self.clock;
         }
     }
 
@@ -213,6 +458,51 @@ impl RealmState {
         self.players.get(&player).map(|p| p.state.pos)
     }
 
+    /// Where the server's own copy of `player`'s character is.
+    pub fn simulated_position(&self, player: PlayerId) -> Option<[f32; 3]> {
+        self.players.get(&player).map(|p| p.sim.position)
+    }
+
+    /// Does this realm move characters itself (it has collision)?
+    pub fn simulates(&self) -> bool {
+        self.physics.is_some()
+    }
+
+    /// How many moves the server has rejected.
+    pub fn correction_count(&self) -> u64 {
+        self.corrections
+    }
+
+    /// How many edits a zone's log holds.
+    pub fn edit_count(&self, zone: &str) -> Option<usize> {
+        self.zones
+            .iter()
+            .find(|z| z.def.id == zone)
+            .map(ZoneState::edit_count)
+    }
+
+    /// Re-meshes a zone's chunks into the collision world.
+    fn remesh(&mut self, zone: usize, range: ChunkRange) {
+        let Some(world) = &mut self.physics else {
+            return;
+        };
+        let z = &self.zones[zone];
+        for cz in range.min[2]..=range.max[2] {
+            for cy in range.min[1]..=range.max[1] {
+                for cx in range.min[0]..=range.max[0] {
+                    let chunk = [cx, cy, cz];
+                    let key = zone_chunk_key(zone, chunk);
+                    match z.mesh(chunk) {
+                        Some(m) => {
+                            world.set_keyed_mesh(key, z.def.origin_cm, &m.positions, &m.indices);
+                        }
+                        None => world.set_keyed(key, None),
+                    }
+                }
+            }
+        }
+    }
+
     /// The realm chunk a claim cell's centre is in (None for unknown zones).
     fn chunk_of(&self, cell: &CellRef) -> Option<ChunkCoord> {
         let zone = self.def.zones.iter().find(|z| z.id == cell.zone)?;
@@ -229,6 +519,176 @@ impl RealmState {
             .collect();
         to.sort_unstable();
         to
+    }
+
+    /// Claims a player moving from chunk `before` to `now` has just come
+    /// in range of: a full snapshot on entering interest.
+    fn entered(
+        &self,
+        player: PlayerId,
+        before: Option<ChunkCoord>,
+        now: ChunkCoord,
+    ) -> Vec<Outgoing> {
+        if before == Some(now) {
+            return Vec::new();
+        }
+        let radius = self.radius;
+        let mut entered: Vec<Outgoing> = self
+            .claims
+            .iter()
+            .filter_map(|(cell, owner)| {
+                let at = self.chunk_of(cell)?;
+                let was_near = before.is_some_and(|b| b.within(at, radius));
+                (now.within(at, radius) && !was_near).then(|| Outgoing {
+                    to: vec![player],
+                    notice: Notice::CellClaimed {
+                        cell: cell.clone(),
+                        owner: *owner,
+                    },
+                })
+            })
+            .collect();
+        entered.sort_by_key(|o| match &o.notice {
+            Notice::CellClaimed { cell, .. } => (cell.zone.clone(), cell.cell),
+            _ => (String::new(), [0; 3]),
+        });
+        entered
+    }
+
+    fn edit_terrain(&mut self, player: PlayerId, edit: &TerrainEdit) -> (Response, Vec<Outgoing>) {
+        let refuse = |reason: String| (Response::Refused { reason }, Vec::new());
+        let Some(zi) = self.zones.iter().position(|z| z.def.id == edit.zone) else {
+            return refuse(format!(
+                "{} has no sandbox zone {}",
+                self.def.realm, edit.zone
+            ));
+        };
+        if !edit.center.iter().all(|c| c.is_finite())
+            || !(MIN_EDIT_RADIUS_CM..=MAX_EDIT_RADIUS_CM).contains(&edit.radius)
+        {
+            return refuse("that is not an edit the terrain tool makes".into());
+        }
+        let origin = self.zones[zi].def.origin_cm;
+        let world: [f32; 3] = std::array::from_fn(|i| origin[i] + edit.center[i]);
+        if !self.zones[zi].contains_world(world, edit.radius) {
+            return refuse(format!("that is outside {}", edit.zone));
+        }
+        let Some(at) = self.players.get(&player).map(|p| p.sim.position) else {
+            return refuse("the server doesn't know where you are yet".into());
+        };
+        if distance(at, world) > EDIT_REACH_CM + edit.radius {
+            return refuse("that is out of reach".into());
+        }
+        if self
+            .last_edit
+            .get(&player)
+            .is_some_and(|t| self.clock - t < 1.0 / MAX_EDITS_PER_S)
+        {
+            return refuse("too many edits at once".into());
+        }
+        self.last_edit.insert(player, self.clock);
+        let Some(range) = self.zones[zi].apply(edit.center, edit.radius, edit.add) else {
+            return (Response::Ok, Vec::new()); // changed nothing
+        };
+        self.remesh(zi, range);
+        let index = (self.zones[zi].edit_count() - 1) as u32;
+        // Everyone holding the zone hears it, in the server's order; the
+        // editor too, since clients change terrain only when told.
+        let mut to: Vec<PlayerId> = self
+            .synced
+            .iter()
+            .filter(|(_, zones)| zones.contains(&zi))
+            .map(|(p, _)| *p)
+            .chain(std::iter::once(player))
+            .collect();
+        to.sort_unstable();
+        to.dedup();
+        (
+            Response::Ok,
+            vec![Outgoing {
+                to,
+                notice: Notice::TerrainEdited {
+                    index,
+                    edit: edit.clone(),
+                },
+            }],
+        )
+    }
+
+    fn sync_zone(&mut self, player: PlayerId, zone: &str) -> (Response, Vec<Outgoing>) {
+        let Some(zi) = self.zones.iter().position(|z| z.def.id == zone) else {
+            let reason = format!("{} has no sandbox zone {zone}", self.def.realm);
+            return (Response::Refused { reason }, Vec::new());
+        };
+        self.synced.entry(player).or_default().insert(zi);
+        let edits = self.zones[zi].edits();
+        let mut out = Vec::new();
+        let mut from = 0;
+        loop {
+            let part: Vec<_> = edits
+                .iter()
+                .skip(from)
+                .take(ZONE_EDITS_PER_NOTICE)
+                .copied()
+                .collect();
+            let n = part.len();
+            out.push(Outgoing {
+                to: vec![player],
+                notice: Notice::ZoneEdits {
+                    zone: zone.to_owned(),
+                    from: from as u32,
+                    edits: part,
+                },
+            });
+            from += n;
+            if from >= edits.len() {
+                break;
+            }
+        }
+        (Response::Ok, out)
+    }
+
+    /// Moves `p`'s character through the report's new input frames.
+    /// Returns false if the input doesn't continue from the last frame
+    /// applied (lost beyond the overlap, or none sent).
+    fn replay(
+        world: &CollisionWorld,
+        params: &MoveParams,
+        rules: &MoveRules,
+        p: &mut Player,
+        report: &MoveReport,
+        verbose: bool,
+    ) -> bool {
+        let skip = p.next_frame.wrapping_sub(report.first_frame);
+        if report.inputs.is_empty() || skip as usize > report.inputs.len() || skip >= 1 << 31 {
+            return false;
+        }
+        for f in &report.inputs[skip as usize..] {
+            // Unreal lets a hitch run to 0.4 s (8 steps of 0.05), and so does the mover.
+            let dt = if f.dt.is_finite() {
+                f.dt.clamp(0.0, MAX_FRAME_S)
+            } else {
+                0.0
+            };
+            if dt > p.budget + rules.input_slack_s {
+                // More time than has passed: the rest is dropped.
+                if verbose {
+                    eprintln!(
+                        "nexus_server: input beyond the time passed dropped (budget {:.3} s)",
+                        p.budget
+                    );
+                }
+                break;
+            }
+            p.budget -= dt;
+            let input = MoveInput {
+                direction: f.direction(),
+                jump: f.jump,
+            };
+            p.sim = nexus_physics::step(world, params, &p.sim, &input, dt);
+        }
+        p.next_frame = report.first_frame.wrapping_add(report.inputs.len() as u32);
+        true
     }
 }
 
@@ -249,6 +709,8 @@ impl Realm for RealmState {
                 self.looks.insert(player, (look_hash(block), block.clone()));
                 (Response::Ok, Vec::new())
             }
+            Request::EditTerrain(edit) => self.edit_terrain(player, edit),
+            Request::SyncZone(zone) => self.sync_zone(player, zone),
             Request::ClaimCell(cell) => {
                 let Some(zone) = self.def.zones.iter().find(|z| z.id == cell.zone) else {
                     let reason = format!("{} has no sandbox zone {}", self.def.realm, cell.zone);
@@ -287,67 +749,115 @@ impl Realm for RealmState {
     }
 
     fn tick(&mut self, dt: Duration) {
-        self.clock += dt.as_secs_f64();
-        self.move_bots();
+        let dt = dt.as_secs_f32();
+        self.clock += f64::from(dt);
+        for p in self.players.values_mut() {
+            p.budget = (p.budget + dt).min(1.0);
+        }
+        self.move_bots(dt);
     }
 
     fn player_moved(
         &mut self,
         player: PlayerId,
-        state: &MoveState,
-    ) -> Result<Vec<Outgoing>, [f32; 3]> {
-        let previous = self.players.get(&player).copied();
-        match previous {
+        report: &MoveReport,
+    ) -> Result<Vec<Outgoing>, MoveState> {
+        let state = &report.state;
+        let next_frame = report.first_frame.wrapping_add(report.inputs.len() as u32);
+        let Some(mut p) = self.players.get(&player).copied() else {
             // The first move places the player. (Checking it against the
             // realm's spawn points waits for the gateway.)
-            None if !movement::finite(state) => return Err([0.0; 3]),
-            Some(p)
-                if !self.def.movement.allows(
-                    &p.state,
-                    state,
-                    (self.clock - p.accepted_at) as f32,
-                ) =>
-            {
-                return Err(p.state.pos)
+            if !movement::finite(state) {
+                return Err(MoveState::default());
             }
-            _ => {}
-        }
-        let now = ChunkCoord::from_world(state.pos);
-        let before = previous.map(|p| p.chunk);
-        self.players.insert(
-            player,
-            Player {
-                state: *state,
-                chunk: now,
-                accepted_at: self.clock,
-            },
-        );
-        if before == Some(now) {
-            return Ok(Vec::new());
-        }
-        // Everything that just came into range: a full snapshot on entering
-        // interest. (Claims don't change hands yet, so deltas are only grants.)
-        let radius = self.radius;
-        let mut entered: Vec<Outgoing> = self
-            .claims
-            .iter()
-            .filter_map(|(cell, owner)| {
-                let at = self.chunk_of(cell)?;
-                let was_near = before.is_some_and(|b| b.within(at, radius));
-                (now.within(at, radius) && !was_near).then(|| Outgoing {
-                    to: vec![player],
-                    notice: Notice::CellClaimed {
-                        cell: cell.clone(),
-                        owner: *owner,
+            let now = ChunkCoord::from_world(state.pos);
+            self.players.insert(
+                player,
+                Player {
+                    state: *state,
+                    chunk: now,
+                    accepted_at: self.clock,
+                    sim: character_from(state),
+                    next_frame,
+                    budget: 0.0,
+                },
+            );
+            return Ok(self.entered(player, None, now));
+        };
+        let before = p.chunk;
+
+        let replayed = match &self.physics {
+            Some(world) => Self::replay(
+                world,
+                &self.def.character,
+                &self.def.movement,
+                &mut p,
+                report,
+                self.verbose,
+            ),
+            None => false,
+        };
+        let verdict = if replayed {
+            // The server moved the character itself: the report must be
+            // close to where it got to.
+            if movement::finite(state)
+                && distance(state.pos, p.sim.position) <= self.def.movement.tolerance_cm
+            {
+                Ok(*state)
+            } else {
+                Err(p.sim)
+            }
+        } else if self
+            .def
+            .movement
+            .allows(&p.state, state, (self.clock - p.accepted_at) as f32)
+        {
+            // No input to replay (or a gap in it): as before collision,
+            // accept a plausible move and carry on from there.
+            p.sim = character_from(state);
+            p.next_frame = next_frame;
+            Ok(*state)
+        } else {
+            Err(p.sim)
+        };
+
+        match verdict {
+            Ok(accepted) => {
+                p.state = accepted;
+                p.accepted_at = self.clock;
+                p.chunk = ChunkCoord::from_world(accepted.pos);
+                self.players.insert(player, p);
+                Ok(self.entered(player, Some(before), p.chunk))
+            }
+            Err(sim) => {
+                self.corrections += 1;
+                if self.verbose {
+                    eprintln!(
+                        "nexus_server: corrected player {player} ({}): reported {:?} {}, simulated {:?} {:?} v {:?}, frame {}",
+                        if replayed { "replayed" } else { "implausible" },
+                        state.pos,
+                        if state.flags & MOVE_AIRBORNE != 0 { "airborne" } else { "grounded" },
+                        sim.position,
+                        sim.mode,
+                        sim.velocity,
+                        p.next_frame,
+                    );
+                }
+                p.state = MoveState {
+                    pos: sim.position,
+                    vel: sim.velocity,
+                    yaw: p.state.yaw,
+                    flags: if sim.mode == MoveMode::Falling {
+                        MOVE_AIRBORNE
+                    } else {
+                        0
                     },
-                })
-            })
-            .collect();
-        entered.sort_by_key(|o| match &o.notice {
-            Notice::CellClaimed { cell, .. } => (cell.zone.clone(), cell.cell),
-            Notice::Look { .. } => (String::new(), [0; 3]),
-        });
-        Ok(entered)
+                };
+                p.chunk = ChunkCoord::from_world(sim.position);
+                self.players.insert(player, p);
+                Err(p.state)
+            }
+        }
     }
 
     fn snapshots(&mut self) -> (Vec<(PlayerId, Vec<PlayerSnapshot>)>, Vec<Outgoing>) {
@@ -393,7 +903,19 @@ impl Realm for RealmState {
         self.players.remove(&player);
         self.looks.remove(&player);
         self.looks_sent.remove(&player);
+        self.synced.remove(&player);
+        self.last_edit.remove(&player);
     }
+}
+
+/// Where a realm's edit logs go by default: `realm-data/<realm>` beside
+/// the server executable.
+pub fn default_data_dir(realm: &str) -> PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    base.join("realm-data").join(realm)
 }
 
 #[cfg(test)]
@@ -425,13 +947,22 @@ mod tests {
         }
     }
 
+    /// A report with no input (the plausibility check).
+    fn bare(pos: [f32; 3]) -> MoveReport<'static> {
+        MoveReport {
+            state: state(pos),
+            first_frame: 0,
+            inputs: &[],
+        }
+    }
+
     /// Puts `p` at `pos`, wherever they were: a test teleport that keeps
     /// their old chunk, so coming into range is still worked out.
     fn put(r: &mut RealmState, p: PlayerId, pos: [f32; 3]) -> Vec<Outgoing> {
         if let Some(x) = r.players.get_mut(&p) {
             x.state.pos = pos;
         }
-        r.player_moved(p, &state(pos)).expect("placed")
+        r.player_moved(p, &bare(pos)).expect("placed")
     }
 
     #[test]
@@ -521,16 +1052,17 @@ mod tests {
     #[test]
     fn implausible_moves_are_rejected_with_the_real_position() {
         let mut r = realm();
-        assert!(r.player_moved(1, &state(NEAR)).is_ok());
+        assert!(r.player_moved(1, &bare(NEAR)).is_ok());
         r.tick(Duration::from_millis(33));
-        assert!(r.player_moved(1, &state([20.0, 0.0, 0.0])).is_ok());
+        assert!(r.player_moved(1, &bare([20.0, 0.0, 0.0])).is_ok());
         r.tick(Duration::from_millis(33));
         assert_eq!(
-            r.player_moved(1, &state([5000.0, 0.0, 0.0])),
+            r.player_moved(1, &bare([5000.0, 0.0, 0.0]))
+                .map_err(|s| s.pos),
             Err([20.0, 0.0, 0.0])
         );
         assert_eq!(r.position(1), Some([20.0, 0.0, 0.0]));
-        assert!(r.player_moved(2, &state([f32::NAN; 3])).is_err());
+        assert!(r.player_moved(2, &bare([f32::NAN; 3])).is_err());
         assert_eq!(r.position(2), None);
     }
 
@@ -617,5 +1149,348 @@ mod tests {
             .sum::<f32>()
             .sqrt();
         assert!((250.0..=310.0).contains(&moved), "{moved}");
+    }
+}
+#[cfg(test)]
+mod sim_tests {
+    use super::*;
+    use nexus_net::InputFrame;
+
+    const DT: f32 = 1.0 / 30.0;
+
+    /// Regolith's zone and character on a 100 m floor with its top at z = 0.
+    fn realm() -> RealmState {
+        let world = CollisionWorld::from_json(
+            r#"{"realm":"Regolith","shapes":[
+            {"actor":"Floor","box":{"centre":[0,0,-1000],"half":[10000,10000,50]}}]}"#,
+        )
+        .unwrap();
+        RealmState::new(RealmDef::builtin("Regolith")).with_collision(world)
+    }
+
+    /// A client running the same mover, as the game does.
+    struct Client {
+        id: PlayerId,
+        sim: CharacterState,
+        frames: Vec<InputFrame>,
+        params: MoveParams,
+    }
+
+    impl Client {
+        fn at(r: &mut RealmState, id: PlayerId, pos: [f32; 3]) -> Self {
+            let state = MoveState {
+                pos,
+                flags: MOVE_AIRBORNE,
+                ..Default::default()
+            };
+            let report = MoveReport {
+                state,
+                first_frame: 0,
+                inputs: &[],
+            };
+            r.player_moved(id, &report).unwrap();
+            Self {
+                id,
+                sim: character_from(&state),
+                frames: Vec::new(),
+                params: r.def().character,
+            }
+        }
+
+        /// One frame of input, then a report carrying the last few frames.
+        fn frame(
+            &mut self,
+            r: &mut RealmState,
+            dir: [f32; 2],
+            jump: bool,
+            lie: f32,
+        ) -> Result<Vec<Outgoing>, [f32; 3]> {
+            r.tick(Duration::from_secs_f32(DT));
+            let f = InputFrame::new(dir, DT, jump);
+            let world = r.physics.as_ref().unwrap();
+            let input = MoveInput {
+                direction: f.direction(),
+                jump,
+            };
+            self.sim = nexus_physics::step(world, &self.params, &self.sim, &input, DT);
+            self.frames.push(f);
+            let first = self.frames.len().saturating_sub(4);
+            let mut pos = self.sim.position;
+            pos[0] += lie;
+            let report = MoveReport {
+                state: MoveState {
+                    pos,
+                    vel: self.sim.velocity,
+                    yaw: 0.0,
+                    flags: if self.sim.mode == MoveMode::Falling {
+                        MOVE_AIRBORNE
+                    } else {
+                        0
+                    },
+                },
+                first_frame: first as u32,
+                inputs: &self.frames[first..],
+            };
+            let out = r.player_moved(self.id, &report);
+            if let Err(state) = out {
+                // The game takes on the server's state; so does this client.
+                self.sim = character_from(&state);
+                assert_eq!(self.sim, r.players[&self.id].sim);
+            }
+            out.map_err(|s| s.pos)
+        }
+    }
+
+    #[test]
+    fn an_honest_client_is_never_corrected() {
+        let mut r = realm();
+        // Dropped in mid-air over the zone; lands on the terrain, walks,
+        // jumps, turns.
+        let mut c = Client::at(&mut r, 1, [-1000.0, -1000.0, 300.0]);
+        for i in 0..300 {
+            let dir = if i < 150 { [1.0, 0.0] } else { [0.6, -0.8] };
+            assert!(c.frame(&mut r, dir, i % 70 == 0, 0.0).is_ok(), "frame {i}");
+        }
+        assert_eq!(r.correction_count(), 0);
+        let walked = distance(r.simulated_position(1).unwrap(), [-1000.0, -1000.0, 300.0]);
+        assert!(walked > 1000.0, "{walked}");
+        assert_eq!(r.simulated_position(1), Some(c.sim.position));
+    }
+
+    #[test]
+    fn a_client_far_from_the_simulation_is_put_back() {
+        let mut r = realm();
+        let mut c = Client::at(&mut r, 1, [-1000.0, -1000.0, 300.0]);
+        for _ in 0..60 {
+            c.frame(&mut r, [1.0, 0.0], false, 0.0).unwrap();
+        }
+        // Small differences pass; a big one is corrected to the server's.
+        assert!(c.frame(&mut r, [1.0, 0.0], false, 20.0).is_ok());
+        let out = c.frame(&mut r, [1.0, 0.0], false, 200.0).map(|_| ());
+        assert_eq!(out, Err(r.simulated_position(1).unwrap()));
+        assert_eq!(r.correction_count(), 1);
+        assert_eq!(r.position(1), r.simulated_position(1));
+        // Then carries on without trouble.
+        for _ in 0..30 {
+            assert!(c.frame(&mut r, [1.0, 0.0], false, 0.0).is_ok());
+        }
+        assert_eq!(r.correction_count(), 1);
+    }
+
+    #[test]
+    fn input_is_limited_to_the_time_that_passed() {
+        let mut r = realm();
+        let mut c = Client::at(&mut r, 1, [-1000.0, -1000.0, 300.0]);
+        for _ in 0..60 {
+            c.frame(&mut r, [0.0, 0.0], false, 0.0).unwrap();
+        }
+        let start = r.simulated_position(1).unwrap();
+        // 64 frames of 0.1 s in one tick: 6.4 s of walking claimed.
+        r.tick(Duration::from_secs_f32(DT));
+        let frames = vec![InputFrame::new([1.0, 0.0], 0.1, false); MAX_INPUT_FRAMES_TEST];
+        let report = MoveReport {
+            state: MoveState {
+                pos: [start[0] + 3000.0, start[1], start[2]],
+                ..Default::default()
+            },
+            first_frame: 60,
+            inputs: &frames,
+        };
+        assert!(r.player_moved(1, &report).is_err());
+        let went = r.simulated_position(1).unwrap()[0] - start[0];
+        assert!(went < 600.0 * (DT + 0.25 + 0.1), "{went}");
+    }
+
+    const MAX_INPUT_FRAMES_TEST: usize = nexus_net::MAX_INPUT_FRAMES;
+
+    #[test]
+    fn edits_reach_everyone_holding_the_zone_and_change_the_ground() {
+        let mut r = realm();
+        let mut c = Client::at(&mut r, 1, [0.0, 0.0, 300.0]);
+        for _ in 0..60 {
+            c.frame(&mut r, [0.0, 0.0], false, 0.0).unwrap();
+        }
+        let ground = r.simulated_position(1).unwrap()[2];
+        bare_place(&mut r, 2, [0.0, 0.0, ground]);
+        bare_place(&mut r, 3, [0.0, 0.0, ground]);
+        // 2 holds the zone, 3 doesn't.
+        let (ok, out) = r.handle(2, &Request::SyncZone("Regolith.DigSite".into()));
+        assert_eq!(ok, Response::Ok);
+        assert!(
+            matches!(&out[0].notice, Notice::ZoneEdits { from: 0, edits, .. } if edits.is_empty())
+        );
+
+        // Dig a hole under player 1.
+        let dig = TerrainEdit {
+            zone: "Regolith.DigSite".into(),
+            center: [3200.0, 3200.0, ground + 800.0 - 90.0],
+            radius: 300.0,
+            add: false,
+        };
+        let (ok, out) = r.handle(1, &Request::EditTerrain(dig.clone()));
+        assert_eq!(ok, Response::Ok);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, vec![1, 2]);
+        assert_eq!(
+            out[0].notice,
+            Notice::TerrainEdited {
+                index: 0,
+                edit: dig.clone()
+            }
+        );
+        assert_eq!(r.edit_count("Regolith.DigSite"), Some(1));
+        // Too soon after the last.
+        assert!(matches!(
+            r.handle(1, &Request::EditTerrain(dig.clone())).0,
+            Response::Refused { .. }
+        ));
+        // The ground has gone: player 1 falls.
+        for _ in 0..30 {
+            c.frame(&mut r, [0.0, 0.0], false, 0.0).unwrap();
+        }
+        assert!(r.simulated_position(1).unwrap()[2] < ground - 100.0);
+        assert_eq!(r.correction_count(), 0);
+
+        // A late joiner gets the log.
+        let (_, out) = r.handle(3, &Request::SyncZone("Regolith.DigSite".into()));
+        assert!(
+            matches!(&out[0].notice, Notice::ZoneEdits { from: 0, edits, .. } if edits.len() == 1)
+        );
+    }
+
+    fn bare_place(r: &mut RealmState, p: PlayerId, pos: [f32; 3]) {
+        let report = MoveReport {
+            state: MoveState {
+                pos,
+                ..Default::default()
+            },
+            first_frame: 0,
+            inputs: &[],
+        };
+        r.player_moved(p, &report).unwrap();
+    }
+
+    #[test]
+    fn edits_out_of_bounds_or_reach_are_refused() {
+        let mut r = realm();
+        bare_place(&mut r, 1, [0.0, 0.0, 100.0]);
+        let edit = |center, radius| {
+            Request::EditTerrain(TerrainEdit {
+                zone: "Regolith.DigSite".into(),
+                center,
+                radius,
+                add: true,
+            })
+        };
+        let refused = |r: &mut RealmState, req: &Request| {
+            matches!(r.handle(1, req).0, Response::Refused { .. })
+        };
+        assert!(
+            refused(&mut r, &edit([100.0, 100.0, 800.0], 150.0)),
+            "out of reach"
+        );
+        assert!(
+            refused(&mut r, &edit([3200.0, 3200.0, 5000.0], 150.0)),
+            "outside the zone"
+        );
+        assert!(
+            refused(&mut r, &edit([3200.0, 3200.0, 800.0], 5000.0)),
+            "too big"
+        );
+        assert!(refused(&mut r, &edit([f32::NAN, 0.0, 0.0], 150.0)));
+        assert!(refused(
+            &mut r,
+            &Request::SyncZone("Concourse.CreatorPlot".into())
+        ));
+        // Someone the server hasn't placed can't edit.
+        assert!(matches!(
+            r.handle(9, &edit([3200.0, 3200.0, 800.0], 150.0)).0,
+            Response::Refused { .. }
+        ));
+        assert_eq!(r.edit_count("Regolith.DigSite"), Some(0));
+    }
+
+    #[test]
+    fn long_logs_are_sent_in_parts() {
+        let mut r = realm();
+        bare_place(&mut r, 1, [0.0, 0.0, 100.0]);
+        for i in 0..(ZONE_EDITS_PER_NOTICE + 5) {
+            r.tick(Duration::from_millis(60));
+            let x = 2000.0 + (i % 40) as f32 * 60.0;
+            let y = 2000.0 + (i / 40) as f32 * 60.0;
+            let req = Request::EditTerrain(TerrainEdit {
+                zone: "Regolith.DigSite".into(),
+                center: [x, y, 1200.0 - (i % 3) as f32 * 100.0],
+                radius: 100.0,
+                add: i % 2 == 0,
+            });
+            r.handle(1, &req);
+        }
+        let n = r.edit_count("Regolith.DigSite").unwrap();
+        assert!(n > ZONE_EDITS_PER_NOTICE, "{n}");
+        let (_, out) = r.handle(1, &Request::SyncZone("Regolith.DigSite".into()));
+        let parts: Vec<_> = out
+            .iter()
+            .map(|o| match &o.notice {
+                Notice::ZoneEdits { from, edits, .. } => (*from as usize, edits.len()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            parts,
+            vec![
+                (0, ZONE_EDITS_PER_NOTICE),
+                (ZONE_EDITS_PER_NOTICE, n - ZONE_EDITS_PER_NOTICE)
+            ]
+        );
+    }
+
+    #[test]
+    fn edits_are_saved_and_loaded() {
+        let dir = std::env::temp_dir().join(format!("nexus_server_realm_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let mut r = realm().with_data_dir(&dir);
+        bare_place(&mut r, 1, [0.0, 0.0, 100.0]);
+        let dig = TerrainEdit {
+            zone: "Regolith.DigSite".into(),
+            center: [3200.0, 3200.0, 800.0],
+            radius: 300.0,
+            add: false,
+        };
+        assert_eq!(r.handle(1, &Request::EditTerrain(dig)).0, Response::Ok);
+        assert!(r.save().is_empty());
+        let again = realm().with_data_dir(&dir);
+        assert_eq!(again.edit_count("Regolith.DigSite"), Some(1));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bots_stand_on_the_ground() {
+        let mut r = realm().with_bots(2, [0.0, 0.0, 0.0]);
+        for _ in 0..90 {
+            r.tick(Duration::from_secs_f32(DT));
+        }
+        let a = r.position(FIRST_BOT_ID).unwrap();
+        for _ in 0..30 {
+            r.tick(Duration::from_secs_f32(DT));
+        }
+        let b = r.position(FIRST_BOT_ID).unwrap();
+        let p = r.players[&FIRST_BOT_ID];
+        assert_eq!(p.sim.mode, MoveMode::Walking, "{a:?}");
+        let pace = distance(a, b);
+        assert!((200.0..=320.0).contains(&pace), "{pace}");
+    }
+
+    #[test]
+    fn both_launch_realms_build() {
+        for realm in ["Regolith", "Concourse"] {
+            let def = RealmDef::builtin(realm);
+            assert_eq!(def.zones.len(), 1, "{realm}");
+            let r = RealmState::new(def).with_collision(builtin_collision(realm).unwrap());
+            assert!(r.simulates());
+            assert_eq!(r.zones.len(), 1);
+        }
+        assert_eq!(RealmDef::builtin("Regolith").zones[0].seed, 1969);
+        assert_eq!(RealmDef::builtin("Regolith").character.gravity_z, -166.6);
     }
 }

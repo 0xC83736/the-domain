@@ -5,7 +5,16 @@
       "id": "Regolith.DigSite",
       "origin_cm": [-3200.0, -3200.0, -800.0],
       "cell_cm": 1600.0,
-      "cells": [4, 4, 1]
+      "cells": [4, 4, 1],
+      "voxel_cm": 50.0,
+      "seed": 1969
     }
-  ]
+  ],
+  "character": {
+    "capsule_radius": 34.0,
+    "capsule_half_height": 88.0,
+    "air_control": 0.5,
+    "jump_z_velocity": 420.0,
+    "gravity_z": -166.6
+  }
 }
