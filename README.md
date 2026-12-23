@@ -83,6 +83,7 @@ See [docs/adr/](docs/adr/) for full rationale on:
 - ADR-004: WorldZoneRegistry interface contract
 - ADR-005: Realm manifest and portal travel
 - ADR-006: Saving sandbox zone edits
+- ADR-007: Player avatars
 
 ## CI
 

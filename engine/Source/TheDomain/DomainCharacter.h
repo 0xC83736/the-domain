@@ -11,6 +11,7 @@ class UInputMappingContext;
 class UInputAction;
 class UNexusTerrainToolComponent;
 class UNexusZoneBannerComponent;
+class UNexusAvatarComponent;
 struct FInputActionValue;
 
 /**
@@ -40,6 +41,10 @@ struct FInputActionValue;
  *     /Game/FirstPerson/Anims/ABP_FP_Copy, which copies the body's pose
  *     and warps it for the first-person view. FirstPersonCamera sits on
  *     its "head" socket, so any replacement mesh needs that socket.
+ *
+ * The Avatar component (UNexusAvatarComponent, ADR-007) then dresses both
+ * meshes from the player's saved look: Manny or Quinn, paint, height,
+ * headgear and backpack. IA_Avatar (P) opens its editor.
  */
 UCLASS(Blueprintable)
 class THEDOMAIN_API ADomainCharacter : public ACharacter
@@ -116,6 +121,18 @@ protected:
     /** Shows the zone's name and rules on entering it, and the terrain tool's refusals. */
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "UI")
     TObjectPtr<UNexusZoneBannerComponent> ZoneBanner;
+
+    /** Opens and closes the avatar editor (IA_Avatar: P, gamepad View button). */
+    UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Input")
+    TObjectPtr<UInputAction> AvatarAction;
+
+    /** The player's look: body, colours, height, headgear and backpack, saved between sessions. */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Avatar")
+    TObjectPtr<UNexusAvatarComponent> Avatar;
+
+    /** Opens the avatar editor in third person (switching from first person if needed), or closes it. */
+    UFUNCTION(BlueprintCallable, Category = "Avatar")
+    void ToggleAvatarEditor();
 
     void Dig();
     void Build();

@@ -8,6 +8,7 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/SpringArmComponent.h"
 #include "InputActionValue.h"
+#include "NexusAvatarComponent.h"
 #include "NexusTerrainToolComponent.h"
 #include "NexusZoneBannerComponent.h"
 
@@ -66,6 +67,7 @@ ADomainCharacter::ADomainCharacter()
 
     TerrainTool = CreateDefaultSubobject<UNexusTerrainToolComponent>(TEXT("TerrainTool"));
     ZoneBanner = CreateDefaultSubobject<UNexusZoneBannerComponent>(TEXT("ZoneBanner"));
+    Avatar = CreateDefaultSubobject<UNexusAvatarComponent>(TEXT("Avatar"));
 }
 
 void ADomainCharacter::NotifyControllerChanged()
@@ -120,12 +122,26 @@ void ADomainCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputCom
         {
             EnhancedInputComponent->BindAction(BuildAction, ETriggerEvent::Started, this, &ADomainCharacter::Build);
         }
+        if (AvatarAction)
+        {
+            EnhancedInputComponent->BindAction(AvatarAction, ETriggerEvent::Started, this,
+                                               &ADomainCharacter::ToggleAvatarEditor);
+        }
         if (BrushSizeAction)
         {
             EnhancedInputComponent->BindAction(BrushSizeAction, ETriggerEvent::Started, this,
                                                &ADomainCharacter::AdjustBrush);
         }
     }
+}
+
+void ADomainCharacter::ToggleAvatarEditor()
+{
+    if (!Avatar->IsEditorOpen() && bIsFirstPerson)
+    {
+        ToggleCameraView(); // the editor shows the avatar from the front
+    }
+    Avatar->ToggleEditor();
 }
 
 void ADomainCharacter::Dig()
@@ -185,6 +201,7 @@ void ADomainCharacter::ToggleCameraView()
     GetMesh()->SetFirstPersonPrimitiveType(bIsFirstPerson ? EFirstPersonPrimitiveType::WorldSpaceRepresentation
                                                           : EFirstPersonPrimitiveType::None);
     GetMesh()->SetOwnerNoSee(bIsFirstPerson);
+    Avatar->RefreshVisibility(); // headgear and backpack follow the body
 
     // Third person: body turns to face its movement direction. First person:
     // body follows the view yaw, so strafing/backpedalling doesn't spin the

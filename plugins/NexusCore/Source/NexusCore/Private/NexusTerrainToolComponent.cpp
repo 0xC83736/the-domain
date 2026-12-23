@@ -7,6 +7,7 @@
 #include "GameFramework/Controller.h"
 #include "GameFramework/Pawn.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "NexusAvatarComponent.h"
 #include "NexusSandboxZone.h"
 #include "NexusZoneBannerComponent.h"
 #include "NexusZoneRegistry.h"
@@ -107,7 +108,10 @@ void UNexusTerrainToolComponent::UpdateTarget()
 
 void UNexusTerrainToolComponent::UpdatePreview()
 {
-    if (!IsLocallyControlled() || !PreviewMesh)
+    // No brush while the avatar editor is open: the camera is turned round
+    // and the preview would only get in the way.
+    const UNexusAvatarComponent* Avatar = GetOwner()->FindComponentByClass<UNexusAvatarComponent>();
+    if (!IsLocallyControlled() || !PreviewMesh || (Avatar && Avatar->IsEditorOpen()))
     {
         if (Preview)
         {
