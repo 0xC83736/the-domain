@@ -10,11 +10,13 @@
 #include "Kismet/KismetSystemLibrary.h"
 #include "Engine/GameInstance.h"
 #include "NexusAvatarComponent.h"
+#include "NexusGatewaySubsystem.h"
 #include "NexusNetSubsystem.h"
 #include "NexusRealmManifest.h"
 #include "NexusZoneRegistry.h"
 #include "Styling/CoreStyle.h"
 #include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SScrollBox.h"
@@ -77,16 +79,9 @@ public:
         const FKey Key = KeyEvent.GetKey();
         if (Key == EKeys::Escape || Key == EKeys::Gamepad_Special_Right || Key == EKeys::Gamepad_FaceButton_Right)
         {
-            if (UNexusPauseMenuComponent* M = Menu.Get())
+            if (UNexusPauseMenuComponent* M = Menu.Get(); M && !M->ShowMainPage())
             {
-                if (M->IsShowingControls())
-                {
-                    M->ShowControls(false);
-                }
-                else
-                {
-                    M->Close();
-                }
+                M->Close();
             }
             return FReply::Handled();
         }
@@ -118,6 +113,18 @@ TSharedRef<SButton> MenuButton(const FText& Label, TFunction<void()> OnClick, bo
 TSharedRef<SWidget> Title(const FText& Text)
 {
     return SNew(STextBlock).Text(Text).Font(FCoreStyle::GetDefaultFontStyle("Bold", 24)).ColorAndOpacity(FLinearColor::White);
+}
+
+TSharedRef<SWidget> FieldLabel(const FText& Text)
+{
+    return SNew(STextBlock).Text(Text).Font(FCoreStyle::GetDefaultFontStyle("Regular", 11))
+        .ColorAndOpacity(FLinearColor(0.6f, 0.7f, 0.8f));
+}
+
+TSharedRef<SEditableTextBox> Field(const FText& Initial, bool bPassword = false)
+{
+    return SNew(SEditableTextBox).Text(Initial).IsPassword(bPassword)
+        .Font(FCoreStyle::GetDefaultFontStyle("Regular", 13));
 }
 } // namespace
 
@@ -168,6 +175,7 @@ void UNexusPauseMenuComponent::Open()
         return;
     }
     bShowingControls = false;
+    bShowingAccount = false;
     MenuWidget = SNew(SNexusPauseMenu).Menu(this);
     WidgetPlayer = PC->GetLocalPlayer();
     if (UGameViewportClient* Viewport = GetWorld()->GetGameViewport())
@@ -209,6 +217,7 @@ void UNexusPauseMenuComponent::Close()
     MenuWidget.Reset();
     WidgetPlayer.Reset();
     bShowingControls = false;
+    bShowingAccount = false;
     if (APlayerController* PC = GetPC())
     {
         if (bPausedWorld)
@@ -227,11 +236,34 @@ void UNexusPauseMenuComponent::Close()
 
 void UNexusPauseMenuComponent::ShowControls(bool bShow)
 {
-    if (IsOpen() && bShowingControls != bShow)
+    if (IsOpen() && (bShowingControls != bShow || bShowingAccount))
     {
         bShowingControls = bShow;
+        bShowingAccount = false;
         RebuildPage();
     }
+}
+
+void UNexusPauseMenuComponent::ShowAccount(bool bShow)
+{
+    if (IsOpen() && (bShowingAccount != bShow || bShowingControls))
+    {
+        bShowingAccount = bShow;
+        bShowingControls = false;
+        RebuildPage();
+    }
+}
+
+bool UNexusPauseMenuComponent::ShowMainPage()
+{
+    if (!IsOpen() || (!bShowingControls && !bShowingAccount))
+    {
+        return false;
+    }
+    bShowingControls = false;
+    bShowingAccount = false;
+    RebuildPage();
+    return true;
 }
 
 void UNexusPauseMenuComponent::OpenAvatar()
@@ -273,7 +305,11 @@ void UNexusPauseMenuComponent::RebuildPage()
     TSharedPtr<SWidget> Focus;
     TSharedRef<SVerticalBox> Box = SNew(SVerticalBox);
 
-    if (!bShowingControls)
+    if (bShowingAccount)
+    {
+        Box->AddSlot().AutoHeight()[MakeAccountPage(Focus)];
+    }
+    else if (!bShowingControls)
     {
         const UNexusZoneRegistry* Registry = UNexusZoneRegistry::Get(this);
         const UNexusRealmManifest* Here = Registry ? Registry->GetRealm() : nullptr;
@@ -293,6 +329,7 @@ void UNexusPauseMenuComponent::RebuildPage()
         Box->AddSlot().AutoHeight().Padding(0.f, 10.f, 0.f, 0.f)[SNew(SBox).HeightOverride(1.f)];
         Focus = Add(MenuButton(LOCTEXT("Resume", "Resume"), [Self]() { if (Self.IsValid()) Self->Close(); }, true));
         Add(MenuButton(LOCTEXT("Avatar", "Avatar"), [Self]() { if (Self.IsValid()) Self->OpenAvatar(); }));
+        Add(MenuButton(LOCTEXT("Account", "Account"), [Self]() { if (Self.IsValid()) Self->ShowAccount(true); }));
         Add(MenuButton(LOCTEXT("Controls", "Controls"), [Self]() { if (Self.IsValid()) Self->ShowControls(true); }));
         if (CanReturnHome())
         {
@@ -351,6 +388,141 @@ void UNexusPauseMenuComponent::RebuildPage()
         Mode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
         PC->SetInputMode(Mode);
     }
+}
+
+TSharedRef<SWidget> UNexusPauseMenuComponent::MakeAccountPage(TSharedPtr<SWidget>& OutFocus)
+{
+    TWeakObjectPtr<UNexusPauseMenuComponent> Self(this);
+    const UGameInstance* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
+    TWeakObjectPtr<UNexusGatewaySubsystem> Gate(GI ? GI->GetSubsystem<UNexusGatewaySubsystem>() : nullptr);
+    TWeakObjectPtr<UNexusNetSubsystem> Net(GI ? GI->GetSubsystem<UNexusNetSubsystem>() : nullptr);
+    auto StateIs = [Gate](ENexusAccountState State) { return Gate.IsValid() && Gate->GetAccountState() == State; };
+
+    const TSharedRef<SEditableTextBox> UrlBox =
+        Field(FText::FromString(Gate.IsValid() ? Gate->GetGatewayUrl() : FString()));
+    const TSharedRef<SEditableTextBox> NameBox = Field(FText::GetEmpty());
+    const TSharedRef<SEditableTextBox> PasswordBox = Field(FText::GetEmpty(), /*bPassword=*/true);
+    // Sign in (or make the account first), then forget the password.
+    auto Submit = [Gate, UrlBox, NameBox, PasswordBox](bool bNewAccount) {
+        if (!Gate.IsValid())
+        {
+            return;
+        }
+        Gate->SetGatewayUrl(UrlBox->GetText().ToString());
+        const FString Name = NameBox->GetText().ToString().TrimStartAndEnd();
+        const FString Password = PasswordBox->GetText().ToString();
+        if (bNewAccount)
+        {
+            Gate->SignUp(Name, Password);
+        }
+        else
+        {
+            Gate->SignIn(Name, Password);
+        }
+        PasswordBox->SetText(FText::GetEmpty());
+    };
+
+    const TSharedRef<SButton> SignInButton = MenuButton(LOCTEXT("SignIn", "Sign In"), [Submit]() { Submit(false); }, true);
+    const TSharedRef<SButton> SignUpButton = MenuButton(LOCTEXT("SignUp", "Create Account"), [Submit]() { Submit(true); });
+    const TAttribute<bool> Idle = TAttribute<bool>::CreateLambda([StateIs]() { return !StateIs(ENexusAccountState::SigningIn); });
+    SignInButton->SetEnabled(Idle);
+    SignUpButton->SetEnabled(Idle);
+    const TSharedRef<SButton> SignOutButton = MenuButton(LOCTEXT("SignOut", "Sign Out"), [Gate]() {
+        if (Gate.IsValid())
+        {
+            Gate->SignOut();
+        }
+    });
+    const TSharedRef<SButton> BackButton = MenuButton(LOCTEXT("Back", "Back"), [Self]() {
+        if (Self.IsValid())
+        {
+            Self->ShowMainPage();
+        }
+    });
+
+    const TAttribute<EVisibility> WhenSignedIn = TAttribute<EVisibility>::CreateLambda([StateIs]() {
+        return StateIs(ENexusAccountState::SignedIn) ? EVisibility::Visible : EVisibility::Collapsed;
+    });
+    const TAttribute<EVisibility> WhenNotSignedIn = TAttribute<EVisibility>::CreateLambda([StateIs]() {
+        return StateIs(ENexusAccountState::SignedIn) ? EVisibility::Collapsed : EVisibility::Visible;
+    });
+
+    const TSharedRef<SVerticalBox> Box = SNew(SVerticalBox);
+    Box->AddSlot().AutoHeight()[Title(LOCTEXT("AccountTitle", "Account"))];
+    Box->AddSlot().AutoHeight().Padding(0.f, 4.f, 0.f, 0.f)
+    [
+        SNew(STextBlock).Font(FCoreStyle::GetDefaultFontStyle("Bold", 13)).ColorAndOpacity(FLinearColor::White)
+            .AutoWrapText(true)
+            .Text_Lambda([Gate]() {
+                if (!Gate.IsValid())
+                {
+                    return FText::GetEmpty();
+                }
+                switch (Gate->GetAccountState())
+                {
+                case ENexusAccountState::SignedIn:
+                    return FText::Format(LOCTEXT("SignedInAs", "Signed in as {0}"),
+                                         FText::FromString(Gate->GetAccountName()));
+                case ENexusAccountState::SigningIn:
+                    return LOCTEXT("SigningIn", "Signing in...");
+                default:
+                    return LOCTEXT("NotSignedIn", "Not signed in: playing offline");
+                }
+            })
+    ];
+    Box->AddSlot().AutoHeight().Padding(0.f, 2.f, 0.f, 0.f)
+    [
+        SNew(STextBlock).Visibility(WhenSignedIn).Font(FCoreStyle::GetDefaultFontStyle("Regular", 12))
+            .ColorAndOpacity(FLinearColor(0.6f, 0.7f, 0.8f)).AutoWrapText(true)
+            .Text_Lambda([Gate, Net]() {
+                if (Gate.IsValid() && Gate->IsJoining())
+                {
+                    return LOCTEXT("GettingTicket", "Asking the gateway for a ticket...");
+                }
+                const ENexusNetState State = Net.IsValid() ? Net->GetState() : ENexusNetState::Offline;
+                const FText Realm = FText::FromName(Gate.IsValid() ? Gate->GetTicketRealm() : NAME_None);
+                if (State == ENexusNetState::Connected)
+                {
+                    return FText::Format(LOCTEXT("OnServer", "On the {0} server"), FText::FromString(Net->GetRealm()));
+                }
+                if (State == ENexusNetState::Connecting)
+                {
+                    return FText::Format(LOCTEXT("Joining", "Joining the {0} server..."), Realm);
+                }
+                return LOCTEXT("NoServer", "Not on a realm server");
+            })
+    ];
+    Box->AddSlot().AutoHeight().Padding(0.f, 6.f, 0.f, 0.f)
+    [
+        SNew(STextBlock).Font(FCoreStyle::GetDefaultFontStyle("Regular", 12))
+            .ColorAndOpacity(FLinearColor(1.f, 0.45f, 0.4f)).AutoWrapText(true)
+            .Visibility_Lambda([Gate]() {
+                return Gate.IsValid() && !Gate->GetLastError().IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed;
+            })
+            .Text_Lambda([Gate]() { return FText::FromString(Gate.IsValid() ? Gate->GetLastError() : FString()); })
+    ];
+
+    const TSharedRef<SVerticalBox> Form = SNew(SVerticalBox).Visibility(WhenNotSignedIn);
+    auto AddField = [&Form](const FText& Label, const TSharedRef<SWidget>& Widget) {
+        Form->AddSlot().AutoHeight().Padding(0.f, 10.f, 0.f, 3.f)[FieldLabel(Label)];
+        Form->AddSlot().AutoHeight()[Widget];
+    };
+    AddField(LOCTEXT("NameLabel", "Name"), NameBox);
+    AddField(LOCTEXT("PasswordLabel", "Password"), PasswordBox);
+    AddField(LOCTEXT("GatewayLabel", "Gateway"), UrlBox);
+    Form->AddSlot().AutoHeight().Padding(0.f, 14.f, 0.f, 0.f)[SignInButton];
+    Form->AddSlot().AutoHeight().Padding(0.f, 8.f, 0.f, 0.f)[SignUpButton];
+    Box->AddSlot().AutoHeight()[Form];
+
+    Box->AddSlot().AutoHeight().Padding(0.f, 14.f, 0.f, 0.f)
+    [
+        SNew(SBox).Visibility(WhenSignedIn)[SignOutButton]
+    ];
+    Box->AddSlot().AutoHeight().Padding(0.f, 8.f, 0.f, 0.f)[BackButton];
+
+    OutFocus = StateIs(ENexusAccountState::SignedIn) ? StaticCastSharedRef<SWidget>(BackButton)
+                                                     : StaticCastSharedRef<SWidget>(NameBox);
+    return Box;
 }
 
 void UNexusPauseMenuComponent::EndPlay(const EEndPlayReason::Type Reason)

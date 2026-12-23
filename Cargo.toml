@@ -8,6 +8,7 @@ members = [
     "core/nexus_worldgen",
     "core/nexus_assets",
     "core/nexus_server",
+    "core/nexus_gateway",
 ]
 
 [workspace.package]

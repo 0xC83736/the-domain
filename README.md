@@ -14,9 +14,11 @@ the-domain/
 │   ├── nexus_ecs/          Archetype-based ECS world
 │   ├── nexus_world/        SVO + marching cubes (sandbox zones)
 │   ├── nexus_physics/      Server-authoritative physics
-│   ├── nexus_net/          QUIC transport layer
+│   ├── nexus_net/          Networking: UDP transport, tickets, protocol
 │   ├── nexus_worldgen/     Biome atlas + procedural generation
-│   └── nexus_assets/       Async asset streaming manager
+│   ├── nexus_assets/       Async asset streaming manager
+│   ├── nexus_server/       Headless realm server
+│   └── nexus_gateway/      Accounts, sign-in and realm tickets
 ├── plugins/
 │   └── NexusCore/          UE5 plugin — Rust FFI bridge
 ├── engine/                 UE5 project (TheDomain.uproject)
@@ -90,6 +92,21 @@ See [docs/adr/](docs/adr/) for full rationale on:
 - ADR-011: Avatar appearance over the network
 - ADR-012: Server collision and character movement
 - ADR-013: Server-simulated movement and server-owned terrain
+- ADR-014: The gateway: accounts, sign-in and realm tickets
+
+## Playing online
+
+```bash
+cargo build --release --workspace
+target/release/nexus_gateway --new-key realm.key
+target/release/nexus_server  --key-file realm.key --realm Regolith --port 5000
+target/release/nexus_gateway --key-file realm.key --realm Regolith=127.0.0.1:5000
+```
+
+Then, in the game, open the pause menu's **Account** page, create an account
+(gateway `127.0.0.1:8080`) and you join Regolith's server as that account.
+See ADR-014. For quick local testing without accounts, `nexus_server --dev`
+and `-NexusServer=127.0.0.1:5000` still work.
 
 ## CI
 

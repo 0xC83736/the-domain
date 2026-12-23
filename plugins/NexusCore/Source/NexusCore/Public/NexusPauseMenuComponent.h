@@ -18,6 +18,9 @@ class ULocalPlayer;
  * It shows:
  *  - Resume;
  *  - Avatar, which opens the avatar editor (UNexusAvatarComponent);
+ *  - Account, to sign in to the gateway (UNexusGatewaySubsystem): make an
+ *    account or sign in, see who you are and which realm server you're
+ *    on, sign out;
  *  - Controls, every action in Controls and its keys;
  *  - Return to <home realm>, hidden when already there;
  *  - Quit Game.
@@ -58,6 +61,16 @@ public:
     UFUNCTION(BlueprintPure, Category = "Pause Menu")
     bool IsShowingControls() const { return bShowingControls; }
 
+    /** Switches between the main page and the account page. */
+    UFUNCTION(BlueprintCallable, Category = "Pause Menu")
+    void ShowAccount(bool bShow);
+
+    UFUNCTION(BlueprintPure, Category = "Pause Menu")
+    bool IsShowingAccount() const { return bShowingAccount; }
+
+    /** Back to the main page from the controls or account page; false if already there. */
+    bool ShowMainPage();
+
     /** Closes the menu and opens the avatar editor. */
     UFUNCTION(BlueprintCallable, Category = "Pause Menu")
     void OpenAvatar();
@@ -90,10 +103,12 @@ private:
     bool IsLocalPlayerPawn() const;
     APlayerController* GetPC() const;
     void RebuildPage();
+    TSharedRef<SWidget> MakeAccountPage(TSharedPtr<SWidget>& OutFocus);
 
     TSharedPtr<SWidget> MenuWidget;
     TWeakObjectPtr<ULocalPlayer> WidgetPlayer;
     bool bShowingControls = false;
+    bool bShowingAccount = false;
     /** Whether opening paused the world (offline) or only stopped input (online). */
     bool bPausedWorld = false;
 };

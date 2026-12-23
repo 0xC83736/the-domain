@@ -28,6 +28,8 @@ public class NexusCore : ModuleRules
             "Json",
             "Slate",
             "SlateCore",
+            // UNexusGatewaySubsystem talks to the gateway over HTTP.
+            "HTTP",
         });
 
         // Rust FFI library path — built via cargo before UE compilation (see

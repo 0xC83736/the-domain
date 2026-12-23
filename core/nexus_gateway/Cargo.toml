@@ -1,0 +1,33 @@
+[package]
+name        = "nexus_gateway"
+description = "The Domain — gateway: player accounts, login and realm connect tickets (ADR-014)"
+version.workspace    = true
+edition.workspace    = true
+authors.workspace    = true
+license.workspace    = true
+repository.workspace = true
+
+[[bin]]
+name  = "nexus_gateway"
+path  = "src/main.rs"
+bench = false
+
+[lib]
+bench = false
+
+[dependencies]
+nexus_net   = { path = "../nexus_net" }
+axum        = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tokio.workspace      = true
+serde.workspace      = true
+serde_json.workspace = true
+rusqlite    = { version = "0.37", features = ["bundled"] }
+argon2      = { version = "0.5", features = ["std"] }
+rand_core   = { version = "0.6", features = ["getrandom"] }
+base64      = "0.22"
+parking_lot.workspace = true
+
+
+[dev-dependencies]
+nexus_server = { path = "../nexus_server" }
+base64      = "0.22"
