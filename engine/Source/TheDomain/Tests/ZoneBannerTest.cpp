@@ -150,6 +150,7 @@ bool FZoneBannerTest::RunTest(const FString& Parameters)
     Steps.Add([T](int32 Frame)
     {
         UNexusTerrainToolComponent* Tool = Character()->FindComponentByClass<UNexusTerrainToolComponent>();
+        Tool->Equip();
         if (Tool->GetTarget() != ENexusTerrainTarget::NotSandbox && Frame < 120)
         {
             return false;

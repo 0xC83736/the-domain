@@ -7,6 +7,7 @@
 class ANexusSandboxZone;
 class UMaterialInstanceDynamic;
 class UMaterialInterface;
+class USceneComponent;
 class UStaticMesh;
 class UStaticMeshComponent;
 
@@ -35,23 +36,31 @@ enum class ENexusTerrainEditResult : uint8
     NotAllowed,
     /** The edit changed no voxels (e.g. building into open air above the zone). */
     NoChange,
+    /** The tool is holstered: equip it first. */
+    NotEquipped,
 };
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FNexusTerrainEditRefused, ENexusTerrainTarget, Target, const FText&,
                                              Reason);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FNexusTerrainToolEquipped, bool, bEquipped);
 
 /**
  * UNexusTerrainToolComponent
  *
- * The player's dig and build tool for sandbox zones. Add it to the player's
- * pawn. Every frame, for the locally controlled pawn, it traces from the
- * player's view and shows a sphere preview of the brush where it lands:
+ * The player's dig and build tool for sandbox zones, an item the player
+ * equips and holsters. Add it to the player's pawn. While it is equipped it
+ * sits in the avatar's right hand, and every frame, for the locally
+ * controlled pawn, it traces from the player's view and shows a sphere
+ * preview of the brush where it lands:
  * the editable colour on sandbox terrain where building is allowed, the
  * forbidden colour anywhere else within reach. Dig() and Build() edit
  * there, through ANexusSandboxZone::ApplySphereEdit, so zone rules and
  * saving apply as usual.
  *
- * The pawn binds its input to Dig, Build and AdjustBrush.
+ * Holstered, it is hidden, points at nothing and ignores Dig, Build and
+ * AdjustBrush, so those keys are free for whatever else is in hand.
+ *
+ * The pawn binds its input to ToggleEquipped, Dig, Build and AdjustBrush.
  */
 UCLASS(ClassGroup = (Nexus), meta = (BlueprintSpawnableComponent, DisplayName = "Nexus Terrain Tool"))
 class NEXUSCORE_API UNexusTerrainToolComponent : public UActorComponent
@@ -96,6 +105,36 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Nexus|Terrain Tool|Preview")
     FLinearColor ForbiddenColor = FLinearColor(1.f, 0.12f, 0.08f);
 
+    /** Takes the tool out: it appears in the hand and starts aiming. */
+    UFUNCTION(BlueprintCallable, Category = "Nexus|Terrain Tool")
+    void Equip();
+
+    /** Puts the tool away. */
+    UFUNCTION(BlueprintCallable, Category = "Nexus|Terrain Tool")
+    void Holster();
+
+    UFUNCTION(BlueprintCallable, Category = "Nexus|Terrain Tool")
+    void ToggleEquipped();
+
+    UFUNCTION(BlueprintPure, Category = "Nexus|Terrain Tool")
+    bool IsEquipped() const { return bEquipped; }
+
+    /** Raised when the tool is equipped or holstered. */
+    UPROPERTY(BlueprintAssignable, Category = "Nexus|Terrain Tool")
+    FNexusTerrainToolEquipped OnEquippedChanged;
+
+    /** The player-facing name of the tool, e.g. on the HUD's hotbar. */
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Nexus|Terrain Tool")
+    FText DisplayName;
+
+    /** Bone or socket of the owner's body the held tool attaches to. */
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Nexus|Terrain Tool|Held Model")
+    FName HandBone = TEXT("hand_r");
+
+    /** Where the held tool sits relative to HandBone. */
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Nexus|Terrain Tool|Held Model")
+    FTransform HeldOffset;
+
     /** Removes a sphere of material where the tool points. */
     UFUNCTION(BlueprintCallable, Category = "Nexus|Terrain Tool")
     ENexusTerrainEditResult Dig();
@@ -139,6 +178,23 @@ private:
     ENexusTerrainEditResult Edit(bool bAdd);
     bool IsLocallyControlled() const;
     void UpdatePreview();
+    void SetEquipped(bool bNew);
+    /** Builds the held tool in each of the owner's hands that lack one, and matches its visibility to the hand. */
+    void UpdateHeldModel();
+
+    UPROPERTY(Transient)
+    bool bEquipped = false;
+
+    /** One held tool per body mesh (third-person body, first-person arms): the root of its parts. */
+    UPROPERTY(Transient)
+    TArray<TObjectPtr<USceneComponent>> HeldModels;
+
+    UPROPERTY(Transient)
+    TArray<TObjectPtr<UStaticMeshComponent>> HeldParts;
+
+    /** The emitter's glow, coloured like the brush preview. */
+    UPROPERTY(Transient)
+    TArray<TObjectPtr<UMaterialInstanceDynamic>> EmitterMIDs;
 
     UPROPERTY(Transient)
     TObjectPtr<UStaticMeshComponent> Preview;

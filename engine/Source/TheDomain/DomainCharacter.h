@@ -52,6 +52,10 @@ struct FInputActionValue;
  * readout and key hints; PauseMenu (UNexusPauseMenuComponent, IA_Pause:
  * Escape, gamepad Start) pauses the game. Both read key names from
  * DefaultMappingContext. tools/setup/setup_menu_hud.py creates IA_Pause.
+ *
+ * The terrain tool is an item: IA_Equip (1, gamepad Y) takes it out and
+ * puts it away, and dig, build and brush size do nothing while it is
+ * holstered. tools/setup/setup_equip.py creates IA_Equip.
  */
 UCLASS(Blueprintable)
 class THEDOMAIN_API ADomainCharacter : public ACharacter
@@ -122,7 +126,11 @@ protected:
     UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Input")
     TObjectPtr<UInputAction> BrushSizeAction;
 
-    /** Dig and build tool for sandbox zones, with its brush preview. */
+    /** Equips or holsters the terrain tool (IA_Equip: 1, gamepad Y). */
+    UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Input")
+    TObjectPtr<UInputAction> EquipAction;
+
+    /** Dig and build tool for sandbox zones, with its brush preview. Starts holstered. */
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Terrain")
     TObjectPtr<UNexusTerrainToolComponent> TerrainTool;
 
@@ -155,6 +163,9 @@ protected:
 
     UFUNCTION(BlueprintCallable, Category = "UI")
     void TogglePauseMenu();
+
+    UFUNCTION(BlueprintCallable, Category = "Terrain")
+    void ToggleTerrainTool();
 
     void Dig();
     void Build();
