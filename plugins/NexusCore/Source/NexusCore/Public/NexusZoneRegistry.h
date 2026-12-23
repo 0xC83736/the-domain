@@ -22,8 +22,8 @@ DECLARE_MULTICAST_DELEGATE_TwoParams(FNexusPortalEnteredNative, APawn* /*Pawn*/,
  * travel between realms (OnPortalEntered).
  *
  * When play starts it applies the level's realm manifest (see
- * ANexusRealmInfo): world gravity, character jump and air control, and the
- * realm's default rules.
+ * ANexusRealmInfo): world gravity, character jump and air control, the
+ * lighting preset, and the realm's default rules.
  *
  * Levels with no zone volumes and no realm are unrestricted, so test maps
  * such as L_Sandbox keep working without any setup.

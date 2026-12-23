@@ -9,6 +9,7 @@
 #include "GameFramework/SpringArmComponent.h"
 #include "InputActionValue.h"
 #include "NexusTerrainToolComponent.h"
+#include "NexusZoneBannerComponent.h"
 
 ADomainCharacter::ADomainCharacter()
 {
@@ -64,6 +65,7 @@ ADomainCharacter::ADomainCharacter()
     FirstPersonCamera->SetActive(false);
 
     TerrainTool = CreateDefaultSubobject<UNexusTerrainToolComponent>(TEXT("TerrainTool"));
+    ZoneBanner = CreateDefaultSubobject<UNexusZoneBannerComponent>(TEXT("ZoneBanner"));
 }
 
 void ADomainCharacter::NotifyControllerChanged()

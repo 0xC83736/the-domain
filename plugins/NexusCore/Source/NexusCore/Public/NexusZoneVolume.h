@@ -65,6 +65,13 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Nexus|Zone")
     FName ZoneId;
 
+    /**
+     * Name shown to players when they enter the zone, e.g. "Arrival Plaza".
+     * Empty derives one (see GetDisplayName).
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Nexus|Zone")
+    FText DisplayName;
+
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Nexus|Zone")
     FNexusZoneRules Rules;
 
@@ -86,6 +93,15 @@ public:
     /** True if WorldLocation lies inside this volume's (oriented) box. */
     UFUNCTION(BlueprintPure, Category = "Nexus|Zone")
     bool ContainsPoint(const FVector& WorldLocation) const;
+
+    /**
+     * DisplayName if set. Otherwise: a portal reads "Gate to <realm>"; a zone
+     * whose id is the realm's own id reads as the realm's name; any other
+     * zone reads as the last part of its id with spaces, so
+     * "Regolith.DigSite" becomes "Dig Site".
+     */
+    UFUNCTION(BlueprintPure, Category = "Nexus|Zone")
+    FText GetDisplayName() const;
 
     /** Volume in cm^3, used to rank nested zones (smallest wins). */
     double GetVolume() const;

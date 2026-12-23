@@ -10,6 +10,7 @@ class USkeletalMeshComponent;
 class UInputMappingContext;
 class UInputAction;
 class UNexusTerrainToolComponent;
+class UNexusZoneBannerComponent;
 struct FInputActionValue;
 
 /**
@@ -111,6 +112,10 @@ protected:
     /** Dig and build tool for sandbox zones, with its brush preview. */
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Terrain")
     TObjectPtr<UNexusTerrainToolComponent> TerrainTool;
+
+    /** Shows the zone's name and rules on entering it, and the terrain tool's refusals. */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "UI")
+    TObjectPtr<UNexusZoneBannerComponent> ZoneBanner;
 
     void Dig();
     void Build();

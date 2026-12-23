@@ -121,8 +121,8 @@ public:
     void UpdateTarget();
 
     /**
-     * Raised when a dig or build is refused. The tool also shows Reason on
-     * screen; bind this for a proper HUD.
+     * Raised when a dig or build is refused. The tool also shows Reason as a
+     * notice on the owner's UNexusZoneBannerComponent, if it has one.
      */
     UPROPERTY(BlueprintAssignable, Category = "Nexus|Terrain Tool")
     FNexusTerrainEditRefused OnEditRefused;

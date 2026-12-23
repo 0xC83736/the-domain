@@ -2,6 +2,7 @@
 
 #include "Components/BoxComponent.h"
 #include "GameFramework/Pawn.h"
+#include "NexusRealmManifest.h"
 #include "NexusZoneRegistry.h"
 
 ANexusZoneVolume::ANexusZoneVolume()
@@ -26,6 +27,48 @@ ANexusZoneVolume::ANexusZoneVolume()
     // player is, or World Partition streaming would make rules flicker.
     bIsSpatiallyLoaded = false;
 #endif
+}
+
+namespace
+{
+FText RealmName(FName RealmId)
+{
+    if (const UNexusRealmManifest* Manifest = UNexusRealmManifest::FindByRealmId(RealmId))
+    {
+        if (!Manifest->DisplayName.IsEmpty())
+        {
+            return Manifest->DisplayName;
+        }
+    }
+    return FText::FromName(RealmId);
+}
+} // namespace
+
+FText ANexusZoneVolume::GetDisplayName() const
+{
+    if (!DisplayName.IsEmpty())
+    {
+        return DisplayName;
+    }
+    if (Kind == ENexusZoneKind::Portal && !DestinationRealm.IsNone())
+    {
+        return FText::Format(NSLOCTEXT("Nexus", "GateTo", "Gate to {0}"), RealmName(DestinationRealm));
+    }
+    if (const UNexusZoneRegistry* Registry = UNexusZoneRegistry::Get(this))
+    {
+        if (const UNexusRealmManifest* Realm = Registry->GetRealm(); Realm && Realm->RealmId == ZoneId)
+        {
+            return Realm->DisplayName.IsEmpty() ? FText::FromName(ZoneId) : Realm->DisplayName;
+        }
+    }
+    // "Regolith.DigSite" -> "Dig Site".
+    FString Id = ZoneId.ToString();
+    int32 Dot;
+    if (Id.FindLastChar(TEXT('.'), Dot))
+    {
+        Id.RightChopInline(Dot + 1);
+    }
+    return FText::FromString(FName::NameToDisplayString(Id, false));
 }
 
 bool ANexusZoneVolume::ContainsPoint(const FVector& WorldLocation) const
