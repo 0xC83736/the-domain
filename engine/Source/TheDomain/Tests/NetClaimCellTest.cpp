@@ -2,10 +2,10 @@
 // server: start nexus_server --dev, connect through UNexusNetSubsystem as
 // player 1001, claim a cell of Regolith's dig site, and check the answers:
 // granted, then "already yours". A second player (a raw nexus_net client)
-// standing far away hears nothing (area of interest, ADR-009); once it
-// reports a position at the dig site it is sent the claim already there,
-// and is told 1001 holds the cell. An unknown zone is refused. Then leave
-// and stop the server.
+// standing far away hears nothing (area of interest, ADR-009); a third,
+// arriving at the dig site, is sent the claim already there and is told
+// 1001 holds the cell. An unknown zone is refused. Then leave and stop the
+// server.
 //
 // Needs target/release/nexus_server.exe (cargo build --release --workspace,
 // which build.bat does). Run with:
@@ -73,12 +73,13 @@ namespace NetClaimCellTest
         void Arm(double Seconds) { Deadline = FPlatformTime::Seconds() + Seconds; }
         bool TimedOut() const { return FPlatformTime::Seconds() > Deadline; }
 
-        /** Where Bob says he is; reported on every poll (positions travel unreliably). */
+        /** Where Bob says he is; reported on every poll (moves travel unreliably). */
         FVector BobAt = Far;
 
         void PollBob()
         {
-            nexus_net_send_position(Bob, BobAt.X, BobAt.Y, BobAt.Z);
+            const NexusNetMove Move{{float(BobAt.X), float(BobAt.Y), float(BobAt.Z)}, {0.f, 0.f, 0.f}, 0.f, 0u};
+            nexus_net_send_move(Bob, &Move);
             NexusNetEvent Events[16];
             const size_t N = nexus_net_poll_events(Bob, 1.f / 60.f, Events, UE_ARRAY_COUNT(Events));
             BobEvents.Append(Events, static_cast<int32>(N));
@@ -237,8 +238,15 @@ bool FNetClaimCellTest::RunTest(const FString& Parameters)
             return false;
         }
         T->TestNull(TEXT("far away, the second player hears nothing of the claim"), S->BobHeardClaim());
+        // The server won't let anyone cross 1.6 km in a frame (ADR-010), so
+        // a third player arrives near instead.
+        nexus_net_client_destroy(S->Bob);
+        S->BobEvents.Reset();
         S->BobAt = Near;
-        S->Arm(5.0);
+        uint8 Ticket[NEXUS_NET_TICKET_BYTES];
+        const size_t Len = nexus_net_dev_ticket(1003, "127.0.0.1:5711", Ticket, sizeof(Ticket));
+        S->Bob = nexus_net_client_connect(Ticket, Len);
+        S->Arm(10.0);
         return true;
     });
     Steps.Add([T, S](int32)
@@ -249,7 +257,7 @@ bool FNetClaimCellTest::RunTest(const FString& Parameters)
         {
             return false;
         }
-        if (T->TestNotNull(TEXT("coming near, the second player is sent the claim already there"), Heard))
+        if (T->TestNotNull(TEXT("arriving near, the third player is sent the claim already there"), Heard))
         {
             T->TestEqual(TEXT("in the dig site"), FString(UTF8_TO_TCHAR(Heard->text)), FString(Zone));
             T->TestEqual(TEXT("held by 1001"), Heard->player, uint64(1001));

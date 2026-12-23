@@ -13,8 +13,9 @@ class ULocalPlayer;
  * UNexusPauseMenuComponent
  *
  * The pause menu, for the local player's pawn. Opening it pauses the game
- * (standalone; once nexus_net lands a networked game keeps running) and
- * shows:
+ * when playing alone; connected to a realm server (UNexusNetSubsystem) the
+ * world keeps running, and only the player's movement and look input stop.
+ * It shows:
  *  - Resume;
  *  - Avatar, which opens the avatar editor (UNexusAvatarComponent);
  *  - Controls, every action in Controls and its keys;
@@ -65,6 +66,10 @@ public:
     UFUNCTION(BlueprintPure, Category = "Pause Menu")
     bool CanReturnHome() const;
 
+    /** Whether opening the menu now would pause the world: only when not connected to a realm server. */
+    UFUNCTION(BlueprintPure, Category = "Pause Menu")
+    bool WouldPauseWorld() const;
+
     /** Closes the menu and travels to HomeRealm's arrival point. */
     UFUNCTION(BlueprintCallable, Category = "Pause Menu")
     void ReturnHome();
@@ -89,4 +94,6 @@ private:
     TSharedPtr<SWidget> MenuWidget;
     TWeakObjectPtr<ULocalPlayer> WidgetPlayer;
     bool bShowingControls = false;
+    /** Whether opening paused the world (offline) or only stopped input (online). */
+    bool bPausedWorld = false;
 };

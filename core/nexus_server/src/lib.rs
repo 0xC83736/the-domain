@@ -2,14 +2,23 @@
 //!
 //! The headless realm server (ADR-008): one process per realm shard,
 //! authoritative for that realm, no Unreal Engine. It holds the realm's
-//! mining claims, in memory, and decides who hears about each change
-//! (area of interest, ADR-009). The ECS world, terrain edits and the
-//! persistence tier move in behind the same `Realm` interface later.
+//! mining claims, in memory, checks players' moves (ADR-010), and decides
+//! who hears about each change and sees whom (area of interest, ADR-009).
+//! The ECS world, terrain edits and the persistence tier move in behind the
+//! same `Realm` interface later.
 
-use nexus_net::{CellRef, ClaimOutcome, Notice, Outgoing, PlayerId, Realm, Request, Response};
+pub mod movement;
+
+pub use movement::MoveRules;
+
+use nexus_net::{
+    CellRef, ClaimOutcome, MoveState, Notice, Outgoing, PlayerId, PlayerSnapshot, Realm, Request,
+    Response,
+};
 use nexus_world::ChunkCoord;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::time::Duration;
 
 /// A sandbox zone as the server sees it: where its claim cells are.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -43,6 +52,9 @@ impl ZoneDef {
 pub struct RealmDef {
     pub realm: String,
     pub zones: Vec<ZoneDef>,
+    /// How fast characters may move here (defaults if left out).
+    #[serde(default)]
+    pub movement: MoveRules,
 }
 
 impl RealmDef {
@@ -61,6 +73,7 @@ impl RealmDef {
             .unwrap_or_else(|| Self {
                 realm: realm.to_owned(),
                 zones: Vec::new(),
+                movement: MoveRules::default(),
             })
     }
 }
@@ -69,22 +82,50 @@ impl RealmDef {
 /// in every direction.
 pub const DEFAULT_INTEREST_RADIUS: u32 = 8;
 
-/// A realm's claims, and where its players are.
-pub struct ClaimRealm {
-    def: RealmDef,
-    claims: HashMap<CellRef, PlayerId>,
-    /// Each player's realm chunk, once they've reported a position.
-    players: HashMap<PlayerId, ChunkCoord>,
-    radius: u32,
+/// A player the realm has seen move.
+#[derive(Clone, Copy, Debug)]
+struct Player {
+    state: MoveState,
+    chunk: ChunkCoord,
+    /// Realm clock when their last move was accepted.
+    accepted_at: f64,
 }
 
-impl ClaimRealm {
+/// A realm's claims, and where its players are.
+pub struct RealmState {
+    def: RealmDef,
+    claims: HashMap<CellRef, PlayerId>,
+    /// Players who have reported a move.
+    players: HashMap<PlayerId, Player>,
+    radius: u32,
+    /// Seconds since the realm started.
+    clock: f64,
+    /// Development stand-ins walking in circles (`--dev-bots`).
+    bots: Vec<Bot>,
+}
+
+/// A development stand-in for a player: walks a circle at walking pace, so
+/// remote players can be seen without a second machine.
+#[derive(Clone, Copy, Debug)]
+struct Bot {
+    id: PlayerId,
+    centre: [f32; 3],
+    radius: f32,
+    phase: f32,
+}
+
+/// Bots' player ids count down from here: far from any real player's, and still positive as an int64 in the game.
+pub const FIRST_BOT_ID: PlayerId = 9_000_000_000_000_000_000;
+
+impl RealmState {
     pub fn new(def: RealmDef) -> Self {
         Self {
             def,
             claims: HashMap::new(),
             players: HashMap::new(),
             radius: DEFAULT_INTEREST_RADIUS,
+            clock: 0.0,
+            bots: Vec::new(),
         }
     }
 
@@ -92,6 +133,55 @@ impl ClaimRealm {
     pub fn with_interest_radius(mut self, radius: u32) -> Self {
         self.radius = radius;
         self
+    }
+
+    /// Adds `count` development bots walking circles around `centre`
+    /// (world cm). They show up in snapshots like players.
+    pub fn with_bots(mut self, count: usize, centre: [f32; 3]) -> Self {
+        for i in 0..count {
+            self.bots.push(Bot {
+                id: FIRST_BOT_ID - i as PlayerId,
+                centre,
+                radius: 400.0 + 250.0 * i as f32,
+                phase: i as f32 * 2.1,
+            });
+        }
+        self.move_bots();
+        self
+    }
+
+    fn move_bots(&mut self) {
+        const SPEED: f32 = 300.0; // cm/s
+                                  // The server knows no ground: walk at the height of the first real
+                                  // player, who is presumably standing on it.
+        let ground = self
+            .players
+            .iter()
+            .filter(|(id, _)| !self.bots.iter().any(|b| b.id == **id))
+            .min_by_key(|(id, _)| **id)
+            .map(|(_, p)| p.state.pos[2]);
+        for b in &self.bots {
+            let angle = b.phase + self.clock as f32 * SPEED / b.radius;
+            let (sin, cos) = angle.sin_cos();
+            let state = MoveState {
+                pos: [
+                    b.centre[0] + b.radius * cos,
+                    b.centre[1] + b.radius * sin,
+                    ground.unwrap_or(b.centre[2]),
+                ],
+                vel: [-SPEED * sin, SPEED * cos, 0.0],
+                yaw: (angle.to_degrees() + 90.0).rem_euclid(360.0),
+                flags: 0,
+            };
+            self.players.insert(
+                b.id,
+                Player {
+                    state,
+                    chunk: ChunkCoord::from_world(state.pos),
+                    accepted_at: self.clock,
+                },
+            );
+        }
     }
 
     pub fn def(&self) -> &RealmDef {
@@ -106,6 +196,11 @@ impl ClaimRealm {
         self.claims.len()
     }
 
+    /// Where the realm last accepted `player` to be.
+    pub fn position(&self, player: PlayerId) -> Option<[f32; 3]> {
+        self.players.get(&player).map(|p| p.state.pos)
+    }
+
     /// The realm chunk a claim cell's centre is in (None for unknown zones).
     fn chunk_of(&self, cell: &CellRef) -> Option<ChunkCoord> {
         let zone = self.def.zones.iter().find(|z| z.id == cell.zone)?;
@@ -117,7 +212,7 @@ impl ClaimRealm {
         let mut to: Vec<_> = self
             .players
             .iter()
-            .filter(|(_, c)| c.within(at, self.radius))
+            .filter(|(_, p)| p.chunk.within(at, self.radius))
             .map(|(p, _)| *p)
             .collect();
         to.sort_unstable();
@@ -125,7 +220,7 @@ impl ClaimRealm {
     }
 }
 
-impl Realm for ClaimRealm {
+impl Realm for RealmState {
     fn realm_id(&self) -> &str {
         &self.def.realm
     }
@@ -169,11 +264,44 @@ impl Realm for ClaimRealm {
         }
     }
 
-    fn player_moved(&mut self, player: PlayerId, pos: [f32; 3]) -> Vec<Outgoing> {
-        let now = ChunkCoord::from_world(pos);
-        let before = self.players.insert(player, now);
+    fn tick(&mut self, dt: Duration) {
+        self.clock += dt.as_secs_f64();
+        self.move_bots();
+    }
+
+    fn player_moved(
+        &mut self,
+        player: PlayerId,
+        state: &MoveState,
+    ) -> Result<Vec<Outgoing>, [f32; 3]> {
+        let previous = self.players.get(&player).copied();
+        match previous {
+            // The first move places the player. (Checking it against the
+            // realm's spawn points waits for the gateway.)
+            None if !movement::finite(state) => return Err([0.0; 3]),
+            Some(p)
+                if !self.def.movement.allows(
+                    &p.state,
+                    state,
+                    (self.clock - p.accepted_at) as f32,
+                ) =>
+            {
+                return Err(p.state.pos)
+            }
+            _ => {}
+        }
+        let now = ChunkCoord::from_world(state.pos);
+        let before = previous.map(|p| p.chunk);
+        self.players.insert(
+            player,
+            Player {
+                state: *state,
+                chunk: now,
+                accepted_at: self.clock,
+            },
+        );
         if before == Some(now) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         // Everything that just came into range: a full snapshot on entering
         // interest. (Claims don't change hands yet, so deltas are only grants.)
@@ -196,7 +324,29 @@ impl Realm for ClaimRealm {
         entered.sort_by_key(|o| match &o.notice {
             Notice::CellClaimed { cell, .. } => (cell.zone.clone(), cell.cell),
         });
-        entered
+        Ok(entered)
+    }
+
+    fn snapshots(&mut self) -> Vec<(PlayerId, Vec<PlayerSnapshot>)> {
+        let mut ids: Vec<_> = self.players.keys().copied().collect();
+        ids.sort_unstable();
+        ids.iter()
+            .map(|viewer| {
+                let at = self.players[viewer].chunk;
+                let seen = ids
+                    .iter()
+                    .filter(|id| *id != viewer)
+                    .filter_map(|id| {
+                        let p = &self.players[id];
+                        p.chunk.within(at, self.radius).then_some(PlayerSnapshot {
+                            player: *id,
+                            state: p.state,
+                        })
+                    })
+                    .collect();
+                (*viewer, seen)
+            })
+            .collect()
     }
 
     fn player_left(&mut self, player: PlayerId) {
@@ -208,8 +358,8 @@ impl Realm for ClaimRealm {
 mod tests {
     use super::*;
 
-    fn realm() -> ClaimRealm {
-        ClaimRealm::new(RealmDef::builtin("Regolith")).with_interest_radius(2)
+    fn realm() -> RealmState {
+        RealmState::new(RealmDef::builtin("Regolith")).with_interest_radius(2)
     }
 
     fn cell(x: i32) -> CellRef {
@@ -219,12 +369,28 @@ mod tests {
         }
     }
 
-    fn claim(r: &mut ClaimRealm, p: PlayerId, c: CellRef) -> (Response, Vec<Outgoing>) {
+    fn claim(r: &mut RealmState, p: PlayerId, c: CellRef) -> (Response, Vec<Outgoing>) {
         r.handle(p, &Request::ClaimCell(c))
     }
 
     const NEAR: [f32; 3] = [0.0, 0.0, 0.0];
     const FAR: [f32; 3] = [100_000.0, 0.0, 0.0];
+
+    fn state(pos: [f32; 3]) -> MoveState {
+        MoveState {
+            pos,
+            ..Default::default()
+        }
+    }
+
+    /// Puts `p` at `pos`, wherever they were: a test teleport that keeps
+    /// their old chunk, so coming into range is still worked out.
+    fn put(r: &mut RealmState, p: PlayerId, pos: [f32; 3]) -> Vec<Outgoing> {
+        if let Some(x) = r.players.get_mut(&p) {
+            x.state.pos = pos;
+        }
+        r.player_moved(p, &state(pos)).expect("placed")
+    }
 
     #[test]
     fn the_regolith_file_loads() {
@@ -282,9 +448,9 @@ mod tests {
     #[test]
     fn only_nearby_players_hear_a_claim() {
         let mut r = realm();
-        r.player_moved(1, NEAR);
-        r.player_moved(2, NEAR);
-        r.player_moved(3, FAR);
+        put(&mut r, 1, NEAR);
+        put(&mut r, 2, NEAR);
+        put(&mut r, 3, FAR);
         // Player 4 never said where they are.
         let (_, out) = claim(&mut r, 1, cell(0));
         assert_eq!(out.len(), 1);
@@ -294,19 +460,71 @@ mod tests {
     #[test]
     fn coming_into_range_brings_the_claims_already_there() {
         let mut r = realm();
-        r.player_moved(1, NEAR);
+        put(&mut r, 1, NEAR);
         claim(&mut r, 1, cell(0));
         claim(&mut r, 1, cell(1));
-        assert!(r.player_moved(2, FAR).is_empty());
-        let arrived = r.player_moved(2, NEAR);
+        assert!(put(&mut r, 2, FAR).is_empty());
+        let arrived = put(&mut r, 2, NEAR);
         assert_eq!(arrived.len(), 2);
         assert!(arrived.iter().all(|o| o.to == vec![2]));
         // Moving within range brings nothing new; leaving and coming back does.
-        assert!(r.player_moved(2, [1600.0, 0.0, 0.0]).is_empty());
-        r.player_moved(2, FAR);
-        assert_eq!(r.player_moved(2, NEAR).len(), 2);
+        assert!(put(&mut r, 2, [1600.0, 0.0, 0.0]).is_empty());
+        put(&mut r, 2, FAR);
+        assert_eq!(put(&mut r, 2, NEAR).len(), 2);
         r.player_left(2);
         let (_, out) = claim(&mut r, 1, cell(2));
         assert_eq!(out[0].to, vec![1]);
+    }
+
+    #[test]
+    fn implausible_moves_are_rejected_with_the_real_position() {
+        let mut r = realm();
+        assert!(r.player_moved(1, &state(NEAR)).is_ok());
+        r.tick(Duration::from_millis(33));
+        assert!(r.player_moved(1, &state([20.0, 0.0, 0.0])).is_ok());
+        r.tick(Duration::from_millis(33));
+        assert_eq!(
+            r.player_moved(1, &state([5000.0, 0.0, 0.0])),
+            Err([20.0, 0.0, 0.0])
+        );
+        assert_eq!(r.position(1), Some([20.0, 0.0, 0.0]));
+        assert!(r.player_moved(2, &state([f32::NAN; 3])).is_err());
+        assert_eq!(r.position(2), None);
+    }
+
+    #[test]
+    fn players_see_only_the_others_near_them() {
+        let mut r = realm();
+        put(&mut r, 1, NEAR);
+        put(&mut r, 2, [1600.0, 0.0, 0.0]);
+        put(&mut r, 3, FAR);
+        let snaps: HashMap<_, Vec<PlayerId>> = r
+            .snapshots()
+            .into_iter()
+            .map(|(v, s)| (v, s.iter().map(|p| p.player).collect()))
+            .collect();
+        assert_eq!(snaps[&1], vec![2]);
+        assert_eq!(snaps[&2], vec![1]);
+        assert!(snaps[&3].is_empty());
+        r.player_left(2);
+        assert!(r.snapshots().iter().all(|(v, s)| *v != 2 && s.is_empty()));
+    }
+
+    #[test]
+    fn bots_walk_where_players_can_see_them() {
+        let mut r = realm().with_bots(2, NEAR);
+        put(&mut r, 1, NEAR);
+        let seen = |r: &mut RealmState| r.snapshots().into_iter().find(|(v, _)| *v == 1).unwrap().1;
+        let before = seen(&mut r);
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[0].player, FIRST_BOT_ID - 1);
+        r.tick(Duration::from_secs(1));
+        let after = seen(&mut r);
+        let moved = (0..3)
+            .map(|i| after[0].state.pos[i] - before[0].state.pos[i])
+            .map(|d| d * d)
+            .sum::<f32>()
+            .sqrt();
+        assert!((250.0..=310.0).contains(&moved), "{moved}");
     }
 }

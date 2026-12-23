@@ -7,6 +7,7 @@ use renet::{ConnectionConfig, RenetServer, ServerEvent};
 use renet_netcode::{
     NetcodeServerTransport, ServerAuthentication, ServerConfig, NETCODE_KEY_BYTES,
 };
+use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
 
@@ -28,9 +29,24 @@ pub trait Realm {
     /// and the notices to push, each with its audience.
     fn handle(&mut self, player: PlayerId, request: &Request) -> (Response, Vec<Outgoing>);
 
-    /// `player` reported a position (world cm). Returns what they should now
-    /// hear about, e.g. the state of the area they just moved into.
-    fn player_moved(&mut self, _player: PlayerId, _pos: [f32; 3]) -> Vec<Outgoing> {
+    /// Time passed (once per update, before any message is handled).
+    fn tick(&mut self, _dt: Duration) {}
+
+    /// `player` reported a move. Accept it with `Ok`, and what they should
+    /// now hear about (e.g. the state of the area they just moved into), or
+    /// reject it as implausible with `Err` and where they really are; the
+    /// server then sends a [`ServerMessage::Correction`].
+    fn player_moved(
+        &mut self,
+        _player: PlayerId,
+        _state: &MoveState,
+    ) -> Result<Vec<Outgoing>, [f32; 3]> {
+        Ok(Vec::new())
+    }
+
+    /// The other players each player should see this tick (once per
+    /// update, after every message). Players left out get no snapshot.
+    fn snapshots(&mut self) -> Vec<(PlayerId, Vec<PlayerSnapshot>)> {
         Vec::new()
     }
 
@@ -43,6 +59,10 @@ pub trait Realm {
 pub struct NetServer {
     server: RenetServer,
     transport: NetcodeServerTransport,
+    /// Seconds since the server started; stamps snapshots.
+    clock: f64,
+    /// Each player's correction epoch: moves from an older one are stale.
+    epochs: HashMap<PlayerId, u16>,
 }
 
 impl NetServer {
@@ -71,6 +91,8 @@ impl NetServer {
         Ok(Self {
             server: RenetServer::new(ConnectionConfig::default()),
             transport: NetcodeServerTransport::new(config, socket)?,
+            clock: 0.0,
+            epochs: HashMap::new(),
         })
     }
 
@@ -86,6 +108,8 @@ impl NetServer {
     /// Receives, handles every pending message in order, and sends the
     /// answers. `dt` is the time since the last update.
     pub fn update(&mut self, dt: Duration, realm: &mut impl Realm) -> Result<(), NetError> {
+        self.clock += dt.as_secs_f64();
+        realm.tick(dt);
         self.server.update(dt);
         self.transport
             .update(dt, &mut self.server)
@@ -101,26 +125,48 @@ impl NetServer {
                     self.server
                         .send_message(client_id, CHANNEL_RELIABLE, encode(&welcome));
                 }
-                ServerEvent::ClientDisconnected { client_id, .. } => realm.player_left(client_id),
+                ServerEvent::ClientDisconnected { client_id, .. } => {
+                    self.epochs.remove(&client_id);
+                    realm.player_left(client_id);
+                }
             }
         }
 
         for player in self.server.clients_id() {
-            // Positions first, so a request in the same tick is judged with
-            // the player where they now are. Only the latest one matters.
-            let mut latest = None;
+            // Moves first, so a request in the same tick is judged with the
+            // player where they now are. Only the newest current-epoch move
+            // matters: the realm judges it against the time since the last
+            // one it accepted.
+            let epoch = self.epochs.get(&player).copied().unwrap_or(0);
+            let mut latest: Option<(u32, MoveState)> = None;
             while let Some(bytes) = self.server.receive_message(player, CHANNEL_SNAPSHOTS) {
                 match decode::<ClientMessage>(&bytes) {
-                    Some(ClientMessage::Position { pos }) => latest = Some(pos),
+                    Some(ClientMessage::Move {
+                        epoch: e,
+                        seq,
+                        state,
+                    }) => {
+                        if e == epoch && latest.is_none_or(|(s, _)| seq > s) {
+                            latest = Some((seq, state));
+                        }
+                    }
                     _ => {
                         self.server.disconnect(player); // crafted: see below
                         break;
                     }
                 }
             }
-            if let Some(pos) = latest {
-                let out = realm.player_moved(player, pos);
-                self.send_all(out);
+            if let Some((seq, state)) = latest {
+                match realm.player_moved(player, &state) {
+                    Ok(out) => self.send_all(out),
+                    Err(pos) => {
+                        let epoch = epoch.wrapping_add(1);
+                        self.epochs.insert(player, epoch);
+                        let correction = ServerMessage::Correction { epoch, seq, pos };
+                        self.server
+                            .send_message(player, CHANNEL_RELIABLE, encode(&correction));
+                    }
+                }
             }
             while let Some(bytes) = self.server.receive_message(player, CHANNEL_RELIABLE) {
                 let Some(ClientMessage::Request { id, request }) = decode::<ClientMessage>(&bytes)
@@ -137,6 +183,15 @@ impl NetServer {
                     encode(&ServerMessage::Response { id, response }),
                 );
                 self.send_all(out);
+            }
+        }
+
+        for (player, players) in realm.snapshots() {
+            if self.server.is_connected(player) {
+                let time = self.clock;
+                let snapshot = ServerMessage::Snapshot { time, players };
+                self.server
+                    .send_message(player, CHANNEL_SNAPSHOTS, encode(&snapshot));
             }
         }
 

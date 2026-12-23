@@ -10,14 +10,14 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 2;
+pub const PROTOCOL_VERSION: u64 = 3;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
 
 /// Requests, responses and notices: reliable and ordered.
 pub const CHANNEL_RELIABLE: u8 = 0;
-/// Positions and other snapshots, where a late packet is simply dropped
+/// Moves and snapshots, where a late packet is simply dropped
 /// (unreliable).
 pub const CHANNEL_SNAPSHOTS: u8 = 2;
 
@@ -71,18 +71,44 @@ pub enum Notice {
     CellClaimed { cell: CellRef, owner: PlayerId },
 }
 
+/// [`MoveState::flags`]: the character is in the air (jumping or falling).
+pub const MOVE_AIRBORNE: u8 = 1;
+
+/// Where a player's character is and how it's moving: what a client
+/// reports for its own player, and what snapshots carry for the others.
+#[derive(Encode, Decode, Clone, Copy, Debug, Default, PartialEq)]
+pub struct MoveState {
+    /// World position, cm.
+    pub pos: [f32; 3],
+    /// Velocity, cm/s (drives remote players' animation).
+    pub vel: [f32; 3],
+    /// Facing, degrees.
+    pub yaw: f32,
+    /// `MOVE_*` bits.
+    pub flags: u8,
+}
+
+/// One other player in a [`ServerMessage::Snapshot`].
+#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq)]
+pub struct PlayerSnapshot {
+    pub player: PlayerId,
+    pub state: MoveState,
+}
+
 #[derive(Encode, Decode, Clone, Debug, PartialEq)]
 pub enum ClientMessage {
     Request {
         id: RequestId,
         request: Request,
     },
-    /// Where the player is (world cm), sent a few times a second on
-    /// [`CHANNEL_SNAPSHOTS`]. The realm uses it only to decide what the
-    /// player hears about (area of interest); authoritative movement
-    /// replaces it in slice 3.
-    Position {
-        pos: [f32; 3],
+    /// The player's own movement, every frame or so, on
+    /// [`CHANNEL_SNAPSHOTS`] (ADR-010). `seq` counts up per move; `epoch`
+    /// is the last [`ServerMessage::Correction`]'s, so the server can ignore
+    /// moves made before the client heard of a correction.
+    Move {
+        epoch: u16,
+        seq: u32,
+        state: MoveState,
     },
 }
 
@@ -99,6 +125,19 @@ pub enum ServerMessage {
         response: Response,
     },
     Notice(Notice),
+    /// Reliable. The server rejected move `seq` as implausible: the player
+    /// is at `pos`. Moves now carry `epoch`.
+    Correction {
+        epoch: u16,
+        seq: u32,
+        pos: [f32; 3],
+    },
+    /// Unreliable, every server tick: the other players near this one, at
+    /// server time `time` (seconds). Anyone not listed is out of range.
+    Snapshot {
+        time: f64,
+        players: Vec<PlayerSnapshot>,
+    },
 }
 
 pub fn encode<T: Encode + ?Sized>(message: &T) -> Vec<u8> {
@@ -128,6 +167,36 @@ mod tests {
             response: Response::ClaimCell(ClaimOutcome::ClaimedByOther { owner: 9 }),
         };
         assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+        let s = ServerMessage::Snapshot {
+            time: 12.5,
+            players: vec![PlayerSnapshot {
+                player: 3,
+                state: MoveState {
+                    pos: [1.0, 2.0, 3.0],
+                    vel: [0.0, 600.0, 0.0],
+                    yaw: 90.0,
+                    flags: MOVE_AIRBORNE,
+                },
+            }],
+        };
+        assert_eq!(decode::<ServerMessage>(&encode(&s)), Some(s));
+    }
+
+    #[test]
+    fn a_hundred_player_snapshot_fits_a_few_packets() {
+        let players = (0..100)
+            .map(|i| PlayerSnapshot {
+                player: 1000 + i,
+                state: MoveState {
+                    pos: [i as f32 * 123.4, -5000.0 + i as f32, 96.0],
+                    vel: [600.0, 0.0, 0.0],
+                    yaw: i as f32,
+                    flags: 0,
+                },
+            })
+            .collect();
+        let bytes = encode(&ServerMessage::Snapshot { time: 1.0, players });
+        assert!(bytes.len() < 4000, "{} bytes", bytes.len());
     }
 
     #[test]

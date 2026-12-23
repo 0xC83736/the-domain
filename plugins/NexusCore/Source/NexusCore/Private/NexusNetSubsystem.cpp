@@ -2,12 +2,15 @@
 
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "NexusNetFFI.h"
+#include "NexusRemotePlayer.h"
 
 DEFINE_LOG_CATEGORY(LogNexusNet);
 
@@ -68,14 +71,19 @@ void UNexusNetSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
     Super::Initialize(Collection);
 
-    // -NexusServer=127.0.0.1:5000 [-NexusPlayer=1001]: connect on start-up (development tickets).
     FString Address;
-    if (FParse::Value(FCommandLine::Get(), TEXT("NexusServer="), Address))
+    int64 Player = 0;
+    if (ParseCommandLine(FCommandLine::Get(), Address, Player))
     {
-        int64 Player = FMath::RandRange(1000, 1000000);
-        FParse::Value(FCommandLine::Get(), TEXT("NexusPlayer="), Player);
-        ConnectDev(Address, Player);
+        ConnectDev(Address, Player ? Player : FMath::RandRange(1000, 1000000));
     }
+}
+
+bool UNexusNetSubsystem::ParseCommandLine(const TCHAR* CommandLine, FString& OutAddress, int64& OutPlayer)
+{
+    OutPlayer = 0;
+    FParse::Value(CommandLine, TEXT("NexusPlayer="), OutPlayer);
+    return FParse::Value(CommandLine, TEXT("NexusServer="), OutAddress);
 }
 
 void UNexusNetSubsystem::Deinitialize()
@@ -86,6 +94,7 @@ void UNexusNetSubsystem::Deinitialize()
 
 void UNexusNetSubsystem::DropClient()
 {
+    RemoveRemotePlayers();
     if (Client)
     {
         nexus_net_client_destroy(Client); // says goodbye to the server
@@ -118,7 +127,8 @@ bool UNexusNetSubsystem::ConnectWithTicket(const TArray<uint8>& Ticket)
     Results.Reset();
     KnownOwners.Reset();
     ReportedPosition.Reset();
-    SincePosition = 0.f;
+    SinceMove = 0.f;
+    CorrectionCount = 0;
     Client = nexus_net_client_connect(Ticket.GetData(), Ticket.Num());
     if (!Client)
     {
@@ -191,26 +201,147 @@ bool UNexusNetSubsystem::GetReportedPosition(FVector& OutPosition) const
     return ReportedPosition.IsSet();
 }
 
-void UNexusNetSubsystem::ReportPosition(float DeltaTime, bool bForce)
+APawn* UNexusNetSubsystem::LocalPawn() const
 {
-    SincePosition += DeltaTime;
-    if (!Client || (!bForce && SincePosition < PositionInterval))
+    const UGameInstance* GI = GetGameInstance();
+    const APlayerController* PC = GI ? GI->GetFirstLocalPlayerController() : nullptr;
+    return PC ? PC->GetPawn() : nullptr;
+}
+
+void UNexusNetSubsystem::SendMove(float DeltaTime, bool bForce)
+{
+    SinceMove += DeltaTime;
+    if (!Client || (!bForce && SinceMove < 1.f / FMath::Max(MoveRate, 1.f)))
     {
         return;
     }
-    const UGameInstance* GI = GetGameInstance();
-    const APlayerController* PC = GI ? GI->GetFirstLocalPlayerController() : nullptr;
-    const APawn* Pawn = PC ? PC->GetPawn() : nullptr;
+    const APawn* Pawn = LocalPawn();
     if (!Pawn)
     {
         return; // nothing to report (yet): try again next tick
     }
     const FVector P = Pawn->GetActorLocation();
-    if (nexus_net_send_position(Client, P.X, P.Y, P.Z))
+    const FVector V = Pawn->GetVelocity();
+    const ACharacter* Char = Cast<ACharacter>(Pawn);
+    const bool bAirborne = Char && Char->GetCharacterMovement() && Char->GetCharacterMovement()->IsFalling();
+    const NexusNetMove Move{
+        {float(P.X), float(P.Y), float(P.Z)},
+        {float(V.X), float(V.Y), float(V.Z)},
+        float(Pawn->GetActorRotation().Yaw),
+        bAirborne ? uint32(NEXUS_NET_MOVE_AIRBORNE) : 0u,
+    };
+    if (nexus_net_send_move(Client, &Move) != 0)
     {
         ReportedPosition = P;
-        SincePosition = 0.f;
+        SinceMove = 0.f;
     }
+}
+
+void UNexusNetSubsystem::ApplyCorrection(const FVector& Location)
+{
+    ++CorrectionCount;
+    FVector Target = Location;
+    if (APawn* Pawn = LocalPawn())
+    {
+        // Keep whatever was moved since the last report (at most a frame).
+        if (ReportedPosition.IsSet())
+        {
+            Target += Pawn->GetActorLocation() - ReportedPosition.GetValue();
+        }
+        Pawn->SetActorLocation(Target, false, nullptr, ETeleportType::TeleportPhysics);
+        ReportedPosition = Target;
+    }
+    UE_LOG(LogNexusNet, Log, TEXT("the server corrected our position to %s"), *Target.ToString());
+    OnCorrected.Broadcast(Target);
+}
+
+TArray<ANexusRemotePlayer*> UNexusNetSubsystem::GetRemotePlayers() const
+{
+    TArray<ANexusRemotePlayer*> Out;
+    for (const auto& [Id, Actor] : RemotePlayers)
+    {
+        if (Actor.IsValid())
+        {
+            Out.Add(Actor.Get());
+        }
+    }
+    return Out;
+}
+
+ANexusRemotePlayer* UNexusNetSubsystem::FindRemotePlayer(int64 Player) const
+{
+    const TWeakObjectPtr<ANexusRemotePlayer>* Found = RemotePlayers.Find(Player);
+    return Found ? Found->Get() : nullptr;
+}
+
+void UNexusNetSubsystem::SyncRemotePlayers()
+{
+    UWorld* World = GetGameInstance() ? GetGameInstance()->GetWorld() : nullptr;
+    if (!Client || !World)
+    {
+        return;
+    }
+    constexpr size_t Cap = 256;
+    TArray<NexusNetRemotePlayer> Seen;
+    Seen.SetNumUninitialized(Cap);
+    const size_t Count = FMath::Min(nexus_net_remote_players(Client, Seen.GetData(), Cap), Cap);
+    Seen.SetNum(static_cast<int32>(Count));
+
+    TSet<int64> Present;
+    for (const NexusNetRemotePlayer& R : Seen)
+    {
+        const int64 Id = static_cast<int64>(R.player);
+        Present.Add(Id);
+        const FVector Location(R.state.pos[0], R.state.pos[1], R.state.pos[2]);
+        const FVector Velocity(R.state.vel[0], R.state.vel[1], R.state.vel[2]);
+        const bool bAirborne = (R.state.flags & NEXUS_NET_MOVE_AIRBORNE) != 0;
+        TWeakObjectPtr<ANexusRemotePlayer>& Slot = RemotePlayers.FindOrAdd(Id);
+        if (!Slot.IsValid()) // new, or its world went away (travel)
+        {
+            const FTransform At(FRotator(0.0, R.state.yaw, 0.0), Location);
+            ANexusRemotePlayer* Actor = World->SpawnActorDeferred<ANexusRemotePlayer>(
+                ANexusRemotePlayer::StaticClass(), At, nullptr, nullptr,
+                ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+            if (!Actor)
+            {
+                continue;
+            }
+            Actor->PlayerId = Id;
+            Actor->CopyLookFrom(Cast<ACharacter>(LocalPawn()));
+            Actor->FinishSpawning(At);
+            Slot = Actor;
+            UE_LOG(LogNexusNet, Log, TEXT("player %lld came into range"), Id);
+            OnRemotePlayerAppeared.Broadcast(Actor);
+        }
+        Slot->ApplyState(Location, Velocity, R.state.yaw, bAirborne);
+    }
+
+    for (auto It = RemotePlayers.CreateIterator(); It; ++It)
+    {
+        if (!Present.Contains(It.Key()))
+        {
+            if (ANexusRemotePlayer* Actor = It.Value().Get())
+            {
+                UE_LOG(LogNexusNet, Log, TEXT("player %lld left range"), It.Key());
+                OnRemotePlayerLeft.Broadcast(Actor);
+                Actor->Destroy();
+            }
+            It.RemoveCurrent();
+        }
+    }
+}
+
+void UNexusNetSubsystem::RemoveRemotePlayers()
+{
+    for (const auto& [Id, Actor] : RemotePlayers)
+    {
+        if (Actor.IsValid())
+        {
+            OnRemotePlayerLeft.Broadcast(Actor.Get());
+            Actor->Destroy();
+        }
+    }
+    RemotePlayers.Reset();
 }
 
 TStatId UNexusNetSubsystem::GetStatId() const
@@ -239,7 +370,7 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
                 PlayerId = static_cast<int64>(E.player);
                 Realm = EventText(E);
                 UE_LOG(LogNexusNet, Log, TEXT("connected to %s as player %lld"), *Realm, PlayerId);
-                ReportPosition(0.f, /*bForce=*/true); // so the server can tell us what's near at once
+                SendMove(0.f, /*bForce=*/true); // so the server can tell us what's near at once
                 OnConnected.Broadcast(PlayerId, Realm);
                 break;
             case NEXUS_NET_EVENT_DISCONNECTED:
@@ -270,6 +401,9 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
                 OnClaimAnswered.Broadcast(R);
                 break;
             }
+            case NEXUS_NET_EVENT_CORRECTED:
+                ApplyCorrection(FVector(E.pos[0], E.pos[1], E.pos[2]));
+                break;
             case NEXUS_NET_EVENT_CELL_CLAIMED:
             {
                 const FString Zone = EventText(E);
@@ -289,6 +423,7 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
     }
     if (GetState() == ENexusNetState::Connected)
     {
-        ReportPosition(DeltaTime, /*bForce=*/false);
+        SendMove(DeltaTime, /*bForce=*/false);
+        SyncRemotePlayers();
     }
 }

@@ -54,7 +54,7 @@ Both cost under a microsecond per snapshot, which is negligible even at 30 Hz. S
 ### Transport and wire format
 - **renet 2 with renet_netcode** over UDP.
 - Channel 0 (`CHANNEL_RELIABLE`, reliable and ordered) carries requests, responses and notices.
-- Channel 2 (`CHANNEL_SNAPSHOTS`, unreliable) is reserved for snapshots from slice 3.
+- Channel 2 (`CHANNEL_SNAPSHOTS`, unreliable) carries moves and snapshots (ADR-009, ADR-010).
 - **bitcode** for every message (`protocol.rs`).
 - `PROTOCOL_ID` contains `PROTOCOL_VERSION`, so a client and server built with different message shapes refuse each other at the handshake.
 
@@ -120,12 +120,12 @@ nexus.Claim Regolith.DigSite 1 0 2
 ## Consequences
 - The game stays client-thin by construction: the subsystem only records what the server answered and pushed.
 - Each new system adds a `Request` variant, a handler on the server's `Realm` and an encoder for the game, all on the same send path.
-- The Unreal Engine's own replication is not used. Player movement will be synchronised through `nexus_net` in slice 3, with prediction and reconciliation, as the reference specifies.
+- The Unreal Engine's own replication is not used. Player movement is synchronised through `nexus_net` (ADR-010).
 - Until a gateway exists, every connection uses development tickets.
 
 ## Next slices
 Following the reference's order:
 
 1. **Slice 2: area of interest.** Done: see ADR-009.
-2. **Slice 3: movement.** Prediction and reconciliation on the unreliable channel, and remote players interpolated (other players visible in the world).
+2. **Slice 3: movement.** Done: see ADR-010.
 3. **Slice 4: instances.** Instance handoff and the gateway.

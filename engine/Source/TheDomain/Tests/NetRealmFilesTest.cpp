@@ -15,6 +15,7 @@
 #include "EngineUtils.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "NexusNetSubsystem.h"
 #include "NexusSandboxZone.h"
 #include "RealmTravelTestHelpers.h"
 #include "Serialization/JsonReader.h"
@@ -115,6 +116,27 @@ bool FNetRealmFilesTest::RunTest(const FString& Parameters)
     ADD_LATENT_AUTOMATION_COMMAND(FWaitLatentCommand(1.0f));
     ADD_LATENT_AUTOMATION_COMMAND(FRunStepsCommand(this, MoveTemp(Steps)));
     ADD_LATENT_AUTOMATION_COMMAND(FEndPlayMapCommand());
+    return true;
+}
+
+// -NexusServer=<ip:port> [-NexusPlayer=<id>] on the command line connects
+// the game on start-up.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FNetCommandLineTest, "TheDomain.Net.CommandLine",
+                                 EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FNetCommandLineTest::RunTest(const FString& Parameters)
+{
+    FString Address;
+    int64 Player = -1;
+    TestTrue(TEXT("names a server"),
+             UNexusNetSubsystem::ParseCommandLine(TEXT("TheDomain -game -NexusServer=127.0.0.1:5000 -NexusPlayer=1001 -windowed"),
+                                                  Address, Player));
+    TestEqual(TEXT("the whole address"), Address, FString(TEXT("127.0.0.1:5000")));
+    TestEqual(TEXT("player"), Player, int64(1001));
+    TestTrue(TEXT("no player id"), UNexusNetSubsystem::ParseCommandLine(TEXT("-NexusServer=10.0.0.2:5000"), Address, Player));
+    TestEqual(TEXT("address alone"), Address, FString(TEXT("10.0.0.2:5000")));
+    TestEqual(TEXT("player 0 when absent"), Player, int64(0));
+    TestFalse(TEXT("no server"), UNexusNetSubsystem::ParseCommandLine(TEXT("-game -windowed"), Address, Player));
     return true;
 }
 

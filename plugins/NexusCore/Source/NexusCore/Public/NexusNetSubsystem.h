@@ -6,6 +6,7 @@
 #include "NexusNetSubsystem.generated.h"
 
 struct NexusNetClient;
+class ANexusRemotePlayer;
 
 DECLARE_LOG_CATEGORY_EXTERN(LogNexusNet, Log, All);
 
@@ -53,6 +54,8 @@ struct NEXUSCORE_API FNexusClaimResult
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FNexusNetConnected, int64, PlayerId, const FString&, Realm);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FNexusNetDisconnected, const FString&, Reason);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FNexusNetClaimAnswered, const FNexusClaimResult&, Result);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FNexusNetCorrected, FVector, Location);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FNexusNetRemotePlayerChanged, ANexusRemotePlayer*, Player);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FNexusNetCellClaimed, const FString&, Zone, FIntVector, Cell, int64,
                                                Owner);
 
@@ -70,9 +73,12 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FNexusNetCellClaimed, const FStri
  * the console: nexus.Connect 127.0.0.1:5000, nexus.Claim Regolith.DigSite 1 0 2,
  * nexus.Disconnect.
  *
- * While connected it reports the local player's pawn position a few times a
- * second: the server only tells a player about what happens near them
- * (area of interest, ADR-009), and sends what's already there as they arrive.
+ * While connected it reports the local pawn's movement every frame (up to
+ * MoveRate a second). The server checks each move and corrects impossible
+ * ones, and the subsystem puts the pawn where the correction says
+ * (ADR-010). The server only tells a player about what happens near them
+ * (area of interest, ADR-009), including the other players: each one in
+ * range is shown as an ANexusRemotePlayer, interpolated between snapshots.
  *
  * Ticks while the game is paused, so the connection survives the pause menu.
  */
@@ -92,6 +98,12 @@ public:
      */
     UFUNCTION(BlueprintCallable, Category = "Nexus|Net")
     bool ConnectDev(const FString& Address, int64 PlayerId);
+
+    /**
+     * Reads -NexusServer=<ip:port> and -NexusPlayer=<id> (0 if absent) from a
+     * command line. True if it names a server.
+     */
+    static bool ParseCommandLine(const TCHAR* CommandLine, FString& OutAddress, int64& OutPlayer);
 
     /** Connects with a ticket from the gateway. Drops any current connection first. */
     bool ConnectWithTicket(const TArray<uint8>& Ticket);
@@ -131,16 +143,39 @@ public:
     UFUNCTION(BlueprintPure, Category = "Nexus|Net")
     int64 GetKnownOwner(const FString& Zone, FIntVector Cell) const;
 
-    /** Seconds between position reports while connected. */
+    /** Most moves reported to the server per second. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Nexus|Net")
-    float PositionInterval = 0.2f;
+    float MoveRate = 30.f;
 
     /** The last position reported to the server (world cm), and whether there has been one. */
     UFUNCTION(BlueprintPure, Category = "Nexus|Net")
     bool GetReportedPosition(FVector& OutPosition) const;
 
+    /** How many times the server has corrected the local pawn since connecting. */
+    UFUNCTION(BlueprintPure, Category = "Nexus|Net")
+    int32 GetCorrectionCount() const { return CorrectionCount; }
+
+    /** The other players in range, as shown. */
+    UFUNCTION(BlueprintPure, Category = "Nexus|Net")
+    TArray<ANexusRemotePlayer*> GetRemotePlayers() const;
+
+    /** The shown actor for a player in range, or null. */
+    UFUNCTION(BlueprintPure, Category = "Nexus|Net")
+    ANexusRemotePlayer* FindRemotePlayer(int64 Player) const;
+
     UPROPERTY(BlueprintAssignable, Category = "Nexus|Net")
     FNexusNetConnected OnConnected;
+
+    /** The server put the local pawn back at Location after an impossible move. */
+    UPROPERTY(BlueprintAssignable, Category = "Nexus|Net")
+    FNexusNetCorrected OnCorrected;
+
+    UPROPERTY(BlueprintAssignable, Category = "Nexus|Net")
+    FNexusNetRemotePlayerChanged OnRemotePlayerAppeared;
+
+    /** Raised just before the actor is destroyed. */
+    UPROPERTY(BlueprintAssignable, Category = "Nexus|Net")
+    FNexusNetRemotePlayerChanged OnRemotePlayerLeft;
 
     UPROPERTY(BlueprintAssignable, Category = "Nexus|Net")
     FNexusNetDisconnected OnDisconnected;
@@ -163,15 +198,23 @@ public:
 private:
     static FString CellKey(const FString& Zone, FIntVector Cell);
     void DropClient();
-    /** Reports the local pawn's position if it's due (or Force). */
-    void ReportPosition(float DeltaTime, bool bForce);
+    /** Reports the local pawn's movement if it's due (or Force). */
+    void SendMove(float DeltaTime, bool bForce);
+    /** Puts the local pawn where a correction says. */
+    void ApplyCorrection(const FVector& Location);
+    /** Spawns, moves and removes remote players to match the latest snapshots. */
+    void SyncRemotePlayers();
+    void RemoveRemotePlayers();
+    APawn* LocalPawn() const;
 
     NexusNetClient* Client = nullptr;
     int64 PlayerId = 0;
     FString Realm;
     FString DisconnectReason;
-    float SincePosition = 0.f;
+    float SinceMove = 0.f;
     TOptional<FVector> ReportedPosition;
+    int32 CorrectionCount = 0;
+    TMap<int64, TWeakObjectPtr<ANexusRemotePlayer>> RemotePlayers;
     TMap<int32, FNexusClaimResult> Results;
     TMap<FString, int64> KnownOwners;
 };

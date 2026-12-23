@@ -1,9 +1,10 @@
 //! Real clients and a real server over UDP on loopback: connect with a
-//! ticket, claim cells, hear about nearby claims (and only nearby ones);
-//! bad tickets and hostile messages get nowhere.
+//! ticket, claim cells, hear about nearby claims (and only nearby ones),
+//! see nearby players move, get corrected after an impossible move; bad
+//! tickets and hostile messages get nowhere.
 
 use nexus_net::*;
-use nexus_server::{ClaimRealm, RealmDef};
+use nexus_server::{MoveRules, RealmDef, RealmState};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -19,14 +20,28 @@ struct TestServer {
 }
 
 impl TestServer {
+    /// A Regolith server with a 2-chunk interest radius, where players may
+    /// move as fast as they like (so tests can jump about).
     fn start() -> Self {
+        Self::start_with(MoveRules {
+            max_speed_cm_s: 1.0e9,
+            max_rise_cm_s: 1.0e9,
+            max_fall_cm_s: 1.0e9,
+            max_elapsed_s: 1.0,
+            ..MoveRules::default()
+        })
+    }
+
+    fn start_with(rules: MoveRules) -> Self {
         let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let mut server = NetServer::bind(local, local, DEV_KEY, 8).unwrap();
         let addr = server.public_addr();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = std::thread::spawn(move || {
-            let mut realm = ClaimRealm::new(RealmDef::builtin("Regolith")).with_interest_radius(2);
+            let mut def = RealmDef::builtin("Regolith");
+            def.movement = rules;
+            let mut realm = RealmState::new(def).with_interest_radius(2);
             let mut last = Instant::now();
             while !flag.load(Ordering::Relaxed) {
                 let now = Instant::now();
@@ -91,7 +106,10 @@ const FAR: [f32; 3] = [160_000.0, 0.0, 0.0];
 fn stand_at(client: &mut NetClient, pos: [f32; 3]) -> Vec<ClientEvent> {
     let mut events = Vec::new();
     for _ in 0..10 {
-        client.send_position(pos);
+        client.send_move(MoveState {
+            pos,
+            ..Default::default()
+        });
         events.extend(client.update(STEP));
         std::thread::sleep(STEP);
     }
@@ -252,4 +270,118 @@ fn a_hostile_message_gets_the_client_dropped() {
         matches!(e, ClientEvent::Disconnected { .. })
     });
     assert!(client.send(Request::ClaimCell(cell(1))).is_none());
+}
+
+/// Calls `each` and updates, until `pred` holds for the client's remote
+/// players, or panics after 5 s. The client keeps reporting a move at the
+/// origin, so the server keeps it in the realm.
+fn wait_to_see(
+    client: &mut NetClient,
+    what: &str,
+    mut each: impl FnMut(),
+    pred: impl Fn(&[PlayerSnapshot]) -> bool,
+) -> Vec<PlayerSnapshot> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        each();
+        client.send_move(MoveState::default());
+        client.update(STEP);
+        let seen = client.remote_players();
+        if pred(&seen) {
+            return seen;
+        }
+        std::thread::sleep(STEP);
+    }
+    panic!(
+        "timed out waiting to see {what}: {:?}",
+        client.remote_players()
+    );
+}
+
+#[test]
+fn nearby_players_see_each_other_move() {
+    let server = TestServer::start();
+    let mut alice = connect(server.addr, 1001, &DEV_KEY);
+    let mut bob = connect(server.addr, 1002, &DEV_KEY);
+    let mut carol = connect(server.addr, 1003, &DEV_KEY);
+    welcomed(&mut alice);
+    welcomed(&mut bob);
+    welcomed(&mut carol);
+    stand_at(&mut carol, FAR);
+    stand_at(&mut alice, NEAR);
+
+    // Bob walks along x; alice sees him get there, carol never sees anyone.
+    let mut x = 0.0;
+    let seen = wait_to_see(
+        &mut alice,
+        "bob walking",
+        || {
+            x += 10.0;
+            bob.send_move(MoveState {
+                pos: [x, 0.0, 0.0],
+                vel: [600.0, 0.0, 0.0],
+                yaw: 0.0,
+                flags: 0,
+            });
+            bob.update(STEP);
+        },
+        |seen| seen.len() == 1 && seen[0].player == 1002 && seen[0].state.pos[0] > 200.0,
+    );
+    assert_eq!(seen[0].state.vel, [600.0, 0.0, 0.0]);
+    stand_at(&mut carol, FAR);
+    assert!(carol.remote_players().is_empty());
+
+    // Bob leaves; alice stops seeing him.
+    drop(bob);
+    wait_to_see(&mut alice, "bob gone", || {}, |seen| seen.is_empty());
+}
+
+#[test]
+fn an_impossible_move_is_corrected_and_later_moves_reconciled() {
+    let server = TestServer::start_with(MoveRules::default());
+    let mut alice = connect(server.addr, 1001, &DEV_KEY);
+    welcomed(&mut alice);
+    let at = |x: f32| MoveState {
+        pos: [x, 0.0, 0.0],
+        ..Default::default()
+    };
+    stand_at(&mut alice, NEAR);
+
+    // A 50 m jump in one move, then 30 cm more walked before hearing back.
+    alice.send_move(at(5000.0));
+    alice.send_move(at(5030.0));
+    let corrected = wait_for(&mut alice, "a correction", |e| {
+        matches!(e, ClientEvent::Corrected { .. })
+    });
+    // Unless the server saw the second move first (it may, being
+    // unreliable): then that one was the one rejected.
+    assert!(
+        corrected
+            == ClientEvent::Corrected {
+                pos: [30.0, 0.0, 0.0]
+            }
+            || corrected
+                == ClientEvent::Corrected {
+                    pos: [0.0, 0.0, 0.0]
+                },
+        "{corrected:?}"
+    );
+
+    // Back where the server says, moves are accepted again: no more corrections.
+    let ClientEvent::Corrected { pos } = corrected else {
+        unreachable!()
+    };
+    let mut events = Vec::new();
+    for i in 0..20 {
+        alice.send_move(at(pos[0] + i as f32 * 5.0));
+        events.extend(alice.update(STEP));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    events.extend(listen(&mut alice, 200));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ClientEvent::Corrected { .. })),
+        "{events:?}"
+    );
 }

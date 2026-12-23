@@ -8,7 +8,9 @@
 #include "GameFramework/PlayerController.h"
 #include "Kismet/GameplayStatics.h"
 #include "Kismet/KismetSystemLibrary.h"
+#include "Engine/GameInstance.h"
 #include "NexusAvatarComponent.h"
+#include "NexusNetSubsystem.h"
 #include "NexusRealmManifest.h"
 #include "NexusZoneRegistry.h"
 #include "Styling/CoreStyle.h"
@@ -174,7 +176,23 @@ void UNexusPauseMenuComponent::Open()
     }
     RebuildPage();
     PC->SetShowMouseCursor(true);
-    PC->SetPause(true);
+    bPausedWorld = WouldPauseWorld();
+    if (bPausedWorld)
+    {
+        PC->SetPause(true);
+    }
+    else
+    {
+        PC->SetIgnoreMoveInput(true);
+        PC->SetIgnoreLookInput(true);
+    }
+}
+
+bool UNexusPauseMenuComponent::WouldPauseWorld() const
+{
+    const UGameInstance* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
+    const UNexusNetSubsystem* Net = GI ? GI->GetSubsystem<UNexusNetSubsystem>() : nullptr;
+    return !Net || Net->GetState() == ENexusNetState::Offline;
 }
 
 void UNexusPauseMenuComponent::Close()
@@ -193,7 +211,15 @@ void UNexusPauseMenuComponent::Close()
     bShowingControls = false;
     if (APlayerController* PC = GetPC())
     {
-        PC->SetPause(false);
+        if (bPausedWorld)
+        {
+            PC->SetPause(false);
+        }
+        else
+        {
+            PC->SetIgnoreMoveInput(false);
+            PC->SetIgnoreLookInput(false);
+        }
         PC->SetInputMode(FInputModeGameOnly());
         PC->SetShowMouseCursor(false);
     }

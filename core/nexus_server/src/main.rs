@@ -14,6 +14,9 @@
 //! --interest-radius N  how far players hear about changes, in 16 m
 //!                  realm chunks (default 8)
 //! --dev            accept tickets minted with the public development key
+//! --dev-bots N     add N stand-in players walking circles in the realm's
+//!                  first zone (or at the origin), to see remote players
+//!                  without a second machine
 //! --key-file PATH  32-byte ticket key shared with the gateway
 //! --max-players N  default 64
 //! ```
@@ -21,7 +24,7 @@
 //! Prints "nexus_server: listening on ADDR" once ready.
 
 use nexus_net::{NetServer, DEV_KEY};
-use nexus_server::{ClaimRealm, RealmDef, DEFAULT_INTEREST_RADIUS};
+use nexus_server::{RealmDef, RealmState, DEFAULT_INTEREST_RADIUS};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -44,6 +47,7 @@ fn run() -> Result<(), String> {
     let mut radius = DEFAULT_INTEREST_RADIUS;
     let mut key: Option<[u8; 32]> = None;
     let mut max_players = 64usize;
+    let mut bots = 0usize;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -65,6 +69,7 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("--max-players: {e}"))?
             }
             "--dev" => key = Some(DEV_KEY),
+            "--dev-bots" => bots = value()?.parse().map_err(|e| format!("--dev-bots: {e}"))?,
             "--key-file" => {
                 let bytes = std::fs::read(value()?).map_err(|e| format!("--key-file: {e}"))?;
                 key = Some(
@@ -95,7 +100,16 @@ fn run() -> Result<(), String> {
         max_players,
     )
     .map_err(|e| e.to_string())?;
-    let mut realm = ClaimRealm::new(def).with_interest_radius(radius);
+    // Bots walk round the middle of the first zone, at its floor.
+    let centre = def.zones.first().map_or([0.0; 3], |z| {
+        let mut c = z.cell_centre([z.cells[0] / 2, z.cells[1] / 2, 0]);
+        c[0] -= z.cell_cm / 2.0;
+        c[1] -= z.cell_cm / 2.0;
+        c
+    });
+    let mut realm = RealmState::new(def)
+        .with_interest_radius(radius)
+        .with_bots(bots, centre);
     println!("nexus_server: realm {realm_id}, zones {zones:?}, interest radius {radius} chunks");
     println!("nexus_server: listening on {}", server.public_addr());
 
