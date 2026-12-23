@@ -24,6 +24,7 @@ public class NexusCore : ModuleRules
         {
             "Projects",
             "InputCore",
+            "Json",
             "Slate",
             "SlateCore",
         });
