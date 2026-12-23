@@ -18,7 +18,9 @@
 
 #define LOCTEXT_NAMESPACE "NexusTerrainTool"
 
-namespace
+// Named, not anonymous: unity builds put this file next to the avatar
+// component's helpers of the same names.
+namespace NexusTerrainToolDetail
 {
 const FName ColorParam(TEXT("Color"));
 
@@ -40,7 +42,7 @@ FTransform RefPoseComponentSpace(const USkeletalMesh* Mesh, FName Bone)
     }
     return Result;
 }
-} // namespace
+} // namespace NexusTerrainToolDetail
 
 UNexusTerrainToolComponent::UNexusTerrainToolComponent()
 {
@@ -126,7 +128,7 @@ void UNexusTerrainToolComponent::UpdateHeldModel()
                 continue;
             }
             // Placed in the mesh's reference pose, then carried by the hand.
-            const FTransform BoneCS = RefPoseComponentSpace(Mesh->GetSkeletalMeshAsset(), HandBone);
+            const FTransform BoneCS = NexusTerrainToolDetail::RefPoseComponentSpace(Mesh->GetSkeletalMeshAsset(), HandBone);
             const FTransform ModelCS(HeldOffset.GetRotation(), BoneCS.GetLocation() + HeldOffset.GetLocation(),
                                      HeldOffset.GetScale3D());
 
@@ -139,7 +141,7 @@ void UNexusTerrainToolComponent::UpdateHeldModel()
             for (const FPart& Def : Parts)
             {
                 UStaticMeshComponent* Part = NewObject<UStaticMeshComponent>(Owner, NAME_None, RF_Transient);
-                Part->SetStaticMesh(BasicShape(Def.Shape));
+                Part->SetStaticMesh(NexusTerrainToolDetail::BasicShape(Def.Shape));
                 Part->SetCollisionEnabled(ECollisionEnabled::NoCollision);
                 Part->SetGenerateOverlapEvents(false);
                 Part->SetCanEverAffectNavigation(false);
@@ -150,7 +152,7 @@ void UNexusTerrainToolComponent::UpdateHeldModel()
                 UMaterialInterface* Base = Def.bEmitter && PreviewMaterial ? PreviewMaterial.Get() : Part->GetMaterial(0);
                 if (UMaterialInstanceDynamic* MID = Base ? Part->CreateDynamicMaterialInstance(0, Base) : nullptr)
                 {
-                    MID->SetVectorParameterValue(ColorParam, Def.bEmitter ? EditableColor : FLinearColor(0.06f, 0.07f, 0.08f));
+                    MID->SetVectorParameterValue(NexusTerrainToolDetail::ColorParam, Def.bEmitter ? EditableColor : FLinearColor(0.06f, 0.07f, 0.08f));
                     if (Def.bEmitter)
                     {
                         EmitterMIDs.Add(MID);
@@ -326,11 +328,11 @@ void UNexusTerrainToolComponent::UpdatePreview()
     const FLinearColor Color = Target == ENexusTerrainTarget::Editable ? EditableColor : ForbiddenColor;
     if (PreviewMID)
     {
-        PreviewMID->SetVectorParameterValue(ColorParam, Color);
+        PreviewMID->SetVectorParameterValue(NexusTerrainToolDetail::ColorParam, Color);
     }
     for (UMaterialInstanceDynamic* MID : EmitterMIDs)
     {
-        MID->SetVectorParameterValue(ColorParam, Color); // the tip glows like the brush
+        MID->SetVectorParameterValue(NexusTerrainToolDetail::ColorParam, Color); // the tip glows like the brush
     }
 }
 
