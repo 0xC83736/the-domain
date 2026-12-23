@@ -9,6 +9,8 @@
 #include "GameFramework/SpringArmComponent.h"
 #include "InputActionValue.h"
 #include "NexusAvatarComponent.h"
+#include "NexusHUDComponent.h"
+#include "NexusPauseMenuComponent.h"
 #include "NexusTerrainToolComponent.h"
 #include "NexusZoneBannerComponent.h"
 
@@ -68,6 +70,33 @@ ADomainCharacter::ADomainCharacter()
     TerrainTool = CreateDefaultSubobject<UNexusTerrainToolComponent>(TEXT("TerrainTool"));
     ZoneBanner = CreateDefaultSubobject<UNexusZoneBannerComponent>(TEXT("ZoneBanner"));
     Avatar = CreateDefaultSubobject<UNexusAvatarComponent>(TEXT("Avatar"));
+    HUD = CreateDefaultSubobject<UNexusHUDComponent>(TEXT("HUD"));
+    PauseMenu = CreateDefaultSubobject<UNexusPauseMenuComponent>(TEXT("PauseMenu"));
+}
+
+void ADomainCharacter::BeginPlay()
+{
+    Super::BeginPlay();
+
+    // The HUD and menu read key names from the player's own bindings.
+    HUD->Controls = DefaultMappingContext;
+    HUD->DigAction = DigAction;
+    HUD->BuildAction = BuildAction;
+    HUD->Hints = {
+        {AvatarAction, NSLOCTEXT("DomainCharacter", "HintAvatar", "Avatar")},
+        {ToggleCameraAction, NSLOCTEXT("DomainCharacter", "HintCamera", "Camera")},
+        {PauseAction, NSLOCTEXT("DomainCharacter", "HintMenu", "Menu")},
+    };
+    PauseMenu->Controls = DefaultMappingContext;
+
+    // However the avatar editor is opened (P or the pause menu), show the
+    // avatar from the front: leave first person first.
+    Avatar->OnEditorOpening.AddWeakLambda(this, [this]() {
+        if (bIsFirstPerson)
+        {
+            ToggleCameraView();
+        }
+    });
 }
 
 void ADomainCharacter::NotifyControllerChanged()
@@ -122,6 +151,11 @@ void ADomainCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputCom
         {
             EnhancedInputComponent->BindAction(BuildAction, ETriggerEvent::Started, this, &ADomainCharacter::Build);
         }
+        if (PauseAction)
+        {
+            EnhancedInputComponent->BindAction(PauseAction, ETriggerEvent::Started, this,
+                                               &ADomainCharacter::TogglePauseMenu);
+        }
         if (AvatarAction)
         {
             EnhancedInputComponent->BindAction(AvatarAction, ETriggerEvent::Started, this,
@@ -137,11 +171,12 @@ void ADomainCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputCom
 
 void ADomainCharacter::ToggleAvatarEditor()
 {
-    if (!Avatar->IsEditorOpen() && bIsFirstPerson)
-    {
-        ToggleCameraView(); // the editor shows the avatar from the front
-    }
     Avatar->ToggleEditor();
+}
+
+void ADomainCharacter::TogglePauseMenu()
+{
+    PauseMenu->Toggle();
 }
 
 void ADomainCharacter::Dig()

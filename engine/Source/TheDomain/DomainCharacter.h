@@ -12,6 +12,8 @@ class UInputAction;
 class UNexusTerrainToolComponent;
 class UNexusZoneBannerComponent;
 class UNexusAvatarComponent;
+class UNexusHUDComponent;
+class UNexusPauseMenuComponent;
 struct FInputActionValue;
 
 /**
@@ -45,6 +47,11 @@ struct FInputActionValue;
  * The Avatar component (UNexusAvatarComponent, ADR-007) then dresses both
  * meshes from the player's saved look: Manny or Quinn, paint, height,
  * headgear and backpack. IA_Avatar (P) opens its editor.
+ *
+ * HUD (UNexusHUDComponent) draws the crosshair, compass, location, brush
+ * readout and key hints; PauseMenu (UNexusPauseMenuComponent, IA_Pause:
+ * Escape, gamepad Start) pauses the game. Both read key names from
+ * DefaultMappingContext. tools/setup/setup_menu_hud.py creates IA_Pause.
  */
 UCLASS(Blueprintable)
 class THEDOMAIN_API ADomainCharacter : public ACharacter
@@ -55,6 +62,7 @@ public:
     ADomainCharacter();
 
 protected:
+    virtual void BeginPlay() override;
     virtual void NotifyControllerChanged() override;
     virtual void SetupPlayerInputComponent(UInputComponent* PlayerInputComponent) override;
 
@@ -133,6 +141,20 @@ protected:
     /** Opens the avatar editor in third person (switching from first person if needed), or closes it. */
     UFUNCTION(BlueprintCallable, Category = "Avatar")
     void ToggleAvatarEditor();
+
+    /** Opens and closes the pause menu (IA_Pause: Escape, gamepad Start). */
+    UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Input")
+    TObjectPtr<UInputAction> PauseAction;
+
+    /** Crosshair, compass, location, brush readout and key hints. */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "UI")
+    TObjectPtr<UNexusHUDComponent> HUD;
+
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "UI")
+    TObjectPtr<UNexusPauseMenuComponent> PauseMenu;
+
+    UFUNCTION(BlueprintCallable, Category = "UI")
+    void TogglePauseMenu();
 
     void Dig();
     void Build();

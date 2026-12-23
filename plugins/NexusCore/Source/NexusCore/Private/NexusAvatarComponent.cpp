@@ -334,6 +334,8 @@ void UNexusAvatarComponent::OpenEditor()
         return;
     }
 
+    OnEditorOpening.Broadcast();
+
     // Swing the third-person camera round to face the avatar.
     if (USpringArmComponent* Boom = GetOwner()->FindComponentByClass<USpringArmComponent>())
     {
