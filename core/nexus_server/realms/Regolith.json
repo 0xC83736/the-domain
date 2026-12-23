@@ -1,0 +1,11 @@
+{
+  "realm": "Regolith",
+  "zones": [
+    {
+      "id": "Regolith.DigSite",
+      "origin_cm": [-3200.0, -3200.0, -800.0],
+      "cell_cm": 1600.0,
+      "cells": [4, 4, 1]
+    }
+  ]
+}

@@ -77,6 +77,12 @@ extern "C"
     /** Returns the request id, or 0 if not sent. */
     uint32_t nexus_net_send_request(NexusNetClient* client, const uint8_t* request, size_t len);
 
+    /**
+     * Tells the server where this player is (world cm), for area of interest
+     * (ADR-009). Unreliable: send it a few times a second. False if not connected.
+     */
+    bool nexus_net_send_position(NexusNetClient* client, float x, float y, float z);
+
     /** Exchanges packets, then copies up to cap events into out; returns how many. */
     size_t nexus_net_poll_events(NexusNetClient* client, float dt_seconds, NexusNetEvent* out, size_t cap);
 }

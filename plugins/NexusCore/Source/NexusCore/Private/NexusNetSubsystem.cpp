@@ -2,6 +2,8 @@
 
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
+#include "GameFramework/Pawn.h"
+#include "GameFramework/PlayerController.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
@@ -115,6 +117,8 @@ bool UNexusNetSubsystem::ConnectWithTicket(const TArray<uint8>& Ticket)
     DisconnectReason.Reset();
     Results.Reset();
     KnownOwners.Reset();
+    ReportedPosition.Reset();
+    SincePosition = 0.f;
     Client = nexus_net_client_connect(Ticket.GetData(), Ticket.Num());
     if (!Client)
     {
@@ -181,6 +185,34 @@ int64 UNexusNetSubsystem::GetKnownOwner(const FString& Zone, FIntVector Cell) co
     return Owner ? *Owner : 0;
 }
 
+bool UNexusNetSubsystem::GetReportedPosition(FVector& OutPosition) const
+{
+    OutPosition = ReportedPosition.Get(FVector::ZeroVector);
+    return ReportedPosition.IsSet();
+}
+
+void UNexusNetSubsystem::ReportPosition(float DeltaTime, bool bForce)
+{
+    SincePosition += DeltaTime;
+    if (!Client || (!bForce && SincePosition < PositionInterval))
+    {
+        return;
+    }
+    const UGameInstance* GI = GetGameInstance();
+    const APlayerController* PC = GI ? GI->GetFirstLocalPlayerController() : nullptr;
+    const APawn* Pawn = PC ? PC->GetPawn() : nullptr;
+    if (!Pawn)
+    {
+        return; // nothing to report (yet): try again next tick
+    }
+    const FVector P = Pawn->GetActorLocation();
+    if (nexus_net_send_position(Client, P.X, P.Y, P.Z))
+    {
+        ReportedPosition = P;
+        SincePosition = 0.f;
+    }
+}
+
 TStatId UNexusNetSubsystem::GetStatId() const
 {
     RETURN_QUICK_DECLARE_CYCLE_STAT(UNexusNetSubsystem, STATGROUP_Tickables);
@@ -207,6 +239,7 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
                 PlayerId = static_cast<int64>(E.player);
                 Realm = EventText(E);
                 UE_LOG(LogNexusNet, Log, TEXT("connected to %s as player %lld"), *Realm, PlayerId);
+                ReportPosition(0.f, /*bForce=*/true); // so the server can tell us what's near at once
                 OnConnected.Broadcast(PlayerId, Realm);
                 break;
             case NEXUS_NET_EVENT_DISCONNECTED:
@@ -251,7 +284,11 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
         }
         if (Count < UE_ARRAY_COUNT(Events))
         {
-            return;
+            break;
         }
+    }
+    if (GetState() == ENexusNetState::Connected)
+    {
+        ReportPosition(DeltaTime, /*bForce=*/false);
     }
 }

@@ -9,8 +9,10 @@
 //! --port N         UDP port (default 5000; 0 picks a free one)
 //! --bind IP        address to listen on (default 127.0.0.1)
 //! --public IP      address players reach it at (default: the bind address)
-//! --zone ID        a sandbox zone players may claim in (repeatable;
-//!                  default: the realm's known zones)
+//! --realm-file F   the realm's layout (JSON, see realms/); default: the
+//!                  built-in file for --realm
+//! --interest-radius N  how far players hear about changes, in 16 m
+//!                  realm chunks (default 8)
 //! --dev            accept tickets minted with the public development key
 //! --key-file PATH  32-byte ticket key shared with the gateway
 //! --max-players N  default 64
@@ -19,7 +21,7 @@
 //! Prints "nexus_server: listening on ADDR" once ready.
 
 use nexus_net::{NetServer, DEV_KEY};
-use nexus_server::ClaimRealm;
+use nexus_server::{ClaimRealm, RealmDef, DEFAULT_INTEREST_RADIUS};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -38,7 +40,8 @@ fn run() -> Result<(), String> {
     let mut port: u16 = 5000;
     let mut bind: IpAddr = [127, 0, 0, 1].into();
     let mut public: Option<IpAddr> = None;
-    let mut zones = Vec::new();
+    let mut realm_file: Option<String> = None;
+    let mut radius = DEFAULT_INTEREST_RADIUS;
     let mut key: Option<[u8; 32]> = None;
     let mut max_players = 64usize;
 
@@ -50,7 +53,12 @@ fn run() -> Result<(), String> {
             "--port" => port = value()?.parse().map_err(|e| format!("--port: {e}"))?,
             "--bind" => bind = value()?.parse().map_err(|e| format!("--bind: {e}"))?,
             "--public" => public = Some(value()?.parse().map_err(|e| format!("--public: {e}"))?),
-            "--zone" => zones.push(value()?),
+            "--realm-file" => realm_file = Some(value()?),
+            "--interest-radius" => {
+                radius = value()?
+                    .parse()
+                    .map_err(|e| format!("--interest-radius: {e}"))?
+            }
             "--max-players" => {
                 max_players = value()?
                     .parse()
@@ -69,9 +77,16 @@ fn run() -> Result<(), String> {
         }
     }
     let key = key.ok_or("give --key-file, or --dev for local development")?;
-    if zones.is_empty() {
-        zones = ClaimRealm::default_zones(&realm_id);
-    }
+    let def = match realm_file {
+        Some(path) => {
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| format!("--realm-file {path}: {e}"))?;
+            RealmDef::from_json(&text).map_err(|e| format!("--realm-file {path}: {e}"))?
+        }
+        None => RealmDef::builtin(&realm_id),
+    };
+    let realm_id = def.realm.clone();
+    let zones: Vec<_> = def.zones.iter().map(|z| z.id.clone()).collect();
 
     let mut server = NetServer::bind(
         SocketAddr::new(bind, port),
@@ -80,8 +95,8 @@ fn run() -> Result<(), String> {
         max_players,
     )
     .map_err(|e| e.to_string())?;
-    let mut realm = ClaimRealm::new(realm_id.clone(), zones.clone());
-    println!("nexus_server: realm {realm_id}, zones {zones:?}");
+    let mut realm = ClaimRealm::new(def).with_interest_radius(radius);
+    println!("nexus_server: realm {realm_id}, zones {zones:?}, interest radius {radius} chunks");
     println!("nexus_server: listening on {}", server.public_addr());
 
     let tick = Duration::from_secs(1) / TICK_HZ;

@@ -264,6 +264,28 @@ pub unsafe extern "C" fn nexus_net_send_request(
     c.client.send(request).unwrap_or(0)
 }
 
+/// Reports the player's position (world cm) for area of interest; call it
+/// a few times a second. Returns false unless connected.
+///
+/// # Safety
+/// `client` must be a live client from [`nexus_net_client_connect`] (or null).
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_send_position(
+    client: *mut NexusNetClient,
+    x: f32,
+    y: f32,
+    z: f32,
+) -> bool {
+    let Some(c) = client.as_mut() else {
+        return false;
+    };
+    if !c.client.is_connected() {
+        return false;
+    }
+    c.client.send_position([x, y, z]);
+    true
+}
+
 /// Exchanges packets (`dt_seconds` since the last call), then copies up to
 /// `cap` events into `out`, oldest first, and returns how many. Events that
 /// don't fit wait for the next call.

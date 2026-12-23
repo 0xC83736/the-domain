@@ -1,9 +1,9 @@
 //! Real clients and a real server over UDP on loopback: connect with a
-//! ticket, claim cells, see each other's claims; bad tickets and hostile
-//! messages get nowhere.
+//! ticket, claim cells, hear about nearby claims (and only nearby ones);
+//! bad tickets and hostile messages get nowhere.
 
 use nexus_net::*;
-use nexus_server::ClaimRealm;
+use nexus_server::{ClaimRealm, RealmDef};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -26,7 +26,7 @@ impl TestServer {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = std::thread::spawn(move || {
-            let mut realm = ClaimRealm::new("Regolith", ClaimRealm::default_zones("Regolith"));
+            let mut realm = ClaimRealm::new(RealmDef::builtin("Regolith")).with_interest_radius(2);
             let mut last = Instant::now();
             while !flag.load(Ordering::Relaxed) {
                 let now = Instant::now();
@@ -78,8 +78,42 @@ fn wait_for(
 fn cell(x: i32) -> CellRef {
     CellRef {
         zone: "Regolith.DigSite".into(),
-        cell: [x, 1, 2],
+        cell: [x, 1, 0],
     }
+}
+
+/// In the dig site, and 1.6 km away (far outside the test's 2-chunk radius).
+const NEAR: [f32; 3] = [0.0, 0.0, 0.0];
+const FAR: [f32; 3] = [160_000.0, 0.0, 0.0];
+
+/// Reports a position for a moment (it travels unreliably), returning the
+/// events that arrived meanwhile.
+fn stand_at(client: &mut NetClient, pos: [f32; 3]) -> Vec<ClientEvent> {
+    let mut events = Vec::new();
+    for _ in 0..10 {
+        client.send_position(pos);
+        events.extend(client.update(STEP));
+        std::thread::sleep(STEP);
+    }
+    events
+}
+
+/// Updates for `ms` and returns what arrived.
+fn listen(client: &mut NetClient, ms: u64) -> Vec<ClientEvent> {
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < deadline {
+        events.extend(client.update(STEP));
+        std::thread::sleep(STEP);
+    }
+    events
+}
+
+fn claimed(x: i32, owner: PlayerId) -> ClientEvent {
+    ClientEvent::Notice(Notice::CellClaimed {
+        cell: cell(x),
+        owner,
+    })
 }
 
 fn claim(client: &mut NetClient, x: i32) -> Response {
@@ -94,68 +128,101 @@ fn claim(client: &mut NetClient, x: i32) -> Response {
     }
 }
 
+fn welcomed(client: &mut NetClient) -> ClientEvent {
+    wait_for(client, "the welcome", |e| {
+        matches!(e, ClientEvent::Connected { .. })
+    })
+}
+
 #[test]
-fn claims_round_trip_between_two_players() {
+fn claims_round_trip_between_two_nearby_players() {
     let server = TestServer::start();
     let mut alice = connect(server.addr, 1001, &DEV_KEY);
     let mut bob = connect(server.addr, 1002, &DEV_KEY);
-
-    let welcome = wait_for(&mut alice, "alice's welcome", |e| {
-        matches!(e, ClientEvent::Connected { .. })
-    });
     assert_eq!(
-        welcome,
+        welcomed(&mut alice),
         ClientEvent::Connected {
             player: 1001,
             realm: "Regolith".into()
         }
     );
-    wait_for(&mut bob, "bob's welcome", |e| {
-        matches!(e, ClientEvent::Connected { .. })
-    });
+    welcomed(&mut bob);
+    stand_at(&mut alice, NEAR);
+    stand_at(&mut bob, NEAR);
 
     assert_eq!(
-        claim(&mut alice, 7),
+        claim(&mut alice, 3),
         Response::ClaimCell(ClaimOutcome::Granted)
     );
-    // Bob hears about Alice's claim, then can't take the cell.
-    wait_for(&mut bob, "the claim notice", |e| {
-        *e == ClientEvent::Notice(Notice::CellClaimed {
-            cell: cell(7),
-            owner: 1001,
-        })
-    });
+    wait_for(&mut bob, "the claim notice", |e| *e == claimed(3, 1001));
     assert_eq!(
-        claim(&mut bob, 7),
+        claim(&mut bob, 3),
         Response::ClaimCell(ClaimOutcome::ClaimedByOther { owner: 1001 })
     );
     assert_eq!(
-        claim(&mut alice, 7),
+        claim(&mut alice, 3),
         Response::ClaimCell(ClaimOutcome::AlreadyYours)
     );
     assert_eq!(
-        claim(&mut bob, 8),
+        claim(&mut bob, 2),
         Response::ClaimCell(ClaimOutcome::Granted)
     );
+    wait_for(&mut alice, "bob's claim notice", |e| *e == claimed(2, 1002));
 
-    let id = alice
-        .send(Request::ClaimCell(CellRef {
+    for bad in [
+        CellRef {
             zone: "Nowhere".into(),
             cell: [0; 3],
-        }))
-        .unwrap();
-    let refused = wait_for(
-        &mut alice,
-        "a refusal",
-        |e| matches!(e, ClientEvent::Response { id: i, .. } if *i == id),
+        },
+        cell(9),
+    ] {
+        let id = alice.send(Request::ClaimCell(bad)).unwrap();
+        let refused = wait_for(
+            &mut alice,
+            "a refusal",
+            |e| matches!(e, ClientEvent::Response { id: i, .. } if *i == id),
+        );
+        assert!(matches!(
+            refused,
+            ClientEvent::Response {
+                response: Response::Refused { .. },
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn far_away_players_hear_nothing_until_they_come_near() {
+    let server = TestServer::start();
+    let mut alice = connect(server.addr, 1001, &DEV_KEY);
+    let mut carol = connect(server.addr, 1003, &DEV_KEY);
+    welcomed(&mut alice);
+    welcomed(&mut carol);
+    stand_at(&mut alice, NEAR);
+    stand_at(&mut carol, FAR);
+
+    assert_eq!(
+        claim(&mut alice, 0),
+        Response::ClaimCell(ClaimOutcome::Granted)
     );
-    assert!(matches!(
-        refused,
-        ClientEvent::Response {
-            response: Response::Refused { .. },
-            ..
-        }
-    ));
+    assert_eq!(
+        claim(&mut alice, 1),
+        Response::ClaimCell(ClaimOutcome::Granted)
+    );
+    let heard = listen(&mut carol, 300);
+    assert!(
+        !heard.iter().any(|e| matches!(e, ClientEvent::Notice(_))),
+        "far away, carol heard {heard:?}"
+    );
+
+    // Walking over brings the claims already there.
+    let mut heard = stand_at(&mut carol, NEAR);
+    heard.extend(listen(&mut carol, 300));
+    assert!(
+        heard.contains(&claimed(0, 1001)) && heard.contains(&claimed(1, 1001)),
+        "near, carol heard {heard:?}"
+    );
 }
 
 #[test]
@@ -179,9 +246,7 @@ fn tickets_minted_with_another_key_are_refused() {
 fn a_hostile_message_gets_the_client_dropped() {
     let server = TestServer::start();
     let mut client = connect(server.addr, 1003, &DEV_KEY);
-    wait_for(&mut client, "the welcome", |e| {
-        matches!(e, ClientEvent::Connected { .. })
-    });
+    welcomed(&mut client);
     client.send_raw_for_tests(vec![0xFF; 16]);
     wait_for(&mut client, "being dropped", |e| {
         matches!(e, ClientEvent::Disconnected { .. })

@@ -70,6 +70,10 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FNexusNetCellClaimed, const FStri
  * the console: nexus.Connect 127.0.0.1:5000, nexus.Claim Regolith.DigSite 1 0 2,
  * nexus.Disconnect.
  *
+ * While connected it reports the local player's pawn position a few times a
+ * second: the server only tells a player about what happens near them
+ * (area of interest, ADR-009), and sends what's already there as they arrive.
+ *
  * Ticks while the game is paused, so the connection survives the pause menu.
  */
 UCLASS()
@@ -127,6 +131,14 @@ public:
     UFUNCTION(BlueprintPure, Category = "Nexus|Net")
     int64 GetKnownOwner(const FString& Zone, FIntVector Cell) const;
 
+    /** Seconds between position reports while connected. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Nexus|Net")
+    float PositionInterval = 0.2f;
+
+    /** The last position reported to the server (world cm), and whether there has been one. */
+    UFUNCTION(BlueprintPure, Category = "Nexus|Net")
+    bool GetReportedPosition(FVector& OutPosition) const;
+
     UPROPERTY(BlueprintAssignable, Category = "Nexus|Net")
     FNexusNetConnected OnConnected;
 
@@ -151,11 +163,15 @@ public:
 private:
     static FString CellKey(const FString& Zone, FIntVector Cell);
     void DropClient();
+    /** Reports the local pawn's position if it's due (or Force). */
+    void ReportPosition(float DeltaTime, bool bForce);
 
     NexusNetClient* Client = nullptr;
     int64 PlayerId = 0;
     FString Realm;
     FString DisconnectReason;
+    float SincePosition = 0.f;
+    TOptional<FVector> ReportedPosition;
     TMap<int32, FNexusClaimResult> Results;
     TMap<FString, int64> KnownOwners;
 };
