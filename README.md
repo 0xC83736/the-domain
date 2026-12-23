@@ -80,6 +80,8 @@ See [docs/adr/](docs/adr/) for full rationale on:
 - ADR-001: Engine choice (UE5 over Godot 4)
 - ADR-002: Graphics fidelity tier and min spec
 - ADR-003: Hybrid world model (Nanite static + SVO sandbox)
+- ADR-004: WorldZoneRegistry interface contract
+- ADR-005: Realm manifest and portal travel
 
 ## CI
 

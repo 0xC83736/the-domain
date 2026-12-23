@@ -74,8 +74,10 @@ public:
     FName DestinationRealm;
 
     /**
-     * Portal only: the map to travel to. Left empty while the destination
-     * realm is not built yet; the portal then only reports that it was entered.
+     * Portal only: the map to travel to. Usually left empty: the registry then
+     * opens the Map of DestinationRealm's manifest (UNexusRealmManifest). With
+     * neither, the realm is not built yet and the portal only reports that it
+     * was entered.
      */
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Nexus|Zone|Portal",
               meta = (EditCondition = "Kind == ENexusZoneKind::Portal", AllowedClasses = "/Script/Engine.World"))

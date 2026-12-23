@@ -32,7 +32,7 @@ kind is a property of that volume.
 - `GetZonesOfKind(Kind)` and `GetZoneCount()`.
 - `IsBuildingAllowedAt(Location)` is true only inside a `Sandbox` zone whose rules allow building. This is the ADR-003 boundary. `ANexusSandboxZone::ApplySphereEdit` refuses edits wherever it is false.
 - `IsCombatAllowedAt(Location)` is false inside any zone whose rules forbid combat.
-- A level with **no** zone volumes is unrestricted: both checks return true. Test maps such as `L_Sandbox` need no setup.
+- A level with **no** zone volumes and no realm manifest is unrestricted: both checks return true. Test maps such as `L_Sandbox` need no setup. (With a realm, points outside every zone follow the realm's default rules; see ADR-005.)
 
 ### Population
 Each volume registers itself in `BeginPlay` and unregisters in `EndPlay`.
@@ -51,6 +51,6 @@ worker threads, for example for server-side validation in `nexus_net`, the
 registry will publish an immutable snapshot rather than take a lock.
 
 ## Consequences
-- A realm's zones are visible and editable in its level. Realm-wide settings from the realm manifest are still to come: gravity, the lighting preset and density caps.
+- A realm's zones are visible and editable in its level. Realm-wide settings (gravity, the lighting preset and density caps) live in the realm manifest. See ADR-005, which also covers travel between realms and the realm's default rules outside every zone.
 - Lookup is linear in the zone count. That is fine at hub scale, which is about ten zones. Add a spatial index if a realm passes a few hundred zones.
 - Rules are enforced client-side for now. Once `nexus_net` lands, the server must repeat the same checks, so the client can never be the only gate.
