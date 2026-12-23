@@ -40,8 +40,13 @@ where players coming back from that realm arrive.
 import math
 import os
 import shutil
+import sys
 
 import unreal
+
+# Shared helpers live next to this script.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import lighting_presets  # noqa: E402
 
 LOG = lambda msg: unreal.log("CONCOURSE " + str(msg))
 
@@ -50,11 +55,6 @@ MAT_DIR = "/Game/Concourse/Materials"
 REALM_DIR = "/Game/Realms"
 MANIFEST_NAME = "RM_Concourse"
 M = 100.0  # cm per metre
-
-# Dusk lighting.
-SUN_PITCH = 7.0       # degrees above the horizon
-SUN_LUX = 4.0
-EXPOSURE_EV100 = 2.0  # pinned exposure; lower is brighter
 
 eal = unreal.EditorAssetLibrary
 mel = unreal.MaterialEditingLibrary
@@ -233,7 +233,8 @@ def text(label, folder, centre_m, yaw, message, rgb, size_cm=180.0):
     return finish(a, label, folder)
 
 
-def zone(label, centre_m, half_m, kind, zone_id, combat=False, building=False, realm=None, yaw=0.0):
+def zone(label, centre_m, half_m, kind, zone_id, combat=False, building=False, realm=None, yaw=0.0,
+         display_name=None):
     loc = unreal.Vector(centre_m[0] * M, centre_m[1] * M, centre_m[2] * M)
     a = actors.spawn_actor_from_class(unreal.NexusZoneVolume, loc, rot(yaw))
     a.get_editor_property("bounds").set_box_extent(
@@ -241,6 +242,8 @@ def zone(label, centre_m, half_m, kind, zone_id, combat=False, building=False, r
     a.set_editor_property("kind", kind)
     a.set_editor_property("zone_id", zone_id)
     a.set_editor_property("rules", zone_rules(combat, building))
+    if display_name:
+        a.set_editor_property("display_name", display_name)
     if realm:
         a.set_editor_property("destination_realm", realm)
     return finish(a, label, "Zones")
@@ -517,7 +520,7 @@ def build():
         "gravity_scale": 1.0,
         "jump_velocity_scale": 1.0,
         "air_control": -1.0,
-        "lighting_preset": "Dusk",
+        "lighting_preset": lighting_presets.ensure("Dusk"),
         "world_mode": unreal.NexusWorldMode.MIXED,
         "max_players_per_zone": 100,
         "max_npcs_per_zone": 200,
@@ -527,34 +530,8 @@ def build():
     info.set_editor_property("manifest", manifest)
     finish(info, "RealmInfo", "Realm")
 
-    # --- Sky and light: dusk, so the neon reads -----------------------------
-    # A low sun behind the skyline, and exposure pinned so the engine does not
-    # brighten the dusk back up to daylight.
-    sun = actors.spawn_actor_from_class(unreal.DirectionalLight, unreal.Vector(0, 0, 3000), rot(yaw=-150, pitch=-SUN_PITCH))
-    sun.light_component.set_editor_property("atmosphere_sun_light", True)
-    sun.light_component.set_intensity(SUN_LUX)
-    sun.light_component.set_light_color(unreal.LinearColor(1.0, 0.62, 0.42, 1.0))
-    finish(sun, "Sun", "Lighting")
-    finish(actors.spawn_actor_from_class(unreal.SkyAtmosphere, unreal.Vector(0, 0, 0)), "SkyAtmosphere", "Lighting")
-    sky = actors.spawn_actor_from_class(unreal.SkyLight, unreal.Vector(0, 0, 3000))
-    sky.light_component.set_editor_property("real_time_capture", True)
-    sky.light_component.set_mobility(unreal.ComponentMobility.MOVABLE)
-    sky.light_component.set_intensity(2.0)
-    finish(sky, "SkyLight", "Lighting")
-    fog = actors.spawn_actor_from_class(unreal.ExponentialHeightFog, unreal.Vector(0, 0, 0))
-    fog.component.set_editor_property("fog_density", 0.02)
-    fog.component.set_editor_property("fog_inscattering_luminance", unreal.LinearColor(0.10, 0.12, 0.25, 1.0))
-    fog.component.set_editor_property("enable_volumetric_fog", True)
-    finish(fog, "HeightFog", "Lighting")
-    ppv = actors.spawn_actor_from_class(unreal.PostProcessVolume, unreal.Vector(0, 0, 0))
-    ppv.set_editor_property("unbound", True)
-    pp = ppv.get_editor_property("settings")
-    for prop, value in (("auto_exposure_min_brightness", EXPOSURE_EV100), ("auto_exposure_max_brightness", EXPOSURE_EV100),
-                        ("bloom_intensity", 1.2)):
-        pp.set_editor_property("override_" + prop, True)
-        pp.set_editor_property(prop, value)
-    ppv.set_editor_property("settings", pp)
-    finish(ppv, "PostProcess_Dusk", "Lighting")
+    # --- Sky and light: dusk, so the neon reads (the Dusk preset) ----------
+    manifest.get_editor_property("lighting_preset").apply_to_world(info)
 
     # --- Ground, with a hole for the sunken Creator Plot -------------------
     G = 150.0                          # ground half-size
@@ -672,7 +649,8 @@ def build():
 
     # --- Zones ---------------------------------------------------------------
     zone("Zone_Concourse", (0, 0, 100.0), (G, G, 150.0), unreal.NexusZoneKind.AUTHORED, "Concourse")
-    zone("Zone_ArrivalPlaza", (0, 0, 10.0), (32.0, 32.0, 12.0), unreal.NexusZoneKind.AUTHORED, "Concourse.Plaza")
+    zone("Zone_ArrivalPlaza", (0, 0, 10.0), (32.0, 32.0, 12.0), unreal.NexusZoneKind.AUTHORED, "Concourse.Plaza",
+         display_name="Arrival Plaza")
 
     if not unreal.EditorLoadingAndSavingUtils.save_dirty_packages(True, True):
         raise RuntimeError("saving failed")

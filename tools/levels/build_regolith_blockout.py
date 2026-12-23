@@ -38,8 +38,13 @@ the manifest when play starts.
 import math
 import os
 import shutil
+import sys
 
 import unreal
+
+# Shared helpers live next to this script.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import lighting_presets  # noqa: E402
 
 LOG = lambda msg: unreal.log("REGOLITH " + str(msg))
 
@@ -48,11 +53,6 @@ MAT_DIR = "/Game/Regolith/Materials"
 REALM_DIR = "/Game/Realms"
 MANIFEST_NAME = "RM_Regolith"
 M = 100.0  # cm per metre
-
-# Hard, low lunar sun over a black sky.
-SUN_PITCH = 22.0      # degrees above the horizon
-SUN_LUX = 10.0
-EXPOSURE_EV100 = 3.0  # pinned exposure; lower is brighter
 
 eal = unreal.EditorAssetLibrary
 mel = unreal.MaterialEditingLibrary
@@ -210,7 +210,8 @@ def text(label, folder, centre_m, yaw, message, rgb, size_cm=180.0):
     return finish(a, label, folder)
 
 
-def zone(label, centre_m, half_m, kind, zone_id, combat=False, building=False, realm=None, yaw=0.0):
+def zone(label, centre_m, half_m, kind, zone_id, combat=False, building=False, realm=None, yaw=0.0,
+         display_name=None):
     loc = unreal.Vector(centre_m[0] * M, centre_m[1] * M, centre_m[2] * M)
     a = actors.spawn_actor_from_class(unreal.NexusZoneVolume, loc, rot(yaw))
     a.get_editor_property("bounds").set_box_extent(
@@ -218,6 +219,8 @@ def zone(label, centre_m, half_m, kind, zone_id, combat=False, building=False, r
     a.set_editor_property("kind", kind)
     a.set_editor_property("zone_id", zone_id)
     a.set_editor_property("rules", zone_rules(combat, building))
+    if display_name:
+        a.set_editor_property("display_name", display_name)
     if realm:
         a.set_editor_property("destination_realm", realm)
     return finish(a, label, "Zones")
@@ -265,7 +268,7 @@ def build():
         "gravity_scale": 0.17,
         "jump_velocity_scale": 0.6,  # the 7 m/s jump would peak near 15 m at 0.17 g; this gives ~5 m
         "air_control": 0.5,
-        "lighting_preset": "HardSun",
+        "lighting_preset": lighting_presets.ensure("HardSun"),
         "world_mode": unreal.NexusWorldMode.MIXED,
         "max_players_per_zone": 64,
         "max_npcs_per_zone": 100,
@@ -287,32 +290,8 @@ def build():
     info.set_editor_property("manifest", manifest)
     finish(info, "RealmInfo", "Realm")
 
-    # --- Sky and light: black sky, hard sun, the Earth overhead ------------
-    sun = actors.spawn_actor_from_class(unreal.DirectionalLight, unreal.Vector(0, 0, 3000),
-                                        rot(yaw=-35, pitch=-SUN_PITCH))
-    sun.light_component.set_intensity(SUN_LUX)
-    sun.light_component.set_light_color(unreal.LinearColor(1.0, 0.98, 0.95, 1.0))
-    finish(sun, "Sun", "Lighting")
-    # No SkyAtmosphere, so the sky renders black. A dim sky light with a
-    # solid lower hemisphere stands in for light bouncing off the ground, so
-    # shadows are dark but not pitch black.
-    sky = actors.spawn_actor_from_class(unreal.SkyLight, unreal.Vector(0, 0, 3000))
-    slc = sky.light_component
-    slc.set_mobility(unreal.ComponentMobility.MOVABLE)
-    slc.set_editor_property("real_time_capture", True)
-    slc.set_editor_property("lower_hemisphere_is_black", True)  # i.e. use lower_hemisphere_color
-    slc.set_editor_property("lower_hemisphere_color", unreal.LinearColor(0.25, 0.25, 0.26, 1.0))
-    slc.set_intensity(0.6)
-    finish(sky, "SkyLight", "Lighting")
-    ppv = actors.spawn_actor_from_class(unreal.PostProcessVolume, unreal.Vector(0, 0, 0))
-    ppv.set_editor_property("unbound", True)
-    pp = ppv.get_editor_property("settings")
-    for prop, value in (("auto_exposure_min_brightness", EXPOSURE_EV100),
-                        ("auto_exposure_max_brightness", EXPOSURE_EV100), ("bloom_intensity", 0.8)):
-        pp.set_editor_property("override_" + prop, True)
-        pp.set_editor_property(prop, value)
-    ppv.set_editor_property("settings", pp)
-    finish(ppv, "PostProcess_HardSun", "Lighting")
+    # --- Sky and light: black sky, hard sun (the HardSun preset), the Earth
+    manifest.get_editor_property("lighting_preset").apply_to_world(info)
     box("Earth", "Lighting", (420, -260, 260), (70, 70, 70), mi["earth"], mesh=SPHERE, collision=False)
 
     # --- Ground, with a hole for the sunken Dig Site -----------------------

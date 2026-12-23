@@ -71,6 +71,11 @@ void UNexusZoneRegistry::ApplyRealm(UWorld& InWorld, UNexusRealmManifest* Manife
         Settings->GetGravityZ();
     }
 
+    if (Manifest->LightingPreset)
+    {
+        Manifest->LightingPreset->ApplyToWorld(&InWorld);
+    }
+
     // Characters already spawned (players can be spawned before begin play),
     // then every one spawned from now on.
     for (TActorIterator<ACharacter> It(&InWorld); It; ++It)

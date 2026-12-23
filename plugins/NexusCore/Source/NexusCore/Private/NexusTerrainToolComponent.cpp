@@ -8,6 +8,7 @@
 #include "GameFramework/Pawn.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "NexusSandboxZone.h"
+#include "NexusZoneBannerComponent.h"
 #include "NexusZoneRegistry.h"
 #include "UObject/ConstructorHelpers.h"
 
@@ -166,7 +167,11 @@ ENexusTerrainEditResult UNexusTerrainToolComponent::Edit(bool bAdd)
     {
         const FText Reason = RefusalReason(Target);
         OnEditRefused.Broadcast(Target, Reason);
-        if (GEngine)
+        if (UNexusZoneBannerComponent* Banner = GetOwner()->FindComponentByClass<UNexusZoneBannerComponent>())
+        {
+            Banner->ShowNotice(Reason);
+        }
+        else if (GEngine)
         {
             GEngine->AddOnScreenDebugMessage(static_cast<uint64>(GetUniqueID()), 2.f, ForbiddenColor.ToFColor(true),
                                              Reason.ToString());

@@ -19,6 +19,10 @@
 #include "InputCoreTypes.h"
 #include "InputKeyEventArgs.h"
 #include "Misc/AutomationTest.h"
+#include "Components/SkyAtmosphereComponent.h"
+#include "Engine/ExponentialHeightFog.h"
+#include "EngineUtils.h"
+#include "NexusZoneBannerComponent.h"
 #include "NexusZoneRegistry.h"
 #include "NexusZoneVolume.h"
 #include "Tests/AutomationCommon.h"
@@ -122,6 +126,7 @@ bool FConcourseZonesTest::RunTest(const FString& Parameters)
         {
             return true;
         }
+        UWorld* World = Reg->GetWorld();
         T->TestEqual(TEXT("authored zones"), Reg->GetZonesOfKind(ENexusZoneKind::Authored).Num(), 2);
         T->TestEqual(TEXT("sandbox zones"), Reg->GetZonesOfKind(ENexusZoneKind::Sandbox).Num(), 1);
 
@@ -139,7 +144,18 @@ bool FConcourseZonesTest::RunTest(const FString& Parameters)
         if (T->TestNotNull(TEXT("spawn point is inside a zone"), Here))
         {
             T->TestEqual(TEXT("spawn zone"), Here->ZoneId, FName(TEXT("Concourse.Plaza")));
+            T->TestEqual(TEXT("spawn zone name"), Here->GetDisplayName().ToString(), FString(TEXT("Arrival Plaza")));
         }
+        if (const ACharacter* Char = World->GetFirstPlayerController()->GetCharacter())
+        {
+            if (const UNexusZoneBannerComponent* Banner = Char->FindComponentByClass<UNexusZoneBannerComponent>())
+            {
+                T->TestEqual(TEXT("arrival banner"), Banner->GetBannerTitle().ToString(), FString(TEXT("Arrival Plaza")));
+            }
+        }
+        // The Dusk preset: atmosphere and height fog.
+        T->TestTrue(TEXT("Dusk has a sky atmosphere"), static_cast<bool>(TActorIterator<ASkyAtmosphere>(World)));
+        T->TestTrue(TEXT("Dusk has height fog"), static_cast<bool>(TActorIterator<AExponentialHeightFog>(World)));
         T->TestFalse(TEXT("no combat on the plaza (safe zone)"), Reg->IsCombatAllowedAt(S->Start));
         T->TestFalse(TEXT("no building on the plaza"), Reg->IsBuildingAllowedAt(S->Start));
 

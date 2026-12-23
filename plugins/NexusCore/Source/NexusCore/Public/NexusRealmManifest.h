@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "Engine/DataAsset.h"
 #include "NexusZoneVolume.h"
+#include "NexusLightingPreset.h"
 #include "NexusRealmManifest.generated.h"
 
 /** How a realm's ground is made (ADR-003 hybrid world model). */
@@ -55,9 +56,13 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Realm|Physics", meta = (ClampMin = "-1.0", ClampMax = "1.0"))
     float AirControl = -1.f;
 
-    /** Lighting look the level is built for (dusk, hard sun, ...). The level's own lights carry it for now. */
+    /**
+     * The realm's lighting look (dusk, hard sun, ...). Applied to the level
+     * when play starts, so the level's sun, sky, fog and exposure always
+     * follow it. Empty leaves the level's own lights alone.
+     */
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Realm|Lighting")
-    FName LightingPreset;
+    TObjectPtr<UNexusLightingPreset> LightingPreset;
 
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Realm|World")
     ENexusWorldMode WorldMode = ENexusWorldMode::Authored;
