@@ -65,6 +65,8 @@ public class NexusCore : ModuleRules
                 "userenv.lib",
                 "ws2_32.lib",
                 "dbghelp.lib",
+                // nexus_net: secure random numbers for connect tickets (getrandom).
+                "bcrypt.lib",
             });
         }
     }

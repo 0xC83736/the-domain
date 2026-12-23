@@ -84,6 +84,7 @@ See [docs/adr/](docs/adr/) for full rationale on:
 - ADR-005: Realm manifest and portal travel
 - ADR-006: Saving sandbox zone edits
 - ADR-007: Player avatars
+- ADR-008: Networking transport, wire format and the first request
 
 ## CI
 
