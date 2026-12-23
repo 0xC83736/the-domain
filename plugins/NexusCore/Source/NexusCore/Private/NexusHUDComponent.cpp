@@ -18,6 +18,7 @@
 #include "Rendering/DrawElements.h"
 #include "Styling/CoreStyle.h"
 #include "Widgets/SLeafWidget.h"
+#include "Widgets/Layout/SBorder.h"
 #include "Widgets/SOverlay.h"
 #include "Widgets/Text/STextBlock.h"
 
@@ -253,6 +254,23 @@ FText UNexusHUDComponent::GetHintsText() const
     return FText::FromString(FString::Join(Parts, TEXT("      ")));
 }
 
+FText UNexusHUDComponent::GetHotbarText() const
+{
+    const UNexusTerrainToolComponent* Tool = GetOwner()->FindComponentByClass<UNexusTerrainToolComponent>();
+    if (!Tool)
+    {
+        return FText::GetEmpty();
+    }
+    const FText Key = FNexusInputLabels::KeyFor(Controls, EquipAction);
+    return Key.IsEmpty() ? Tool->DisplayName : FText::Format(LOCTEXT("Hotbar", "{0}   {1}"), Key, Tool->DisplayName);
+}
+
+bool UNexusHUDComponent::IsToolEquipped() const
+{
+    const UNexusTerrainToolComponent* Tool = GetOwner()->FindComponentByClass<UNexusTerrainToolComponent>();
+    return Tool && Tool->IsEquipped();
+}
+
 void UNexusHUDComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
     Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
@@ -291,9 +309,42 @@ void UNexusHUDComponent::TickComponent(float DeltaTime, ELevelTick TickType, FAc
         [
             HudLabel(Get(&UNexusHUDComponent::GetLocationText), 14)
         ]
-        + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Bottom).Padding(0.f, 0.f, 0.f, 70.f)
+        + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Bottom).Padding(0.f, 0.f, 0.f, 76.f)
         [
             HudLabel(Get(&UNexusHUDComponent::GetToolText), 13, ETextJustify::Center)
+        ]
+        + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Bottom).Padding(0.f, 0.f, 0.f, 22.f)
+        [
+            // The hotbar slot: dark while holstered, lit with a bright edge while equipped.
+            SNew(SBorder)
+            .Visibility_Lambda([Self]() {
+                return Self.IsValid() && !Self->GetHotbarText().IsEmpty() ? EVisibility::HitTestInvisible
+                                                                         : EVisibility::Collapsed;
+            })
+            .BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
+            .BorderBackgroundColor_Lambda([Self]() {
+                const bool bOn = Self.IsValid() && Self->IsToolEquipped();
+                return bOn ? Self->EditableColor.CopyWithNewOpacity(0.85f) : FLinearColor(1.f, 1.f, 1.f, 0.18f);
+            })
+            .Padding(1.5f)
+            [
+                SNew(SBorder)
+                .BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
+                .BorderBackgroundColor_Lambda([Self]() {
+                    const bool bOn = Self.IsValid() && Self->IsToolEquipped();
+                    return bOn ? FLinearColor(0.02f, 0.12f, 0.15f, 0.75f) : FLinearColor(0.f, 0.f, 0.f, 0.4f);
+                })
+                .Padding(FMargin(16.f, 7.f))
+                [
+                    SNew(STextBlock)
+                    .Text_Lambda(Get(&UNexusHUDComponent::GetHotbarText))
+                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 12))
+                    .ColorAndOpacity_Lambda([Self]() {
+                        const bool bOn = Self.IsValid() && Self->IsToolEquipped();
+                        return FSlateColor(bOn ? FLinearColor::White : HudText.CopyWithNewOpacity(0.6f));
+                    })
+                ]
+            ]
         ]
         + SOverlay::Slot().HAlign(HAlign_Right).VAlign(VAlign_Bottom).Padding(24.f, 18.f)
         [

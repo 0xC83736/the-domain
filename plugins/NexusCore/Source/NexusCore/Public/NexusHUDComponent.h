@@ -32,6 +32,8 @@ struct NEXUSCORE_API FNexusHUDHint
  *  - a compass strip along the top (0 degrees of yaw is north);
  *  - where you are in the top-left corner ("Regolith · Dig Site");
  *  - the brush size and dig/build keys while aiming at ground you can edit;
+ *  - a hotbar slot at the bottom for the terrain tool, lit while it is
+ *    equipped, with the key that equips it;
  *  - key hints in the bottom-right corner (Hints).
  *
  * Key names come from Controls, the player's mapping context, so they match
@@ -61,6 +63,10 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
     TObjectPtr<UInputAction> BuildAction;
 
+    /** Named on the terrain tool's hotbar slot. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
+    TObjectPtr<UInputAction> EquipAction;
+
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
     FLinearColor EditableColor = FLinearColor(0.13f, 0.83f, 0.93f);
 
@@ -89,6 +95,14 @@ public:
 
     UFUNCTION(BlueprintPure, Category = "HUD")
     FText GetHintsText() const;
+
+    /** The terrain tool's hotbar slot: its key and name, e.g. "1   Terrain Tool". Empty without a tool. */
+    UFUNCTION(BlueprintPure, Category = "HUD")
+    FText GetHotbarText() const;
+
+    /** Whether the hotbar slot is lit: the terrain tool is equipped. */
+    UFUNCTION(BlueprintPure, Category = "HUD")
+    bool IsToolEquipped() const;
 
     virtual void TickComponent(float DeltaTime, ELevelTick TickType,
                                FActorComponentTickFunction* ThisTickFunction) override;

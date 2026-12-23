@@ -95,6 +95,30 @@ namespace TerrainToolTest
             return true;
         };
     }
+
+    /** A step that presses and releases Key, then runs Check a few frames later. */
+    FStep PressThen(const FKey& InKey, TFunction<void()> Check)
+    {
+        return [InKey, Check](int32 Frame)
+        {
+            if (Frame == 0)
+            {
+                Key(InKey, IE_Pressed);
+                return false;
+            }
+            if (Frame == 2)
+            {
+                Key(InKey, IE_Released, 0.0f);
+                return false;
+            }
+            if (Frame < 5)
+            {
+                return false;
+            }
+            Check();
+            return true;
+        };
+    }
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTerrainToolTest, "TheDomain.World.TerrainTool",
@@ -122,9 +146,30 @@ bool FTerrainToolTest::RunTest(const FString& Parameters)
         {
             return true;
         }
+        T->TestFalse(TEXT("the tool starts holstered"), Tool()->IsEquipped());
         StandAt(-20.0, 0.0);
         return true;
     });
+
+    // 2. Holstered, the tool points at nothing and the dig keys do nothing.
+    Steps.Add([T](int32 Frame)
+    {
+        if (Frame < 30)
+        {
+            return false; // landing
+        }
+        UNexusTerrainToolComponent* Tool = TerrainToolTest::Tool();
+        T->TestEqual(TEXT("holstered: no target"), Tool->GetTarget(), ENexusTerrainTarget::None);
+        T->TestEqual(TEXT("holstered: Dig refuses"), Tool->Dig(), ENexusTerrainEditResult::NotEquipped);
+        const float Radius = Tool->BrushRadius;
+        Tool->AdjustBrush(1.f);
+        T->TestEqual(TEXT("holstered: the brush keeps its size"), Tool->BrushRadius, Radius);
+        return true;
+    });
+    Steps.Add(PressAndCount(T, EKeys::LeftMouseButton, false, 0, TEXT("left mouse does nothing while holstered")));
+    Steps.Add(PressThen(EKeys::One, [T]() { T->TestTrue(TEXT("1 equips the tool"), Tool()->IsEquipped()); }));
+
+    // 3. Equipped, it aims at the dig site.
     Steps.Add([T](int32 Frame)
     {
         UNexusTerrainToolComponent* Tool = TerrainToolTest::Tool();
@@ -137,7 +182,7 @@ bool FTerrainToolTest::RunTest(const FString& Parameters)
         return true;
     });
 
-    // 2. Mouse: dig, build, resize.
+    // 4. Mouse: dig, build, resize.
     Steps.Add(PressAndCount(T, EKeys::LeftMouseButton, false, 1, TEXT("left mouse digs")));
     Steps.Add(PressAndCount(T, EKeys::RightMouseButton, false, 1, TEXT("right mouse builds")));
     Steps.Add([T, BrushStart](int32 Frame)
@@ -163,7 +208,7 @@ bool FTerrainToolTest::RunTest(const FString& Parameters)
         return true;
     });
 
-    // 3. Gamepad: right trigger digs, d-pad down shrinks the brush.
+    // 5. Gamepad: right trigger digs, d-pad down shrinks the brush.
     Steps.Add(PressAndCount(T, EKeys::Gamepad_RightTrigger, false, 1, TEXT("right trigger digs")));
     Steps.Add([T, BrushStart](int32 Frame)
     {
@@ -193,7 +238,7 @@ bool FTerrainToolTest::RunTest(const FString& Parameters)
         return true;
     });
 
-    // 4. Authored ground outside the dig site: the tool refuses.
+    // 6. Authored ground outside the dig site: the tool refuses.
     Steps.Add([](int32)
     {
         StandAt(-60.0, 0.0);
@@ -211,6 +256,13 @@ bool FTerrainToolTest::RunTest(const FString& Parameters)
         return true;
     });
     Steps.Add(PressAndCount(T, EKeys::LeftMouseButton, false, 0, TEXT("left mouse on authored ground changes nothing")));
+
+    // 7. Gamepad Y puts it away again.
+    Steps.Add(PressThen(EKeys::Gamepad_FaceButton_Top, [T]()
+    {
+        T->TestFalse(TEXT("gamepad Y holsters the tool"), Tool()->IsEquipped());
+        T->TestEqual(TEXT("holstered again: no target"), Tool()->GetTarget(), ENexusTerrainTarget::None);
+    }));
 
     // Leave the dig site untouched for the next run.
     Steps.Add([](int32)

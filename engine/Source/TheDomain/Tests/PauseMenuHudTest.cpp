@@ -118,7 +118,25 @@ bool FHudTest::RunTest(const FString& Parameters)
         T->TestEqual(TEXT("90 degrees is east"), UNexusHUDComponent::HeadingLabel(90.f).ToString(), FString(TEXT("E")));
         T->TestEqual(TEXT("350 degrees is north"), UNexusHUDComponent::HeadingLabel(350.f).ToString(), FString(TEXT("N")));
         T->TestEqual(TEXT("-45 degrees is north-west"), UNexusHUDComponent::HeadingLabel(-45.f).ToString(), FString(TEXT("NW")));
+        T->TestEqual(TEXT("hotbar slot names the tool and its key"), HUD->GetHotbarText().ToString(),
+                     FString(TEXT("1   Terrain Tool")));
+        T->TestFalse(TEXT("hotbar slot dark while holstered"), HUD->IsToolEquipped());
         StandAt(-20.0, 0.0);
+        return true;
+    });
+
+    // 2a. In the dig site with the tool holstered: plain crosshair, no readout.
+    Steps.Add([T](int32 Frame)
+    {
+        if (Frame < 30)
+        {
+            return false; // landing
+        }
+        UNexusHUDComponent* HUD = Comp<UNexusHUDComponent>();
+        T->TestFalse(TEXT("holstered: crosshair not cyan"), HUD->GetCrosshairColor().Equals(HUD->EditableColor));
+        T->TestTrue(TEXT("holstered: no brush readout"), HUD->GetToolText().IsEmpty());
+        Comp<UNexusTerrainToolComponent>()->Equip();
+        T->TestTrue(TEXT("hotbar slot lit while equipped"), HUD->IsToolEquipped());
         return true;
     });
 

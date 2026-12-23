@@ -82,6 +82,7 @@ void ADomainCharacter::BeginPlay()
     HUD->Controls = DefaultMappingContext;
     HUD->DigAction = DigAction;
     HUD->BuildAction = BuildAction;
+    HUD->EquipAction = EquipAction;
     HUD->Hints = {
         {AvatarAction, NSLOCTEXT("DomainCharacter", "HintAvatar", "Avatar")},
         {ToggleCameraAction, NSLOCTEXT("DomainCharacter", "HintCamera", "Camera")},
@@ -143,6 +144,11 @@ void ADomainCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputCom
             EnhancedInputComponent->BindAction(ToggleCameraAction, ETriggerEvent::Started, this,
                                                 &ADomainCharacter::ToggleCameraView);
         }
+        if (EquipAction)
+        {
+            EnhancedInputComponent->BindAction(EquipAction, ETriggerEvent::Started, this,
+                                               &ADomainCharacter::ToggleTerrainTool);
+        }
         if (DigAction)
         {
             EnhancedInputComponent->BindAction(DigAction, ETriggerEvent::Started, this, &ADomainCharacter::Dig);
@@ -177,6 +183,11 @@ void ADomainCharacter::ToggleAvatarEditor()
 void ADomainCharacter::TogglePauseMenu()
 {
     PauseMenu->Toggle();
+}
+
+void ADomainCharacter::ToggleTerrainTool()
+{
+    TerrainTool->ToggleEquipped();
 }
 
 void ADomainCharacter::Dig()

@@ -41,6 +41,7 @@ DESCRIPTIONS = {
     "IA_BrushSize": "Brush size",
     "IA_Avatar": "Avatar",
     "IA_Pause": "Menu",
+    "IA_Equip": "Terrain tool",
 }
 
 
