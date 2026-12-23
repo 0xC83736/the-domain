@@ -107,6 +107,9 @@ public:
     UFUNCTION(BlueprintPure, Category = "Avatar")
     bool IsEditorOpen() const { return EditorWidget.IsValid(); }
 
+    /** Raised just before the editor opens, e.g. so the character can leave first person. */
+    FSimpleMulticastDelegate OnEditorOpening;
+
 protected:
     virtual void BeginPlay() override;
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
