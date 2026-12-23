@@ -6,7 +6,7 @@ use crate::ticket::{now, Ticket};
 use crate::NetError;
 use renet::{ConnectionConfig, RenetClient};
 use renet_netcode::{ClientAuthentication, NetcodeClientTransport};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
 
@@ -38,6 +38,9 @@ pub enum ClientEvent {
 /// Moves remembered for reconciliation: a couple of seconds' worth.
 const MOVE_HISTORY: usize = 128;
 
+/// Looks kept by hash; the oldest go first beyond this.
+const LOOK_CACHE: usize = 1024;
+
 /// A connection to one realm server. Call [`NetClient::update`] once per
 /// frame and handle the events it returns.
 pub struct NetClient {
@@ -51,6 +54,8 @@ pub struct NetClient {
     /// (seq, position) of recent moves, oldest first.
     sent: VecDeque<(u32, [f32; 3])>,
     remotes: RemoteView,
+    looks: HashMap<u64, Vec<u8>>,
+    look_order: VecDeque<u64>,
 }
 
 impl NetClient {
@@ -75,6 +80,8 @@ impl NetClient {
             next_seq: 1,
             sent: VecDeque::new(),
             remotes: RemoteView::default(),
+            looks: HashMap::new(),
+            look_order: VecDeque::new(),
         })
     }
 
@@ -122,6 +129,23 @@ impl NetClient {
         Some(seq)
     }
 
+    /// The appearance block a snapshot's look hash names, once it has
+    /// arrived (ADR-011).
+    pub fn look(&self, hash: u64) -> Option<&[u8]> {
+        self.looks.get(&hash).map(Vec::as_slice)
+    }
+
+    fn cache_look(&mut self, hash: u64, block: Vec<u8>) {
+        if self.looks.insert(hash, block).is_none() {
+            self.look_order.push_back(hash);
+            if self.look_order.len() > LOOK_CACHE {
+                if let Some(old) = self.look_order.pop_front() {
+                    self.looks.remove(&old);
+                }
+            }
+        }
+    }
+
     /// The other players in range, interpolated for this frame (ADR-010),
     /// ordered by id.
     pub fn remote_players(&self) -> Vec<PlayerSnapshot> {
@@ -150,6 +174,9 @@ impl NetClient {
                 }
                 Some(ServerMessage::Response { id, response }) => {
                     events.push(ClientEvent::Response { id, response })
+                }
+                Some(ServerMessage::Notice(Notice::Look { hash, block })) => {
+                    self.cache_look(hash, block)
                 }
                 Some(ServerMessage::Notice(notice)) => events.push(ClientEvent::Notice(notice)),
                 Some(ServerMessage::Correction { epoch, seq, pos }) => {

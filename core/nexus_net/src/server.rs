@@ -45,9 +45,11 @@ pub trait Realm {
     }
 
     /// The other players each player should see this tick (once per
-    /// update, after every message). Players left out get no snapshot.
-    fn snapshots(&mut self) -> Vec<(PlayerId, Vec<PlayerSnapshot>)> {
-        Vec::new()
+    /// update, after every message), and notices to send first (e.g. looks
+    /// the snapshots name that a player hasn't had). Players left out get
+    /// no snapshot.
+    fn snapshots(&mut self) -> (Vec<(PlayerId, Vec<PlayerSnapshot>)>, Vec<Outgoing>) {
+        (Vec::new(), Vec::new())
     }
 
     /// `player` left (or was dropped).
@@ -186,7 +188,9 @@ impl NetServer {
             }
         }
 
-        for (player, players) in realm.snapshots() {
+        let (snapshots, notices) = realm.snapshots();
+        self.send_all(notices);
+        for (player, players) in snapshots {
             if self.server.is_connected(player) {
                 let time = self.clock;
                 let snapshot = ServerMessage::Snapshot { time, players };

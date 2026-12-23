@@ -39,8 +39,8 @@ enum class ENexusAvatarBackpack : uint8
  * FNexusAvatarAppearance
  *
  * Everything that makes one player's avatar look different, kept small and
- * plain so it can be saved as JSON now and replicated once nexus_net lands
- * (ADR-007). UNexusAvatarComponent turns it into meshes and materials.
+ * plain to save as JSON (ADR-007) and to send to other players as a
+ * 25-byte block (ADR-011). UNexusAvatarComponent turns it into meshes and materials.
  */
 USTRUCT(BlueprintType)
 struct NEXUSCORE_API FNexusAvatarAppearance
@@ -91,6 +91,19 @@ struct NEXUSCORE_API FNexusAvatarAppearance
 
     /** Reads JSON written by ToJson. Missing fields keep their defaults; the result is sanitized. */
     static bool FromJson(const FString& Json, FNexusAvatarAppearance& Out);
+
+    /**
+     * The compact block that carries a look over the network (ADR-011):
+     * 25 bytes, a format version first. Colours and height are kept to
+     * 1/65535 of their range, well within operator=='s tolerance.
+     */
+    TArray<uint8> ToBlock() const;
+
+    /** Reads a block written by ToBlock (sanitized). False, Out untouched, for anything else. */
+    static bool FromBlock(TConstArrayView<uint8> Block, FNexusAvatarAppearance& Out);
+
+    /** The block format version ToBlock writes. */
+    static constexpr uint8 BlockVersion = 1;
 
     bool operator==(const FNexusAvatarAppearance& Other) const;
     bool operator!=(const FNexusAvatarAppearance& Other) const { return !(*this == Other); }

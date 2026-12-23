@@ -72,3 +72,15 @@ void ANexusRemotePlayer::ApplyState(const FVector& Location, const FVector& Velo
         Move->ApplyRemoteState(Velocity, bAirborne);
     }
 }
+
+bool ANexusRemotePlayer::ApplyLook(uint64 Hash, TConstArrayView<uint8> Block)
+{
+    AppliedLook = Hash; // even if unreadable: no point trying it again
+    FNexusAvatarAppearance Look;
+    if (!FNexusAvatarAppearance::FromBlock(Block, Look))
+    {
+        return false;
+    }
+    Avatar->SetAppearance(Look);
+    return true;
+}

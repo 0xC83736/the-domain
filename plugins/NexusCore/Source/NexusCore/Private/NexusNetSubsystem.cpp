@@ -9,6 +9,7 @@
 #include "HAL/IConsoleManager.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
+#include "NexusAvatarComponent.h"
 #include "NexusNetFFI.h"
 #include "NexusRemotePlayer.h"
 
@@ -129,6 +130,7 @@ bool UNexusNetSubsystem::ConnectWithTicket(const TArray<uint8>& Ticket)
     ReportedPosition.Reset();
     SinceMove = 0.f;
     CorrectionCount = 0;
+    SentLook.Reset();
     Client = nexus_net_client_connect(Ticket.GetData(), Ticket.Num());
     if (!Client)
     {
@@ -237,6 +239,28 @@ void UNexusNetSubsystem::SendMove(float DeltaTime, bool bForce)
     }
 }
 
+void UNexusNetSubsystem::SendLookIfChanged()
+{
+    const APawn* Pawn = LocalPawn();
+    const UNexusAvatarComponent* Avatar = Pawn ? Pawn->FindComponentByClass<UNexusAvatarComponent>() : nullptr;
+    if (!Client || !Avatar)
+    {
+        return;
+    }
+    TArray<uint8> Block = Avatar->GetAppearance().ToBlock();
+    if (Block == SentLook)
+    {
+        return;
+    }
+    uint8 Bytes[512];
+    const size_t Len = nexus_net_encode_set_look(Block.GetData(), Block.Num(), Bytes, sizeof(Bytes));
+    if (Len && nexus_net_send_request(Client, Bytes, Len) != 0)
+    {
+        SentLook = MoveTemp(Block);
+        UE_LOG(LogNexusNet, Verbose, TEXT("sent our look"));
+    }
+}
+
 void UNexusNetSubsystem::ApplyCorrection(const FVector& Location)
 {
     ++CorrectionCount;
@@ -314,6 +338,16 @@ void UNexusNetSubsystem::SyncRemotePlayers()
             OnRemotePlayerAppeared.Broadcast(Actor);
         }
         Slot->ApplyState(Location, Velocity, R.state.yaw, bAirborne);
+        if (R.look != Slot->GetAppliedLook())
+        {
+            uint8 Block[512];
+            const size_t Len = R.look ? nexus_net_look(Client, R.look, Block, sizeof(Block)) : 0;
+            if (Len) // else not here yet: try again next frame
+            {
+                UE_CLOG(!Slot->ApplyLook(R.look, TConstArrayView<uint8>(Block, static_cast<int32>(Len))), LogNexusNet,
+                        Warning, TEXT("player %lld's look can't be read"), Id);
+            }
+        }
     }
 
     for (auto It = RemotePlayers.CreateIterator(); It; ++It)
@@ -401,6 +435,8 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
                 OnClaimAnswered.Broadcast(R);
                 break;
             }
+            case NEXUS_NET_EVENT_OK:
+                break;
             case NEXUS_NET_EVENT_CORRECTED:
                 ApplyCorrection(FVector(E.pos[0], E.pos[1], E.pos[2]));
                 break;
@@ -424,6 +460,7 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
     if (GetState() == ENexusNetState::Connected)
     {
         SendMove(DeltaTime, /*bForce=*/false);
+        SendLookIfChanged();
         SyncRemotePlayers();
     }
 }

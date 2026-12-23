@@ -146,6 +146,75 @@ bool FNexusAvatarAppearance::FromJson(const FString& Json, FNexusAvatarAppearanc
     return true;
 }
 
+namespace NexusAvatarBlock
+{
+    constexpr int32 Bytes = 25;
+
+    void PutUnit(TArray<uint8>& Out, float Value, float Min, float Max)
+    {
+        const float T = FMath::Clamp((Value - Min) / (Max - Min), 0.f, 1.f);
+        const uint16 Q = static_cast<uint16>(FMath::RoundToInt(T * 65535.f));
+        Out.Add(static_cast<uint8>(Q & 0xFF));
+        Out.Add(static_cast<uint8>(Q >> 8));
+    }
+
+    float GetUnit(TConstArrayView<uint8> In, int32& At, float Min, float Max)
+    {
+        const uint16 Q = static_cast<uint16>(In[At] | (In[At + 1] << 8));
+        At += 2;
+        return Min + (Max - Min) * (Q / 65535.f);
+    }
+}
+
+TArray<uint8> FNexusAvatarAppearance::ToBlock() const
+{
+    using namespace NexusAvatarBlock;
+    FNexusAvatarAppearance A = *this;
+    A.Sanitize();
+    TArray<uint8> Out;
+    Out.Reserve(Bytes);
+    Out.Add(BlockVersion);
+    Out.Add(static_cast<uint8>(A.Body));
+    Out.Add(static_cast<uint8>(A.Finish));
+    Out.Add(static_cast<uint8>(A.Headgear));
+    Out.Add(static_cast<uint8>(A.Backpack));
+    PutUnit(Out, A.Height, MinHeight, MaxHeight);
+    for (const FLinearColor& C : {A.SuitColor, A.TrimColor, A.AccentColor})
+    {
+        PutUnit(Out, C.R, 0.f, 1.f);
+        PutUnit(Out, C.G, 0.f, 1.f);
+        PutUnit(Out, C.B, 0.f, 1.f);
+    }
+    check(Out.Num() == Bytes);
+    return Out;
+}
+
+bool FNexusAvatarAppearance::FromBlock(TConstArrayView<uint8> Block, FNexusAvatarAppearance& Out)
+{
+    using namespace NexusAvatarBlock;
+    if (Block.Num() != Bytes || Block[0] != BlockVersion)
+    {
+        return false;
+    }
+    FNexusAvatarAppearance A;
+    A.Body = static_cast<ENexusAvatarBody>(Block[1]);
+    A.Finish = static_cast<ENexusAvatarFinish>(Block[2]);
+    A.Headgear = static_cast<ENexusAvatarHeadgear>(Block[3]);
+    A.Backpack = static_cast<ENexusAvatarBackpack>(Block[4]);
+    int32 At = 5;
+    A.Height = GetUnit(Block, At, MinHeight, MaxHeight);
+    for (FLinearColor* C : {&A.SuitColor, &A.TrimColor, &A.AccentColor})
+    {
+        C->R = GetUnit(Block, At, 0.f, 1.f);
+        C->G = GetUnit(Block, At, 0.f, 1.f);
+        C->B = GetUnit(Block, At, 0.f, 1.f);
+        C->A = 1.f;
+    }
+    A.Sanitize();
+    Out = A;
+    return true;
+}
+
 bool FNexusAvatarAppearance::operator==(const FNexusAvatarAppearance& O) const
 {
     return Body == O.Body && SuitColor.Equals(O.SuitColor, 1e-3f) && TrimColor.Equals(O.TrimColor, 1e-3f) &&

@@ -78,7 +78,9 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FNexusNetCellClaimed, const FStri
  * ones, and the subsystem puts the pawn where the correction says
  * (ADR-010). The server only tells a player about what happens near them
  * (area of interest, ADR-009), including the other players: each one in
- * range is shown as an ANexusRemotePlayer, interpolated between snapshots.
+ * range is shown as an ANexusRemotePlayer, interpolated between snapshots,
+ * wearing their own avatar. The local pawn's avatar is sent whenever it
+ * changes (ADR-011).
  *
  * Ticks while the game is paused, so the connection survives the pause menu.
  */
@@ -200,6 +202,8 @@ private:
     void DropClient();
     /** Reports the local pawn's movement if it's due (or Force). */
     void SendMove(float DeltaTime, bool bForce);
+    /** Sends the local pawn's avatar if it changed since it was last sent. */
+    void SendLookIfChanged();
     /** Puts the local pawn where a correction says. */
     void ApplyCorrection(const FVector& Location);
     /** Spawns, moves and removes remote players to match the latest snapshots. */
@@ -214,6 +218,8 @@ private:
     float SinceMove = 0.f;
     TOptional<FVector> ReportedPosition;
     int32 CorrectionCount = 0;
+    /** The appearance block last sent (empty: none yet). */
+    TArray<uint8> SentLook;
     TMap<int64, TWeakObjectPtr<ANexusRemotePlayer>> RemotePlayers;
     TMap<int32, FNexusClaimResult> Results;
     TMap<FString, int64> KnownOwners;

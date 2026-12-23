@@ -12,12 +12,13 @@ pub mod movement;
 pub use movement::MoveRules;
 
 use nexus_net::{
-    CellRef, ClaimOutcome, MoveState, Notice, Outgoing, PlayerId, PlayerSnapshot, Realm, Request,
-    Response,
+    look_hash, CellRef, ClaimOutcome, MoveState, Notice, Outgoing, PlayerId, PlayerSnapshot, Realm,
+    Request, Response, MAX_LOOK_BYTES,
 };
 use nexus_world::ChunkCoord;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::time::Duration;
 
 /// A sandbox zone as the server sees it: where its claim cells are.
@@ -102,6 +103,10 @@ pub struct RealmState {
     clock: f64,
     /// Development stand-ins walking in circles (`--dev-bots`).
     bots: Vec<Bot>,
+    /// Each player's appearance block and its hash (ADR-011).
+    looks: HashMap<PlayerId, (u64, Vec<u8>)>,
+    /// The look hashes each player has been sent.
+    looks_sent: HashMap<PlayerId, HashSet<u64>>,
 }
 
 /// A development stand-in for a player: walks a circle at walking pace, so
@@ -126,6 +131,8 @@ impl RealmState {
             radius: DEFAULT_INTEREST_RADIUS,
             clock: 0.0,
             bots: Vec::new(),
+            looks: HashMap::new(),
+            looks_sent: HashMap::new(),
         }
     }
 
@@ -196,6 +203,11 @@ impl RealmState {
         self.claims.len()
     }
 
+    /// The look hash `player` has set, if any.
+    pub fn look(&self, player: PlayerId) -> Option<u64> {
+        self.looks.get(&player).map(|(h, _)| *h)
+    }
+
     /// Where the realm last accepted `player` to be.
     pub fn position(&self, player: PlayerId) -> Option<[f32; 3]> {
         self.players.get(&player).map(|p| p.state.pos)
@@ -227,6 +239,16 @@ impl Realm for RealmState {
 
     fn handle(&mut self, player: PlayerId, request: &Request) -> (Response, Vec<Outgoing>) {
         match request {
+            Request::SetLook(block) => {
+                if block.len() > MAX_LOOK_BYTES {
+                    let reason = format!("a look is at most {MAX_LOOK_BYTES} bytes");
+                    return (Response::Refused { reason }, Vec::new());
+                }
+                // Snapshots now name the new hash; viewers get the block
+                // with the next one.
+                self.looks.insert(player, (look_hash(block), block.clone()));
+                (Response::Ok, Vec::new())
+            }
             Request::ClaimCell(cell) => {
                 let Some(zone) = self.def.zones.iter().find(|z| z.id == cell.zone) else {
                     let reason = format!("{} has no sandbox zone {}", self.def.realm, cell.zone);
@@ -323,17 +345,20 @@ impl Realm for RealmState {
             .collect();
         entered.sort_by_key(|o| match &o.notice {
             Notice::CellClaimed { cell, .. } => (cell.zone.clone(), cell.cell),
+            Notice::Look { .. } => (String::new(), [0; 3]),
         });
         Ok(entered)
     }
 
-    fn snapshots(&mut self) -> Vec<(PlayerId, Vec<PlayerSnapshot>)> {
+    fn snapshots(&mut self) -> (Vec<(PlayerId, Vec<PlayerSnapshot>)>, Vec<Outgoing>) {
         let mut ids: Vec<_> = self.players.keys().copied().collect();
         ids.sort_unstable();
-        ids.iter()
+        let mut notices = Vec::new();
+        let snapshots = ids
+            .iter()
             .map(|viewer| {
                 let at = self.players[viewer].chunk;
-                let seen = ids
+                let seen: Vec<_> = ids
                     .iter()
                     .filter(|id| *id != viewer)
                     .filter_map(|id| {
@@ -341,16 +366,33 @@ impl Realm for RealmState {
                         p.chunk.within(at, self.radius).then_some(PlayerSnapshot {
                             player: *id,
                             state: p.state,
+                            look: self.looks.get(id).map_or(0, |(h, _)| *h),
                         })
                     })
                     .collect();
+                // Each look a viewer hasn't had yet, once per hash.
+                let sent = self.looks_sent.entry(*viewer).or_default();
+                for p in &seen {
+                    if p.look != 0 && sent.insert(p.look) {
+                        notices.push(Outgoing {
+                            to: vec![*viewer],
+                            notice: Notice::Look {
+                                hash: p.look,
+                                block: self.looks[&p.player].1.clone(),
+                            },
+                        });
+                    }
+                }
                 (*viewer, seen)
             })
-            .collect()
+            .collect();
+        (snapshots, notices)
     }
 
     fn player_left(&mut self, player: PlayerId) {
         self.players.remove(&player);
+        self.looks.remove(&player);
+        self.looks_sent.remove(&player);
     }
 }
 
@@ -500,6 +542,7 @@ mod tests {
         put(&mut r, 3, FAR);
         let snaps: HashMap<_, Vec<PlayerId>> = r
             .snapshots()
+            .0
             .into_iter()
             .map(|(v, s)| (v, s.iter().map(|p| p.player).collect()))
             .collect();
@@ -507,14 +550,62 @@ mod tests {
         assert_eq!(snaps[&2], vec![1]);
         assert!(snaps[&3].is_empty());
         r.player_left(2);
-        assert!(r.snapshots().iter().all(|(v, s)| *v != 2 && s.is_empty()));
+        assert!(r.snapshots().0.iter().all(|(v, s)| *v != 2 && s.is_empty()));
+    }
+
+    #[test]
+    fn looks_go_to_each_viewer_once_per_hash() {
+        let mut r = realm();
+        put(&mut r, 1, NEAR);
+        put(&mut r, 2, NEAR);
+        put(&mut r, 3, FAR);
+        let set = |r: &mut RealmState, p, b: &[u8]| r.handle(p, &Request::SetLook(b.to_vec())).0;
+        assert_eq!(set(&mut r, 2, b"red suit"), Response::Ok);
+        assert_eq!(set(&mut r, 3, b"red suit"), Response::Ok);
+        assert!(matches!(
+            set(&mut r, 1, &[0; MAX_LOOK_BYTES + 1]),
+            Response::Refused { .. }
+        ));
+        let hash = look_hash(b"red suit");
+
+        let (snaps, notices) = r.snapshots();
+        let to_1: Vec<_> = snaps.iter().find(|(v, _)| *v == 1).unwrap().1.clone();
+        assert_eq!(to_1[0].look, hash);
+        // Viewer 1 gets the block once; 2 sees 1, who has no look; 3 sees nobody.
+        assert_eq!(
+            notices,
+            vec![Outgoing {
+                to: vec![1],
+                notice: Notice::Look {
+                    hash,
+                    block: b"red suit".to_vec()
+                }
+            }]
+        );
+        assert!(r.snapshots().1.is_empty(), "sent again");
+
+        // 3 walks over: same hash as 2's, and 1 has it already.
+        put(&mut r, 3, NEAR);
+        let (_, notices) = r.snapshots();
+        assert_eq!(notices.iter().filter(|o| o.to == vec![1]).count(), 0);
+        // But 2 hasn't seen that look before (it's their own).
+        assert_eq!(notices.iter().filter(|o| o.to == vec![2]).count(), 1);
+        r.player_left(2);
+        assert_eq!(r.look(2), None);
     }
 
     #[test]
     fn bots_walk_where_players_can_see_them() {
         let mut r = realm().with_bots(2, NEAR);
         put(&mut r, 1, NEAR);
-        let seen = |r: &mut RealmState| r.snapshots().into_iter().find(|(v, _)| *v == 1).unwrap().1;
+        let seen = |r: &mut RealmState| {
+            r.snapshots()
+                .0
+                .into_iter()
+                .find(|(v, _)| *v == 1)
+                .unwrap()
+                .1
+        };
         let before = seen(&mut r);
         assert_eq!(before.len(), 2);
         assert_eq!(before[0].player, FIRST_BOT_ID - 1);

@@ -34,6 +34,8 @@ pub const NEXUS_NET_EVENT_CELL_CLAIMED: u32 = 4;
 pub const NEXUS_NET_EVENT_REFUSED: u32 = 5;
 /// The server rejected a move: put the character at `pos` (ADR-010).
 pub const NEXUS_NET_EVENT_CORRECTED: u32 = 6;
+/// A request done with nothing more to say (SetLook).
+pub const NEXUS_NET_EVENT_OK: u32 = 7;
 
 pub const NEXUS_NET_CLAIM_GRANTED: u32 = 0;
 pub const NEXUS_NET_CLAIM_ALREADY_YOURS: u32 = 1;
@@ -119,6 +121,15 @@ impl NexusNetEvent {
                 ..Self::new(NEXUS_NET_EVENT_REFUSED)
             }
             .with_text(reason),
+            ClientEvent::Response {
+                id,
+                response: Response::Ok,
+            } => Self {
+                request_id: *id,
+                ..Self::new(NEXUS_NET_EVENT_OK)
+            },
+            // Looks are cached by the client, never handed over as events.
+            ClientEvent::Notice(Notice::Look { .. }) => Self::new(0),
             ClientEvent::Notice(Notice::CellClaimed { cell, owner }) => Self {
                 cell: cell.cell,
                 player: *owner,
@@ -317,6 +328,8 @@ impl From<&MoveState> for NexusNetMove {
 pub struct NexusNetRemotePlayer {
     pub player: u64,
     pub state: NexusNetMove,
+    /// Their look hash (0: none yet); read it with nexus_net_look.
+    pub look: u64,
 }
 
 /// Reports the player's movement; call it every frame or so (ADR-010).
@@ -357,10 +370,48 @@ pub unsafe extern "C" fn nexus_net_remote_players(
             out.add(i).write(NexusNetRemotePlayer {
                 player: p.player,
                 state: (&p.state).into(),
+                look: p.look,
             });
         }
     }
     players.len()
+}
+
+/// Encodes a SetLook request carrying `len` bytes of appearance block into
+/// `out`; returns its length, 0 on failure (null, or over MAX_LOOK_BYTES).
+///
+/// # Safety
+/// `block` must hold `len` bytes; `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_set_look(
+    block: *const u8,
+    len: usize,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    if block.is_null() || len > MAX_LOOK_BYTES {
+        return 0;
+    }
+    let request = Request::SetLook(std::slice::from_raw_parts(block, len).to_vec());
+    write_out(&encode(&request), out, cap)
+}
+
+/// Copies the appearance block `hash` names into `out` (up to `cap`
+/// bytes) and returns its length, or 0 if it hasn't arrived.
+///
+/// # Safety
+/// `client` must be a live client (or null); `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_look(
+    client: *const NexusNetClient,
+    hash: u64,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let Some(block) = client.as_ref().and_then(|c| c.client.look(hash)) else {
+        return 0;
+    };
+    write_out(block, out, cap)
 }
 
 /// Exchanges packets (`dt_seconds` since the last call), then copies up to
