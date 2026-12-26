@@ -62,6 +62,19 @@ impl ProgressionStore {
         self.chain.history()
     }
 
+    /// Adds raw XP with no level resolution of its own — the level-table
+    /// lookup and the skill-point award that follows crossing a threshold
+    /// are `nexus_quests::apply_xp_gain`'s job (it owns the level table
+    /// and calls back into [`Self::grant_level`] once it knows the new
+    /// level), not this crate's. Returns the player's new XP total.
+    /// Not logged to the skill-point chain — that chain's replay guarantee
+    /// is scoped to skill points, not XP; see ADR-018.
+    pub fn credit_xp(&mut self, player: PlayerId, amount: u64) -> u64 {
+        let state = self.player_mut(player);
+        state.progression.xp = state.progression.xp.saturating_add(amount);
+        state.progression.xp
+    }
+
     /// A level-up (or a milestone quest's bonus) awarding skill points.
     /// `new_level` must not go backwards — levels are assumed monotonic,
     /// matching "an existing/assumed gameplay system" driving XP per the
@@ -220,6 +233,17 @@ mod tests {
 
     fn store_with(nodes: Vec<SkillNodeDef>) -> ProgressionStore {
         ProgressionStore::new(SkillTreeTable::build(nodes).unwrap())
+    }
+
+    #[test]
+    fn credit_xp_accumulates_and_never_touches_level_or_points() {
+        let mut store = ProgressionStore::new(SkillTreeTable::build(vec![]).unwrap());
+        assert_eq!(store.credit_xp(1, 40), 40);
+        assert_eq!(store.credit_xp(1, 10), 50);
+        let p = store.progression(1);
+        assert_eq!(p.xp, 50);
+        assert_eq!(p.level, 1);
+        assert_eq!(p.skill_points_available(), 0);
     }
 
     #[test]

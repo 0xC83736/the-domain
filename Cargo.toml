@@ -11,6 +11,7 @@ members = [
     "core/nexus_gateway",
     "core/nexus_economy",
     "core/nexus_progression",
+    "core/nexus_quests",
 ]
 
 [workspace.package]
