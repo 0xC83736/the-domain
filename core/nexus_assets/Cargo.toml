@@ -1,6 +1,6 @@
 [package]
 name        = "nexus_assets"
-description = "The Domain — nexus_assets subsystem (Phase 1 stub)"
+description = "The Domain — async asset streaming manager with an LRU byte-capped cache"
 version.workspace    = true
 edition.workspace    = true
 authors.workspace    = true
@@ -11,14 +11,10 @@ repository.workspace = true
 bench = false
 
 [dependencies]
-nexus_ecs    = { path = "../nexus_ecs" }
-glam.workspace       = true
-parking_lot.workspace = true
 tokio.workspace      = true
 tracing.workspace    = true
 thiserror.workspace  = true
-anyhow.workspace     = true
+lru.workspace        = true
 
 [dev-dependencies]
-criterion.workspace  = true
-tokio = { version = "1", features = ["full", "test-util"] }
+tempfile.workspace   = true
