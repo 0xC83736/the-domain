@@ -1,0 +1,26 @@
+[package]
+name        = "nexus_progression"
+description = "The Domain — skill trees, levels and request_unlock_node (ADR-018)"
+version.workspace    = true
+edition.workspace    = true
+authors.workspace    = true
+license.workspace    = true
+repository.workspace = true
+
+[lib]
+bench = false
+
+# nexus_progression is the one chokepoint every skill-point/Shard-gated
+# node unlock goes through (request_unlock_node), mirroring
+# nexus_economy::Ledger::apply exactly. It depends on nexus_economy
+# directly (a node's shard_cost settles through the same Shards ledger,
+# never a parallel balance) but on nothing else sibling — no nexus_net,
+# no nexus_ecs, no nexus_world: this crate has no dependency on world
+# streaming or rendering (skills-progression-system design doc §6/§7), so
+# it stays buildable as its own workstream.
+[dependencies]
+nexus_economy = { path = "../nexus_economy" }
+serde.workspace     = true
+bincode             = { workspace = true, features = ["serde"] }
+sha2.workspace      = true
+thiserror.workspace = true
