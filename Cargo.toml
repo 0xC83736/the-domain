@@ -9,6 +9,7 @@ members = [
     "core/nexus_assets",
     "core/nexus_server",
     "core/nexus_gateway",
+    "core/nexus_economy",
 ]
 
 [workspace.package]
@@ -43,6 +44,8 @@ anyhow       = "1"
 thiserror    = "1"
 # Benchmarking
 criterion    = { version = "0.5", features = ["html_reports"] }
+# Transaction-ledger hashing (nexus_economy, ADR-017)
+sha2         = "0.10"
 
 [profile.release]
 opt-level   = 3
