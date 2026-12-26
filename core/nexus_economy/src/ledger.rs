@@ -49,6 +49,11 @@ pub enum Reason {
     /// the skills design doc — Shards already spent on a currency-gated
     /// node are *not* refunded by a respec, only this cost is debited).
     Respec,
+    /// A `shard_cost` skill-tree node ("hire a trainer") — the skills
+    /// design doc's §1/§5 naming for this sink, kept distinct from
+    /// `Respec` since the two move money in opposite directions on the
+    /// same node.
+    SkillTraining,
     /// A cosmetic-only purchase (a sink).
     CosmeticPurchase,
     /// Anything not covered above; carries a short free-text tag so new
