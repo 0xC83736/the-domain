@@ -1,0 +1,22 @@
+[package]
+name        = "nexus_equipment"
+description = "The Domain — weapon & armor data tables and mod-stat resolution (ADR-021)"
+version.workspace    = true
+edition.workspace    = true
+authors.workspace    = true
+license.workspace    = true
+repository.workspace = true
+
+[lib]
+bench = false
+
+# A leaf, content/mechanism crate: validated WeaponDef/ArmorDef/mod
+# tables plus pure stat-resolution functions. No chokepoint, no hash
+# chain here — there is no mutable per-player state to make
+# server-authoritative yet (no EquipmentComponent store, no
+# itemization/rarity-rolling system; see ADR-021 for what's deferred
+# and why). Depends on nothing but serde/thiserror, same as
+# nexus_economy's own leaf-crate reasoning.
+[dependencies]
+serde.workspace     = true
+thiserror.workspace = true
