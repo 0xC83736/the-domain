@@ -95,8 +95,58 @@ impl QuestStore {
         &self.quests
     }
 
+    /// Lets a caller outside this crate (namely `nexus_combat::resolve_kill`)
+    /// call [`crate::apply_xp_gain`] with the same level table this store
+    /// already resolves quest-reward XP against — one level curve, not a
+    /// second copy per XP source.
+    pub fn level_table(&self) -> &LevelTable {
+        &self.level_table
+    }
+
     pub fn history(&self) -> &[QuestEvent] {
         self.chain.history()
+    }
+
+    /// The kill-resolution join point (combat doc §5) calls this instead
+    /// of `report_objective_progress`: a kill doesn't know which quest or
+    /// objective index it's feeding, only the target's tag(s). Walks the
+    /// player's *active* quests for `KillCount` objectives whose `target`
+    /// matches `target_tag` and increments each one — same progress-ticks
+    /// aren't-chain-logged behavior as `report_objective_progress`, same
+    /// saturating-at-target behavior too. A target tag matching no active
+    /// objective (or no active quests at all) is a quiet no-op, not an
+    /// error — most kills don't feed any quest.
+    pub fn report_kill_progress(&mut self, player: PlayerId, target_tag: &str, delta: u32) {
+        let active_ids: Vec<QuestId> = match self.players.get(&player) {
+            Some(state) => state.active.keys().copied().collect(),
+            None => return,
+        };
+
+        let mut increments: Vec<(QuestId, usize, u32)> = Vec::new();
+        for quest_id in active_ids {
+            if let Some(def) = self.quests.get(quest_id) {
+                for (index, obj) in def.objectives.iter().enumerate() {
+                    if let ObjectiveDef::KillCount { target, .. } = obj {
+                        if target == target_tag {
+                            increments.push((quest_id, index, obj.target_count()));
+                        }
+                    }
+                }
+            }
+        }
+
+        if increments.is_empty() {
+            return;
+        }
+        if let Some(state) = self.players.get_mut(&player) {
+            for (quest_id, index, cap) in increments {
+                if let Some(active) = state.active.get_mut(&quest_id) {
+                    if let Some(slot) = active.progress.get_mut(index) {
+                        *slot = (*slot + delta).min(cap);
+                    }
+                }
+            }
+        }
     }
 
     pub fn is_flag_set(&self, player: PlayerId, flag: QuestId) -> bool {
@@ -423,5 +473,31 @@ mod tests {
             quests.report_objective_progress(1, 1, 0, 1).unwrap_err(),
             QuestError::NotActive(1)
         );
+    }
+
+    #[test]
+    fn report_kill_progress_advances_only_matching_active_kill_count_objectives() {
+        let (mut quests, mut economy, mut progression) = harness(vec![simple_quest(1, &[])]); // simple_quest's objective targets "wolf"
+        quests.request_accept_quest(1, 1, 1, None, 0).unwrap();
+
+        // A kill tagged "boar" matches nothing active — quiet no-op.
+        quests.report_kill_progress(1, "boar", 1);
+        quests
+            .request_turn_in(&mut economy, &mut progression, 1, 1, 0)
+            .unwrap_err();
+
+        // Three "wolf" kills satisfy the objective without ever calling
+        // report_objective_progress by quest/objective index directly.
+        quests.report_kill_progress(1, "wolf", 3);
+        quests
+            .request_turn_in(&mut economy, &mut progression, 1, 1, 0)
+            .unwrap();
+        assert!(quests.is_completed(1, 1));
+    }
+
+    #[test]
+    fn report_kill_progress_for_a_player_with_no_active_quests_is_a_quiet_no_op() {
+        let (mut quests, _e, _p) = harness(vec![simple_quest(1, &[])]);
+        quests.report_kill_progress(42, "wolf", 1); // player 42 never accepted anything
     }
 }

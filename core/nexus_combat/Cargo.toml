@@ -1,0 +1,37 @@
+[package]
+name        = "nexus_combat"
+description = "The Domain — NPC combat resolution, kill resolution and spawn data (ADR-020)"
+version.workspace    = true
+edition.workspace    = true
+authors.workspace    = true
+license.workspace    = true
+repository.workspace = true
+
+[lib]
+bench = false
+
+# The fourth chokepoint crate: resolve_damage_event / resolve_kill.
+# Depends on nexus_world only for ChunkCoord (spawn-point anchoring,
+# combat doc §7/§8 — no voxel/SVO internals needed), on nexus_quests for
+# apply_xp_gain + report_kill_progress, and on nexus_progression directly
+# because ProgressionStore itself appears in this crate's own public
+# chokepoint signatures (nexus_quests doesn't re-export it). Deliberately
+# NOT depending on nexus_net yet: real server-side hit validation against
+# nexus_net's movement-reconciliation data needs a concrete `Realm` impl
+# to call into this crate from, which doesn't exist yet (see ADR-020's
+# "Alternatives considered" — adding the dependency now with nothing to
+# wire it to would be decorative).
+[dependencies]
+nexus_world       = { path = "../nexus_world" }
+nexus_quests      = { path = "../nexus_quests" }
+nexus_progression = { path = "../nexus_progression" }
+serde.workspace     = true
+bincode             = { workspace = true, features = ["serde"] }
+sha2.workspace      = true
+thiserror.workspace = true
+
+# No Shard payout happens in this crate's own chokepoints (only quest
+# turn-in pays Shards); nexus_economy is needed only to build a Ledger
+# in tests that exercise the full combat -> quest -> turn-in path.
+[dev-dependencies]
+nexus_economy = { path = "../nexus_economy" }
