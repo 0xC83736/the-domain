@@ -17,22 +17,35 @@
 //! `nexus_combat` (`ResolveHit`, settling damage, armor mitigation and kill
 //! rewards through `nexus_combat::CombatStore`), `nexus_inventory`
 //! (`MoveItem`, `PickupItem`, `DropItem` through `nexus_inventory::InventoryStore`),
-//! and now `nexus_social`'s party half (`CreateParty`, `InviteToParty`,
-//! `LeaveParty` through `nexus_social::SocialStore`). The guild half of
-//! `nexus_social`, and the rest of `nexus_claims` itself — upkeep, release,
-//! ore yield — are still not wired here; this is still a narrow,
-//! incremental slice, not the whole job.
+//! `nexus_social`'s party half (`CreateParty`, `InviteToParty`,
+//! `LeaveParty` through `nexus_social::SocialStore`), and now
+//! `nexus_claims`'s upkeep and release chokepoints too (`PayClaimUpkeep`,
+//! `ReleaseClaim`). The guild half of `nexus_social`, and ore yield
+//! (`nexus_claims`'s own remaining piece, which is waiting on a
+//! not-yet-built `nexus_worldgen` chokepoint) are still not wired here;
+//! this is still a narrow, incremental slice, not the whole job.
 //! Known limits of what's wired so far, to revisit as the next chokepoint
 //! gets wired in:
 //! - One realm, one `ClaimStore`: `CellId` has no zone field, so two
 //!   zones in the same realm with overlapping cell coordinates would
 //!   collide. Every launch realm currently defines exactly one sandbox
 //!   zone, so this is safe today but not a real invariant.
-//! - Claim ownership is always `GroupRef::Player` here — party/guild
-//!   claims (mining doc §14) need `nexus_social`'s `SocialStore` wired
-//!   in too, which this slice deliberately doesn't do.
-//! - Ore yield, upkeep payment and claim release aren't exposed over the
-//!   network yet, only the initial stake.
+//! - Claim ownership is always `GroupRef::Player` here — a party now
+//!   exists to own one (`nexus_social`'s party half is wired), but
+//!   nothing yet lets `ClaimCell` stake on a party's or guild's behalf
+//!   (mining doc §14) rather than the staking player's own; that's a
+//!   `ClaimCell` reshape this slice deliberately doesn't do.
+//! - Ore yield isn't exposed over the network: it's waiting on a
+//!   not-yet-built `nexus_worldgen` chokepoint to populate
+//!   `ClaimStore`'s deposit map for real (`register_deposit` is a
+//!   stand-in any caller can use, but nothing calls it at realm-gen
+//!   time yet). `PayClaimUpkeep` and `ReleaseClaim` are wired, so
+//!   upkeep and release are no longer part of this gap.
+//! - `PayClaimUpkeep`'s Shard cost ([`CLAIM_UPKEEP_COST_SHARDS`]) and
+//!   extension period ([`CLAIM_UPKEEP_PERIOD_EPOCHS`]) are both flat,
+//!   server-chosen placeholders, same spirit as `CLAIM_STAKE_COST_SHARDS`
+//!   — `nexus_claims` itself doesn't gate who may pay a claim's upkeep
+//!   on being its owner, so any player can.
 //! - `nexus_progression`'s skill tree, `nexus_quests`' quest table and
 //!   `nexus_combat`'s enemy table are all empty by default
 //!   ([`RealmState::new`]): the design docs' actual trees, quests and
@@ -141,6 +154,20 @@ pub const CLAIM_STAKE_COST_SHARDS: u64 = 50;
 /// this constant is read, so changing the definition of an epoch later
 /// only touches this.
 pub const CLAIM_EPOCH_SECONDS: f64 = 24.0 * 60.0 * 60.0;
+
+/// Shards one `PayClaimUpkeep` costs. A placeholder tuning value, same
+/// spirit as [`CLAIM_STAKE_COST_SHARDS`]: a flat "property tax" figure
+/// cheaper than the initial stake, until the economy's faucets are
+/// wired in and can be balanced against it for real.
+pub const CLAIM_UPKEEP_COST_SHARDS: u64 = 10;
+
+/// Epochs one `PayClaimUpkeep` extends a claim's paid-through epoch by,
+/// from whichever is later: now, or the claim's current paid-through
+/// epoch (so paying early never shortens what's already banked). A
+/// placeholder tuning value — the design doc names upkeep as a recurring
+/// sink (§4) without a cadence, so this is picked to comfortably outlast
+/// [`DEFAULT_UPKEEP_GRACE_EPOCHS`], not a doc-confirmed number.
+pub const CLAIM_UPKEEP_PERIOD_EPOCHS: u64 = 30;
 
 /// A sandbox zone as the server sees it: where its claim cells are, and
 /// how to build its terrain.
@@ -1101,6 +1128,65 @@ impl Realm for RealmState {
                         },
                         Vec::new(),
                     ),
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::PayClaimUpkeep(cell) => {
+                let Some(_zone) = self.def.zones.iter().find(|z| z.id == cell.zone) else {
+                    let reason = format!("{} has no sandbox zone {}", self.def.realm, cell.zone);
+                    return (Response::Refused { reason }, Vec::new());
+                };
+                let cell_id = cell_id_of(cell);
+                let now_epoch = self.now_epoch();
+                let extend_to_epoch = now_epoch + CLAIM_UPKEEP_PERIOD_EPOCHS;
+                match self.claims.request_pay_upkeep(
+                    &mut self.economy,
+                    cell_id,
+                    player,
+                    CLAIM_UPKEEP_COST_SHARDS,
+                    extend_to_epoch,
+                ) {
+                    Ok(()) => {
+                        let paid_through_epoch = self
+                            .claims
+                            .claim(cell_id)
+                            .map(|c| c.upkeep_paid_through_epoch)
+                            .unwrap_or(extend_to_epoch);
+                        (Response::UpkeepPaid { paid_through_epoch }, Vec::new())
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::ReleaseClaim(cell) => {
+                let Some(_zone) = self.def.zones.iter().find(|z| z.id == cell.zone) else {
+                    let reason = format!("{} has no sandbox zone {}", self.def.realm, cell.zone);
+                    return (Response::Refused { reason }, Vec::new());
+                };
+                let cell_id = cell_id_of(cell);
+                match self
+                    .claims
+                    .request_release_claim(cell_id, player, &self.social)
+                {
+                    Ok(()) => {
+                        let at = self.chunk_of(cell).unwrap_or_default();
+                        (
+                            Response::Ok,
+                            vec![Outgoing {
+                                to: self.audience(at),
+                                notice: Notice::ClaimReleased { cell: cell.clone() },
+                            }],
+                        )
+                    }
                     Err(e) => (
                         Response::Refused {
                             reason: e.to_string(),
@@ -2441,6 +2527,73 @@ mod tests {
             r.handle(2, &Request::LeaveParty).0,
             Response::Refused {
                 reason: "you're not in a party".into()
+            }
+        );
+    }
+
+    #[test]
+    fn paying_upkeep_extends_an_existing_claim_and_an_unclaimed_cell_is_refused() {
+        let mut r = realm();
+        fund(&mut r, 1, 1);
+        claim(&mut r, 1, cell(2));
+
+        // Anyone may pay a claim's upkeep, not only its owner (see this
+        // module's doc comment — `nexus_claims` itself doesn't gate it).
+        fund(&mut r, 2, 1);
+        let (resp, out) = r.handle(2, &Request::PayClaimUpkeep(cell(2)));
+        let expected = r.now_epoch() + CLAIM_UPKEEP_PERIOD_EPOCHS;
+        assert_eq!(
+            resp,
+            Response::UpkeepPaid {
+                paid_through_epoch: expected
+            }
+        );
+        assert!(out.is_empty(), "upkeep isn't announced to anyone");
+        assert_eq!(
+            r.claims
+                .claim(cell_id_of(&cell(2)))
+                .unwrap()
+                .upkeep_paid_through_epoch,
+            expected
+        );
+
+        // A cell nobody has staked has no upkeep to pay.
+        assert_eq!(
+            r.handle(1, &Request::PayClaimUpkeep(cell(9))).0,
+            Response::Refused {
+                reason: ClaimError::NotClaimed(cell_id_of(&cell(9))).to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn releasing_a_claim_frees_it_and_notifies_nearby_players_but_only_a_member_may() {
+        let mut r = realm();
+        fund(&mut r, 1, 1);
+        claim(&mut r, 1, cell(2));
+        put(&mut r, 1, NEAR);
+        put(&mut r, 2, NEAR);
+
+        // Not a member of the owning player: refused.
+        assert_eq!(
+            r.handle(2, &Request::ReleaseClaim(cell(2))).0,
+            Response::Refused {
+                reason: ClaimError::NotAuthorized(2).to_string()
+            }
+        );
+
+        let (resp, out) = r.handle(1, &Request::ReleaseClaim(cell(2)));
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, vec![1, 2]);
+        assert_eq!(out[0].notice, Notice::ClaimReleased { cell: cell(2) });
+        assert!(r.claims.claim(cell_id_of(&cell(2))).is_none());
+
+        // Already released: a second release finds nothing to release.
+        assert_eq!(
+            r.handle(1, &Request::ReleaseClaim(cell(2))).0,
+            Response::Refused {
+                reason: ClaimError::NotClaimed(cell_id_of(&cell(2))).to_string()
             }
         );
     }

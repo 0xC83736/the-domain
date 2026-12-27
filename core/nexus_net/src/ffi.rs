@@ -82,6 +82,12 @@ pub const NEXUS_NET_EVENT_PARTY_JOINED: u32 = 19;
 /// sent if the party disbanded): `player` the party id, not a player
 /// id; `code` the player who left.
 pub const NEXUS_NET_EVENT_PARTY_LEFT: u32 = 20;
+/// A response to PayClaimUpkeep: `value` carries the claim's new
+/// paid-through epoch (as a float — epochs fit comfortably).
+pub const NEXUS_NET_EVENT_UPKEEP_PAID: u32 = 21;
+/// A claim was voluntarily released, sent to everyone near enough to
+/// have seen it claimed: `text` the zone, `cell` the cell.
+pub const NEXUS_NET_EVENT_CLAIM_RELEASED: u32 = 22;
 
 pub const NEXUS_NET_CLAIM_GRANTED: u32 = 0;
 pub const NEXUS_NET_CLAIM_ALREADY_YOURS: u32 = 1;
@@ -111,7 +117,8 @@ pub struct NexusNetEvent {
     /// landed.
     pub pos: [f32; 3],
     /// TERRAIN_EDITED: the edit's radius. QUEST_TURNED_IN: the XP
-    /// awarded. HIT_RESOLVED: the damage dealt.
+    /// awarded. HIT_RESOLVED: the damage dealt. UPKEEP_PAID: the
+    /// claim's new paid-through epoch.
     pub value: f32,
     /// CORRECTED: the character's velocity (cm/s); code is 1 if it is in
     /// the air. HIT_RESOLVED: `[0]` the target's remaining health.
@@ -126,8 +133,9 @@ pub struct NexusNetEvent {
     /// player id (see `code` for the player, on the latter two).
     pub player: u64,
     /// UTF-8, NUL-terminated (cut short if needed). CONNECTED: the realm.
-    /// DISCONNECTED and REFUSED: the reason. CELL_CLAIMED: the zone.
-    /// HIT_RESOLVED (lethal only): the loot table id.
+    /// DISCONNECTED and REFUSED: the reason. CELL_CLAIMED and
+    /// CLAIM_RELEASED: the zone. HIT_RESOLVED (lethal only): the loot
+    /// table id.
     pub text: [u8; NEXUS_NET_TEXT_BYTES],
 }
 
@@ -354,6 +362,19 @@ impl NexusNetEvent {
                 cell: [*player as i32, 0, 0],
                 ..Self::new(NEXUS_NET_EVENT_PARTY_LEFT)
             },
+            ClientEvent::Response {
+                id,
+                response: Response::UpkeepPaid { paid_through_epoch },
+            } => Self {
+                request_id: *id,
+                value: *paid_through_epoch as f32,
+                ..Self::new(NEXUS_NET_EVENT_UPKEEP_PAID)
+            },
+            ClientEvent::Notice(Notice::ClaimReleased { cell }) => Self {
+                cell: cell.cell,
+                ..Self::new(NEXUS_NET_EVENT_CLAIM_RELEASED)
+            }
+            .with_text(&cell.zone),
             ClientEvent::Corrected { pos, vel, airborne } => Self {
                 pos: *pos,
                 vel: *vel,
@@ -868,6 +889,65 @@ pub unsafe extern "C" fn nexus_net_encode_leave_party(out: *mut u8, cap: usize) 
     write_out(&encode(&Request::LeaveParty), out, cap)
 }
 
+/// Encodes a PayClaimUpkeep request for [`nexus_net_send_request`]:
+/// extends cell `(x, y, z)` in `zone`'s paid-through epoch, at a
+/// server-chosen cost and period. The server answers with an
+/// UPKEEP_PAID event, or REFUSED. Returns its length, or 0 if `zone` is
+/// bad or `out` is too small.
+///
+/// # Safety
+/// `zone` must be a NUL-terminated string; `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_pay_claim_upkeep(
+    zone: *const c_char,
+    x: i32,
+    y: i32,
+    z: i32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let Some(zone) = str_arg(zone) else {
+        return 0;
+    };
+    write_out(
+        &encode(&Request::PayClaimUpkeep(CellRef {
+            zone: zone.to_owned(),
+            cell: [x, y, z],
+        })),
+        out,
+        cap,
+    )
+}
+
+/// Encodes a ReleaseClaim request for [`nexus_net_send_request`]:
+/// voluntarily gives up cell `(x, y, z)` in `zone`. The server answers
+/// with a plain OK event, or REFUSED. Returns its length, or 0 if
+/// `zone` is bad or `out` is too small.
+///
+/// # Safety
+/// `zone` must be a NUL-terminated string; `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_release_claim(
+    zone: *const c_char,
+    x: i32,
+    y: i32,
+    z: i32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let Some(zone) = str_arg(zone) else {
+        return 0;
+    };
+    write_out(
+        &encode(&Request::ReleaseClaim(CellRef {
+            zone: zone.to_owned(),
+            cell: [x, y, z],
+        })),
+        out,
+        cap,
+    )
+}
+
 /// Records one frame of the player's input after the game moved their
 /// character with it: the requested direction in world XY (length up to
 /// 1), the frame's length in seconds, and whether jump was pressed
@@ -1202,6 +1282,72 @@ mod tests {
         assert_eq!(left.kind, NEXUS_NET_EVENT_PARTY_LEFT);
         assert_eq!(left.player, 7);
         assert_eq!(left.cell[0], 2);
+    }
+
+    #[test]
+    fn claim_upkeep_and_release_requests_encode_and_bad_zones_are_refused() {
+        let mut out = [0u8; 256];
+        let zone = c"Regolith.DigSite";
+
+        let n = unsafe {
+            nexus_net_encode_pay_claim_upkeep(zone.as_ptr(), 1, 2, 3, out.as_mut_ptr(), out.len())
+        };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::PayClaimUpkeep(CellRef {
+                zone: "Regolith.DigSite".into(),
+                cell: [1, 2, 3],
+            }))
+        );
+        let n = unsafe {
+            nexus_net_encode_pay_claim_upkeep(
+                std::ptr::null(),
+                1,
+                2,
+                3,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert_eq!(n, 0);
+
+        let n = unsafe {
+            nexus_net_encode_release_claim(zone.as_ptr(), 1, 2, 3, out.as_mut_ptr(), out.len())
+        };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::ReleaseClaim(CellRef {
+                zone: "Regolith.DigSite".into(),
+                cell: [1, 2, 3],
+            }))
+        );
+        let n = unsafe {
+            nexus_net_encode_release_claim(std::ptr::null(), 1, 2, 3, out.as_mut_ptr(), out.len())
+        };
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn upkeep_paid_response_and_claim_released_notice_carry_their_fields() {
+        let paid = NexusNetEvent::from_single(&ClientEvent::Response {
+            id: 15,
+            response: Response::UpkeepPaid {
+                paid_through_epoch: 14,
+            },
+        });
+        assert_eq!(paid.kind, NEXUS_NET_EVENT_UPKEEP_PAID);
+        assert_eq!(paid.value, 14.0);
+
+        let released = NexusNetEvent::from_single(&ClientEvent::Notice(Notice::ClaimReleased {
+            cell: CellRef {
+                zone: "Regolith.DigSite".into(),
+                cell: [1, 2, 3],
+            },
+        }));
+        assert_eq!(released.kind, NEXUS_NET_EVENT_CLAIM_RELEASED);
+        assert_eq!(released.cell, [1, 2, 3]);
     }
 
     #[test]
