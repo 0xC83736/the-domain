@@ -51,6 +51,15 @@ pub const NEXUS_NET_EVENT_BALANCE: u32 = 10;
 /// the Shards awarded (0 if the quest paid none), `code` the levels
 /// gained.
 pub const NEXUS_NET_EVENT_QUEST_TURNED_IN: u32 = 11;
+/// A response to ResolveHit: `value` the damage dealt, `vel[0]` the
+/// target's remaining health, `code` 1 if this hit was lethal (0
+/// otherwise). Only meaningful when `code` is 1: `cell[0]` the enemy id,
+/// `pos[0]` the XP awarded, `pos[1]` the levels gained, `text` the loot
+/// table id.
+pub const NEXUS_NET_EVENT_HIT_RESOLVED: u32 = 12;
+/// A notice that an NPC instance died (seen by anyone near it): `player`
+/// the instance id, `code` the enemy id.
+pub const NEXUS_NET_EVENT_NPC_KILLED: u32 = 13;
 
 pub const NEXUS_NET_CLAIM_GRANTED: u32 = 0;
 pub const NEXUS_NET_CLAIM_ALREADY_YOURS: u32 = 1;
@@ -66,23 +75,29 @@ pub struct NexusNetEvent {
     /// The request this answers (CLAIM_RESULT, REFUSED).
     pub request_id: u32,
     /// CLAIM_RESULT: a NEXUS_NET_CLAIM_* value. QUEST_TURNED_IN: levels
-    /// gained (0 if none).
+    /// gained (0 if none). HIT_RESOLVED: 1 if the hit was lethal, else 0.
     pub code: u32,
+    /// CELL_CLAIMED: the cell. HIT_RESOLVED (lethal only): `[0]` the
+    /// enemy id. NPC_KILLED: `[0]` the enemy id.
     pub cell: [i32; 3],
     /// CORRECTED: where the character should be (world cm). TERRAIN_EDITED:
-    /// the edit's centre.
+    /// the edit's centre. HIT_RESOLVED (lethal only): `[0]` the XP
+    /// awarded, `[1]` the levels gained.
     pub pos: [f32; 3],
-    /// TERRAIN_EDITED: the edit's radius. QUEST_TURNED_IN: the XP awarded.
+    /// TERRAIN_EDITED: the edit's radius. QUEST_TURNED_IN: the XP
+    /// awarded. HIT_RESOLVED: the damage dealt.
     pub value: f32,
     /// CORRECTED: the character's velocity (cm/s); code is 1 if it is in
-    /// the air.
+    /// the air. HIT_RESOLVED: `[0]` the target's remaining health.
     pub vel: [f32; 3],
     /// CONNECTED: this player. CLAIM_RESULT and CELL_CLAIMED: the cell's
     /// owner. BALANCE: the Shard amount, not a player id. QUEST_TURNED_IN:
-    /// the Shards awarded (0 if none), not a player id.
+    /// the Shards awarded (0 if none), not a player id. NPC_KILLED: the
+    /// NPC instance id, not a player id.
     pub player: u64,
     /// UTF-8, NUL-terminated (cut short if needed). CONNECTED: the realm.
     /// DISCONNECTED and REFUSED: the reason. CELL_CLAIMED: the zone.
+    /// HIT_RESOLVED (lethal only): the loot table id.
     pub text: [u8; NEXUS_NET_TEXT_BYTES],
 }
 
@@ -223,6 +238,37 @@ impl NexusNetEvent {
                 ..Self::new(NEXUS_NET_EVENT_CELL_CLAIMED)
             }
             .with_text(&cell.zone),
+            ClientEvent::Response {
+                id,
+                response:
+                    Response::HitResolved {
+                        damage_dealt,
+                        target_health_remaining,
+                        kill,
+                    },
+            } => {
+                let base = Self {
+                    request_id: *id,
+                    value: *damage_dealt,
+                    vel: [*target_health_remaining, 0.0, 0.0],
+                    code: u32::from(kill.is_some()),
+                    ..Self::new(NEXUS_NET_EVENT_HIT_RESOLVED)
+                };
+                match kill {
+                    Some(k) => Self {
+                        cell: [k.enemy_id as i32, 0, 0],
+                        pos: [k.xp_awarded as f32, k.levels_gained as f32, 0.0],
+                        ..base
+                    }
+                    .with_text(&k.loot_table_id),
+                    None => base,
+                }
+            }
+            ClientEvent::Notice(Notice::NpcKilled { instance, enemy_id }) => Self {
+                player: *instance,
+                code: *enemy_id,
+                ..Self::new(NEXUS_NET_EVENT_NPC_KILLED)
+            },
             ClientEvent::Corrected { pos, vel, airborne } => Self {
                 pos: *pos,
                 vel: *vel,
@@ -586,6 +632,65 @@ pub unsafe extern "C" fn nexus_net_encode_turn_in_quest(
     write_out(&encode(&Request::TurnInQuest(quest_id)), out, cap)
 }
 
+/// `damage_type` as a NEXUS_NET_DAMAGE_* value, for
+/// [`nexus_net_encode_resolve_hit`].
+pub const NEXUS_NET_DAMAGE_SLASH: u32 = 0;
+pub const NEXUS_NET_DAMAGE_PIERCE: u32 = 1;
+pub const NEXUS_NET_DAMAGE_BLUNT: u32 = 2;
+pub const NEXUS_NET_DAMAGE_FIRE: u32 = 3;
+pub const NEXUS_NET_DAMAGE_FROST: u32 = 4;
+pub const NEXUS_NET_DAMAGE_SHOCK: u32 = 5;
+pub const NEXUS_NET_DAMAGE_ARCANE: u32 = 6;
+pub const NEXUS_NET_DAMAGE_RADIATION: u32 = 7;
+pub const NEXUS_NET_DAMAGE_TRUE: u32 = 8;
+
+fn damage_type_from_u32(code: u32) -> Option<DamageType> {
+    Some(match code {
+        NEXUS_NET_DAMAGE_SLASH => DamageType::Slash,
+        NEXUS_NET_DAMAGE_PIERCE => DamageType::Pierce,
+        NEXUS_NET_DAMAGE_BLUNT => DamageType::Blunt,
+        NEXUS_NET_DAMAGE_FIRE => DamageType::Fire,
+        NEXUS_NET_DAMAGE_FROST => DamageType::Frost,
+        NEXUS_NET_DAMAGE_SHOCK => DamageType::Shock,
+        NEXUS_NET_DAMAGE_ARCANE => DamageType::Arcane,
+        NEXUS_NET_DAMAGE_RADIATION => DamageType::Radiation,
+        NEXUS_NET_DAMAGE_TRUE => DamageType::True,
+        _ => return None,
+    })
+}
+
+/// Encodes a ResolveHit request for [`nexus_net_send_request`]: hits NPC
+/// instance `target` for `damage` within `range_cm`, of `damage_type` (a
+/// NEXUS_NET_DAMAGE_* value). The server answers with a HIT_RESOLVED
+/// event. Returns its length, or 0 if `damage_type` is unrecognized or
+/// `out` is too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_resolve_hit(
+    target: u64,
+    damage: f32,
+    range_cm: f32,
+    damage_type: u32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let Some(damage_type) = damage_type_from_u32(damage_type) else {
+        return 0;
+    };
+    write_out(
+        &encode(&Request::ResolveHit {
+            target,
+            damage,
+            range_cm,
+            damage_type,
+        }),
+        out,
+        cap,
+    )
+}
+
 /// Records one frame of the player's input after the game moved their
 /// character with it: the requested direction in world XY (length up to
 /// 1), the frame's length in seconds, and whether jump was pressed
@@ -773,6 +878,78 @@ mod tests {
         let n = unsafe { nexus_net_encode_turn_in_quest(7, out.as_mut_ptr(), out.len()) };
         assert!(n > 0);
         assert_eq!(decode::<Request>(&out[..n]), Some(Request::TurnInQuest(7)));
+    }
+
+    #[test]
+    fn resolve_hit_encodes_and_bad_damage_types_are_refused() {
+        let mut out = [0u8; 32];
+        let n = unsafe {
+            nexus_net_encode_resolve_hit(
+                42,
+                20.0,
+                500.0,
+                NEXUS_NET_DAMAGE_SLASH,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::ResolveHit {
+                target: 42,
+                damage: 20.0,
+                range_cm: 500.0,
+                damage_type: DamageType::Slash,
+            })
+        );
+
+        let n = unsafe {
+            nexus_net_encode_resolve_hit(42, 20.0, 500.0, 999, out.as_mut_ptr(), out.len())
+        };
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn hit_resolved_response_carries_kill_details_only_when_lethal() {
+        let non_lethal = NexusNetEvent::from_single(&ClientEvent::Response {
+            id: 10,
+            response: Response::HitResolved {
+                damage_dealt: 10.0,
+                target_health_remaining: 40.0,
+                kill: None,
+            },
+        });
+        assert_eq!(non_lethal.kind, NEXUS_NET_EVENT_HIT_RESOLVED);
+        assert_eq!(non_lethal.value, 10.0);
+        assert_eq!(non_lethal.vel[0], 40.0);
+        assert_eq!(non_lethal.code, 0);
+
+        let lethal = NexusNetEvent::from_single(&ClientEvent::Response {
+            id: 11,
+            response: Response::HitResolved {
+                damage_dealt: 50.0,
+                target_health_remaining: 0.0,
+                kill: Some(KillOutcome {
+                    enemy_id: 1,
+                    xp_awarded: 25,
+                    levels_gained: 0,
+                    loot_table_id: "wolf_common".to_string(),
+                }),
+            },
+        });
+        assert_eq!(lethal.code, 1);
+        assert_eq!(lethal.cell[0], 1);
+        assert_eq!(lethal.pos[0], 25.0);
+        assert_eq!(text(&lethal), "wolf_common");
+
+        let notice = NexusNetEvent::from_single(&ClientEvent::Notice(Notice::NpcKilled {
+            instance: 42,
+            enemy_id: 1,
+        }));
+        assert_eq!(notice.kind, NEXUS_NET_EVENT_NPC_KILLED);
+        assert_eq!(notice.player, 42);
+        assert_eq!(notice.code, 1);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 7;
+pub const PROTOCOL_VERSION: u64 = 8;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -32,6 +32,33 @@ pub type NodeId = u32;
 /// A quest id (`nexus_quests::QuestId`), likewise kept local rather than
 /// pulling that crate into the wire layer.
 pub type QuestId = u32;
+
+/// An NPC table entry's id (`nexus_combat::EnemyId`), likewise kept local.
+pub type EnemyId = u32;
+
+/// One spawned NPC's id (`nexus_combat::NpcInstanceId`), likewise kept
+/// local.
+pub type NpcInstanceId = u64;
+
+/// A hit's damage type (`nexus_equipment::DamageType`, as seen through
+/// `nexus_combat`), mirrored here rather than depending on either crate
+/// from the wire layer — a plain enum, not a newtype, because resist
+/// lookup needs to match on which kind of damage this is, not just carry
+/// an opaque id.
+#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DamageType {
+    Slash,
+    Pierce,
+    Blunt,
+    Fire,
+    Frost,
+    Shock,
+    Arcane,
+    Radiation,
+    /// Ignores armor entirely — resolves to zero resist whatever the
+    /// target wears.
+    True,
+}
 
 /// Chosen by the client, unique per connection; echoed in the response.
 pub type RequestId = u32;
@@ -81,6 +108,31 @@ pub enum Request {
     /// ([`Response::QuestTurnedIn`]). Refused if the quest isn't active
     /// for this player or its objectives aren't finished yet.
     TurnInQuest(QuestId),
+    /// Resolves a hit against a spawned NPC instance (`nexus_combat`,
+    /// ADR-020): mitigates `damage` through the target's armor, subtracts
+    /// health, and — if lethal — settles the kill's XP and quest
+    /// progress, answered as [`Response::HitResolved`]. The attacker's
+    /// position is the server's own last-accepted position for this
+    /// player, never anything carried in this request — same reasoning
+    /// [`Request::EditTerrain`] reads the player's position from the
+    /// realm rather than trusting a client-supplied one — and the
+    /// target's position likewise comes from the server's own NPC
+    /// instance, not this request.
+    ///
+    /// `damage`/`range_cm`/`damage_type` describe the weapon's hit,
+    /// taken from the client as-is: there is no `EquipmentComponent`
+    /// store yet (`nexus_equipment`, ADR-021) for the server to resolve
+    /// a player's actually-equipped weapon stats itself, so this is a
+    /// trust-the-client placeholder, same as `HitContext`'s own doc
+    /// comment already flags for hit validation in general. Replacing it
+    /// with the server's own resolved weapon stats is a data-source swap
+    /// once that store exists, not a reshape of this request.
+    ResolveHit {
+        target: NpcInstanceId,
+        damage: f32,
+        range_cm: f32,
+        damage_type: DamageType,
+    },
 }
 
 /// One sphere edit to a sandbox zone, named by its persistence id
@@ -139,6 +191,25 @@ pub enum Response {
         shards: Option<u64>,
         levels_gained: u32,
     },
+    /// Answers ResolveHit: the damage actually dealt (after armor
+    /// mitigation) and the target's remaining health, plus what the kill
+    /// paid out if this hit was lethal.
+    HitResolved {
+        damage_dealt: f32,
+        target_health_remaining: f32,
+        kill: Option<KillOutcome>,
+    },
+}
+
+/// What a lethal [`Request::ResolveHit`] paid out — mirrors
+/// `nexus_combat::KillReceipt` without its `target` field (the request
+/// already named the target, so the response doesn't repeat it).
+#[derive(Encode, Decode, Clone, Debug, PartialEq)]
+pub struct KillOutcome {
+    pub enemy_id: EnemyId,
+    pub xp_awarded: u64,
+    pub levels_gained: u32,
+    pub loot_table_id: String,
 }
 
 #[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +248,15 @@ pub enum Notice {
         zone: String,
         from: u32,
         edits: Vec<ZoneEdit>,
+    },
+    /// An NPC instance died, sent to everyone near enough to have seen
+    /// it (same audience reasoning as [`Notice::CellClaimed`]) — a
+    /// non-lethal hit isn't broadcast: NPC health isn't synced to
+    /// observers yet (no snapshot entry for NPCs), only a kill's final
+    /// despawn.
+    NpcKilled {
+        instance: NpcInstanceId,
+        enemy_id: EnemyId,
     },
 }
 
@@ -441,6 +521,41 @@ mod tests {
             },
         };
         assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+    }
+
+    #[test]
+    fn resolve_hit_requests_and_responses_round_trip() {
+        let m = ClientMessage::Request {
+            id: 8,
+            request: Request::ResolveHit {
+                target: 42,
+                damage: 20.0,
+                range_cm: 500.0,
+                damage_type: DamageType::Slash,
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let r = ServerMessage::Response {
+            id: 8,
+            response: Response::HitResolved {
+                damage_dealt: 10.0,
+                target_health_remaining: 0.0,
+                kill: Some(KillOutcome {
+                    enemy_id: 1,
+                    xp_awarded: 25,
+                    levels_gained: 0,
+                    loot_table_id: "wolf_common".to_string(),
+                }),
+            },
+        };
+        assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+
+        let n = ServerMessage::Notice(Notice::NpcKilled {
+            instance: 42,
+            enemy_id: 1,
+        });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
     }
 
     #[test]
