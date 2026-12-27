@@ -6,6 +6,7 @@
 use crate::def::{DamageType, EnemyTable};
 use crate::ledger::{CombatChain, CombatEvent};
 use crate::{EnemyId, NpcInstanceId};
+use nexus_equipment::ArmorStatBlock;
 use nexus_progression::ProgressionStore;
 use nexus_quests::{apply_xp_gain, QuestStore};
 use nexus_world::grid::ChunkCoord;
@@ -38,16 +39,33 @@ pub struct HitContext {
 }
 
 /// Groups the one weapon-derived input `resolve_damage_event` needs
-/// (damage, range, damage type) into one value — a thin stand-in for
-/// passing the real `weapon-system.md` `WeaponStatBlock` once it exists
-/// as a crate, and incidentally what keeps the chokepoint's own argument
-/// count down to one value per *kind* of input (attacker/target
-/// identity, the weapon, the hit geometry) rather than one per field.
+/// (damage, range, damage type) into one value — not the whole real
+/// `nexus_equipment::WeaponStatBlock` (ADR-022), because hit resolution
+/// only ever reads three of its fields; the rest (`attack_speed`,
+/// `stamina_or_resource_cost`, `stability`, `handling`) belong to a
+/// client-feel/cast-economy layer this chokepoint has no business
+/// touching. [`WeaponHit::from_stats`] builds one from a real resolved
+/// `WeaponStatBlock`, so a caller holding one never has to pick the
+/// three fields apart by hand.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WeaponHit {
     pub damage: f32,
     pub range_cm: f32,
     pub damage_type: DamageType,
+}
+
+impl WeaponHit {
+    /// Projects a resolved `nexus_equipment::WeaponStatBlock` (the output
+    /// of `nexus_equipment::resolve_weapon_stats`) down to the three
+    /// fields this chokepoint needs. `range` is assumed to already be in
+    /// world-cm, matching `range_cm`'s own units.
+    pub fn from_stats(stats: &nexus_equipment::WeaponStatBlock) -> Self {
+        Self {
+            damage: stats.damage,
+            range_cm: stats.range,
+            damage_type: stats.damage_type,
+        }
+    }
 }
 
 fn validate_hit(hit: &HitContext, weapon_range_cm: f32) -> bool {
@@ -58,6 +76,26 @@ fn validate_hit(hit: &HitContext, weapon_range_cm: f32) -> bool {
     ];
     let dist_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
     dist_sq <= weapon_range_cm * weapon_range_cm
+}
+
+/// The one place a `DamageType` is mapped onto its matching
+/// `ArmorStatBlock` resist field (ADR-022). `True` damage — a concept
+/// several game systems want for "ignores armor" effects, not named in
+/// either design doc but a common enough convention to carry here —
+/// always resolves to zero resist; everything else reads the named
+/// physical or elemental field it shares a name with.
+pub(crate) fn resist_for(armor: &ArmorStatBlock, damage_type: DamageType) -> f32 {
+    match damage_type {
+        DamageType::Slash => armor.physical_resist_slash,
+        DamageType::Pierce => armor.physical_resist_pierce,
+        DamageType::Blunt => armor.physical_resist_blunt,
+        DamageType::Fire => armor.elemental_resist_fire,
+        DamageType::Frost => armor.elemental_resist_frost,
+        DamageType::Shock => armor.elemental_resist_shock,
+        DamageType::Arcane => armor.elemental_resist_arcane,
+        DamageType::Radiation => armor.elemental_resist_radiation,
+        DamageType::True => 0.0,
+    }
 }
 
 /// One live, spawned NPC. `instance_id` is distinct from `enemy_id` (the
@@ -158,16 +196,16 @@ impl CombatStore {
                 enemy_id,
                 chunk,
                 pos,
-                health: def.stat_block.max_health,
+                health: def.max_health,
             },
         );
         Ok(instance_id)
     }
 
     /// Chokepoint 1 (design doc §4): validates the hit, mitigates
-    /// damage through the target's `EnemyStatBlock`, subtracts health,
-    /// and — if this hit was lethal — immediately calls through to
-    /// [`Self::resolve_kill`] as one atomic step, same as the design
+    /// damage through the target's `ArmorStatBlock` (ADR-022), subtracts
+    /// health, and — if this hit was lethal — immediately calls through
+    /// to [`Self::resolve_kill`] as one atomic step, same as the design
     /// doc specifies.
     pub fn resolve_damage_event(
         &mut self,
@@ -193,17 +231,8 @@ impl CombatStore {
                 .clone()
         };
 
-        let resist = def
-            .stat_block
-            .resistances
-            .iter()
-            .find(|(t, _)| *t == weapon.damage_type)
-            .map(|(_, r)| *r)
-            .unwrap_or(0.0);
-        let mitigated = (weapon.damage
-            * (1.0 - def.stat_block.mitigation.clamp(0.0, 1.0))
-            * (1.0 - resist.clamp(0.0, 1.0)))
-        .max(0.0);
+        let resist = resist_for(&def.armor, weapon.damage_type);
+        let mitigated = (weapon.damage * (1.0 - resist.clamp(0.0, 1.0))).max(0.0);
 
         let new_health = {
             let instance = self
@@ -284,23 +313,42 @@ impl CombatStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::def::{BehaviorTier, EnemyArchetype, EnemyDef, EnemyStatBlock};
+    use crate::def::{BehaviorTier, EnemyArchetype, EnemyDef};
     use nexus_economy::Ledger;
+    use nexus_equipment::ArmorStatBlock;
     use nexus_progression::SkillTreeTable;
     use nexus_quests::{
         LevelTable, ObjectiveDef, QuestDef, QuestGiverRef, QuestTable, RepeatRule, RewardBundle,
     };
 
-    fn wolf(id: EnemyId, mitigation: f32, resistances: Vec<(DamageType, f32)>) -> EnemyDef {
+    fn unarmored() -> ArmorStatBlock {
+        ArmorStatBlock {
+            physical_resist_slash: 0.0,
+            physical_resist_pierce: 0.0,
+            physical_resist_blunt: 0.0,
+            elemental_resist_fire: 0.0,
+            elemental_resist_frost: 0.0,
+            elemental_resist_shock: 0.0,
+            elemental_resist_arcane: 0.0,
+            elemental_resist_radiation: 0.0,
+            env_protection_cold: 0.0,
+            env_protection_heat: 0.0,
+            env_protection_vacuum: 0.0,
+            env_protection_toxin: 0.0,
+            env_protection_radiation: 0.0,
+            encumbrance: 0.0,
+            mobility_mult: 1.0,
+            stealth_mult: 1.0,
+        }
+    }
+
+    fn wolf(id: EnemyId, armor: ArmorStatBlock) -> EnemyDef {
         EnemyDef {
             enemy_id: id,
             archetype: EnemyArchetype::Grunt,
             tier: 1,
-            stat_block: EnemyStatBlock {
-                max_health: 50.0,
-                mitigation,
-                resistances,
-            },
+            max_health: 50.0,
+            armor,
             behavior: BehaviorTier::Aggro,
             aggro_range_cm: 1500.0,
             flees_below_health: None,
@@ -330,7 +378,13 @@ mod tests {
 
     #[test]
     fn a_hit_within_range_mitigates_damage_by_the_target_s_block() {
-        let (mut combat, mut quests, _economy, mut progression) = harness(wolf(1, 0.5, vec![]));
+        let (mut combat, mut quests, _economy, mut progression) = harness(wolf(
+            1,
+            ArmorStatBlock {
+                physical_resist_slash: 0.5,
+                ..unarmored()
+            },
+        ));
         let npc = combat
             .spawn_npc(1, ChunkCoord::default(), [100.0, 0.0, 0.0])
             .unwrap();
@@ -344,7 +398,7 @@ mod tests {
                 WeaponHit {
                     damage: 20.0,
                     range_cm: 500.0,
-                    damage_type: DamageType::Physical,
+                    damage_type: DamageType::Slash,
                 },
                 adjacent_hit(),
             )
@@ -357,7 +411,7 @@ mod tests {
 
     #[test]
     fn a_hit_out_of_range_is_refused_and_deals_no_damage() {
-        let (mut combat, mut quests, _economy, mut progression) = harness(wolf(1, 0.0, vec![]));
+        let (mut combat, mut quests, _economy, mut progression) = harness(wolf(1, unarmored()));
         let npc = combat
             .spawn_npc(1, ChunkCoord::default(), [100.0, 0.0, 0.0])
             .unwrap();
@@ -371,7 +425,7 @@ mod tests {
                 WeaponHit {
                     damage: 20.0,
                     range_cm: 50.0, // shorter than the 100cm gap
-                    damage_type: DamageType::Physical,
+                    damage_type: DamageType::Slash,
                 },
                 adjacent_hit(),
             )
@@ -384,8 +438,10 @@ mod tests {
     fn a_matching_elemental_resistance_further_reduces_damage() {
         let (mut combat, mut quests, _economy, mut progression) = harness(wolf(
             1,
-            0.0,
-            vec![(DamageType::Elemental("fire".to_string()), 0.25)],
+            ArmorStatBlock {
+                elemental_resist_fire: 0.25,
+                ..unarmored()
+            },
         ));
         let npc = combat
             .spawn_npc(1, ChunkCoord::default(), [100.0, 0.0, 0.0])
@@ -400,7 +456,7 @@ mod tests {
                 WeaponHit {
                     damage: 40.0,
                     range_cm: 500.0,
-                    damage_type: DamageType::Elemental("fire".to_string()),
+                    damage_type: DamageType::Fire,
                 },
                 adjacent_hit(),
             )
@@ -410,7 +466,7 @@ mod tests {
 
     #[test]
     fn a_lethal_hit_kills_awards_xp_and_despawns_the_instance() {
-        let (mut combat, mut quests, _economy, mut progression) = harness(wolf(1, 0.0, vec![]));
+        let (mut combat, mut quests, _economy, mut progression) = harness(wolf(1, unarmored()));
         let npc = combat
             .spawn_npc(1, ChunkCoord::default(), [100.0, 0.0, 0.0])
             .unwrap();
@@ -424,7 +480,7 @@ mod tests {
                 WeaponHit {
                     damage: 999.0,
                     range_cm: 500.0,
-                    damage_type: DamageType::Physical,
+                    damage_type: DamageType::Slash,
                 },
                 adjacent_hit(),
             )
@@ -464,7 +520,7 @@ mod tests {
         }])
         .unwrap();
 
-        let mut combat = CombatStore::new(EnemyTable::build(vec![wolf(1, 0.0, vec![])]).unwrap());
+        let mut combat = CombatStore::new(EnemyTable::build(vec![wolf(1, unarmored())]).unwrap());
         let mut quests = QuestStore::new(quest_table, LevelTable::new(1).with_threshold(1_000_000));
         let mut economy = Ledger::new();
         let mut progression = ProgressionStore::new(SkillTreeTable::build(vec![]).unwrap());
@@ -482,7 +538,7 @@ mod tests {
                 WeaponHit {
                     damage: 999.0,
                     range_cm: 500.0,
-                    damage_type: DamageType::Physical,
+                    damage_type: DamageType::Slash,
                 },
                 adjacent_hit(),
             )
@@ -496,7 +552,7 @@ mod tests {
 
     #[test]
     fn resolving_damage_against_an_unknown_instance_is_refused() {
-        let (mut combat, mut quests, _economy, mut progression) = harness(wolf(1, 0.0, vec![]));
+        let (mut combat, mut quests, _economy, mut progression) = harness(wolf(1, unarmored()));
         let err = combat
             .resolve_damage_event(
                 &mut quests,
@@ -506,11 +562,78 @@ mod tests {
                 WeaponHit {
                     damage: 10.0,
                     range_cm: 500.0,
-                    damage_type: DamageType::Physical,
+                    damage_type: DamageType::Slash,
                 },
                 adjacent_hit(),
             )
             .unwrap_err();
         assert_eq!(err, CombatError::NpcNotFound(999));
+    }
+
+    #[test]
+    fn weapon_hit_from_stats_projects_only_the_three_fields_it_needs() {
+        let stats = nexus_equipment::WeaponStatBlock {
+            damage: 12.0,
+            damage_type: DamageType::Pierce,
+            attack_speed: 1.8,
+            range: 4500.0,
+            stamina_or_resource_cost: 0.0,
+            stability: 0.7,
+            handling: 0.65,
+        };
+        let hit = WeaponHit::from_stats(&stats);
+        assert_eq!(
+            hit,
+            WeaponHit {
+                damage: 12.0,
+                range_cm: 4500.0,
+                damage_type: DamageType::Pierce,
+            }
+        );
+    }
+
+    #[test]
+    fn a_weapon_hit_built_from_resolved_equipment_stats_resolves_damage_end_to_end() {
+        let (mut combat, mut quests, _economy, mut progression) = harness(wolf(
+            1,
+            ArmorStatBlock {
+                physical_resist_pierce: 0.2,
+                ..unarmored()
+            },
+        ));
+        let npc = combat
+            .spawn_npc(1, ChunkCoord::default(), [100.0, 0.0, 0.0])
+            .unwrap();
+
+        let rifle = nexus_equipment::WeaponDef {
+            weapon_id: 1,
+            class: nexus_equipment::WeaponClass::RangedFirearm,
+            era_tag: nexus_equipment::EraTag::Modern,
+            base_stats: nexus_equipment::WeaponStatBlock {
+                damage: 25.0,
+                damage_type: DamageType::Pierce,
+                attack_speed: 2.0,
+                range: 6000.0,
+                stamina_or_resource_cost: 0.0,
+                stability: 0.6,
+                handling: 0.7,
+            },
+            slot_layout: vec![],
+            archetype: "Rifle".to_string(),
+        };
+        let resolved = nexus_equipment::resolve_weapon_stats(&rifle, &[]).unwrap();
+
+        let receipt = combat
+            .resolve_damage_event(
+                &mut quests,
+                &mut progression,
+                7,
+                npc,
+                WeaponHit::from_stats(&resolved),
+                adjacent_hit(),
+            )
+            .unwrap();
+
+        assert_eq!(receipt.damage_dealt, 20.0); // 25 * (1 - 0.2)
     }
 }

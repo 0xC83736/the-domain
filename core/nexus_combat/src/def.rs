@@ -44,39 +44,26 @@ pub enum BehaviorTier {
     Aggro,
 }
 
-/// A damage type an attack carries and a resistance entry can key
-/// against. `Elemental` takes a free-form kind string rather than a
-/// closed enum because the concrete element list (`weapon-system.md`
-/// §1) isn't built as a crate yet — mirrors how `nexus_quests::RewardBundle`
-/// left out `standing` rather than invent a shape for a system that
-/// doesn't exist to check it against.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DamageType {
-    Physical,
-    Elemental(String),
-}
+/// The real damage-type enum, from `nexus_equipment` (ADR-022) — this
+/// crate no longer defines its own. Re-exported from [`crate`] so
+/// existing call sites spelling `nexus_combat::DamageType` keep working.
+pub use nexus_equipment::DamageType;
 
-/// Stands in for `weapon-system.md`/`armor-equipment-system.md`'s real
-/// `ArmorStatBlock`/`WeaponStatBlock` types, which aren't implemented as
-/// a crate yet. `mitigation` and `resistances` play the armor doc's
-/// mitigation role; `damage`/`range_cm` play the weapon doc's damage-output
-/// role — same field *roles* so that swapping in the real types later is a
-/// type substitution, not a redesign (see ADR-020).
-#[derive(Clone, Debug, PartialEq)]
-pub struct EnemyStatBlock {
-    pub max_health: f32,
-    /// Flat fraction in `0.0..=1.0`, applied before resistances.
-    pub mitigation: f32,
-    pub resistances: Vec<(DamageType, f32)>,
-}
-
-/// One entry in the validated, static NPC table.
+/// One entry in the validated, static NPC table. `max_health` and `armor`
+/// replace ADR-020's placeholder `EnemyStatBlock` — `armor` is the real
+/// `nexus_equipment::ArmorStatBlock` (ADR-022): an NPC's defenses are
+/// just armor, the same stat shape a player's equipped gear resolves to,
+/// re-rolled or hand-authored per enemy rather than equipped piece by
+/// piece. The old flat `mitigation: f32` layer is gone — `ArmorStatBlock`
+/// has no single flat-mitigation field, only per-damage-type resists
+/// (see [`crate::combat::resist_for`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct EnemyDef {
     pub enemy_id: EnemyId,
     pub archetype: EnemyArchetype,
     pub tier: u8,
-    pub stat_block: EnemyStatBlock,
+    pub max_health: f32,
+    pub armor: nexus_equipment::ArmorStatBlock,
     pub behavior: BehaviorTier,
     pub aggro_range_cm: f32,
     /// Health fraction (`0.0..=1.0`) below which this NPC flips to a
@@ -137,15 +124,36 @@ impl EnemyTable {
 mod tests {
     use super::*;
 
+    fn unarmored() -> nexus_equipment::ArmorStatBlock {
+        nexus_equipment::ArmorStatBlock {
+            physical_resist_slash: 0.0,
+            physical_resist_pierce: 0.0,
+            physical_resist_blunt: 0.0,
+            elemental_resist_fire: 0.0,
+            elemental_resist_frost: 0.0,
+            elemental_resist_shock: 0.0,
+            elemental_resist_arcane: 0.0,
+            elemental_resist_radiation: 0.0,
+            env_protection_cold: 0.0,
+            env_protection_heat: 0.0,
+            env_protection_vacuum: 0.0,
+            env_protection_toxin: 0.0,
+            env_protection_radiation: 0.0,
+            encumbrance: 0.0,
+            mobility_mult: 1.0,
+            stealth_mult: 1.0,
+        }
+    }
+
     fn grunt(id: EnemyId) -> EnemyDef {
         EnemyDef {
             enemy_id: id,
             archetype: EnemyArchetype::Grunt,
             tier: 1,
-            stat_block: EnemyStatBlock {
-                max_health: 100.0,
-                mitigation: 0.1,
-                resistances: vec![],
+            max_health: 100.0,
+            armor: nexus_equipment::ArmorStatBlock {
+                physical_resist_slash: 0.1,
+                ..unarmored()
             },
             behavior: BehaviorTier::Aggro,
             aggro_range_cm: 1500.0,

@@ -15,16 +15,19 @@ bench = false
 # combat doc §7/§8 — no voxel/SVO internals needed), on nexus_quests for
 # apply_xp_gain + report_kill_progress, and on nexus_progression directly
 # because ProgressionStore itself appears in this crate's own public
-# chokepoint signatures (nexus_quests doesn't re-export it). Deliberately
-# NOT depending on nexus_net yet: real server-side hit validation against
-# nexus_net's movement-reconciliation data needs a concrete `Realm` impl
-# to call into this crate from, which doesn't exist yet (see ADR-020's
-# "Alternatives considered" — adding the dependency now with nothing to
-# wire it to would be decorative).
+# chokepoint signatures (nexus_quests doesn't re-export it). Depends on
+# nexus_equipment (ADR-022) for the real ArmorStatBlock/DamageType — the
+# placeholder EnemyStatBlock/local DamageType ADR-020 introduced are gone.
+# Deliberately NOT depending on nexus_net yet: real server-side hit
+# validation against nexus_net's movement-reconciliation data needs a
+# concrete `Realm` impl to call into this crate from, which doesn't exist
+# yet (see ADR-020's "Alternatives considered" — adding the dependency
+# now with nothing to wire it to would be decorative).
 [dependencies]
 nexus_world       = { path = "../nexus_world" }
 nexus_quests      = { path = "../nexus_quests" }
 nexus_progression = { path = "../nexus_progression" }
+nexus_equipment   = { path = "../nexus_equipment" }
 serde.workspace     = true
 bincode             = { workspace = true, features = ["serde"] }
 sha2.workspace      = true
