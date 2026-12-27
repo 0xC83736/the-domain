@@ -20,7 +20,9 @@ nexus_net     = { path = "../nexus_net" }
 nexus_physics = { path = "../nexus_physics" }
 nexus_world   = { path = "../nexus_world" }
 nexus_economy = { path = "../nexus_economy" }
-nexus_social  = { path = "../nexus_social" }
-nexus_claims  = { path = "../nexus_claims" }
+nexus_social      = { path = "../nexus_social" }
+nexus_claims      = { path = "../nexus_claims" }
+nexus_progression = { path = "../nexus_progression" }
+nexus_quests      = { path = "../nexus_quests" }
 serde.workspace      = true
 serde_json.workspace = true

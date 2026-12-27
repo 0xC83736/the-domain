@@ -47,6 +47,10 @@ pub const NEXUS_NET_EVENT_TERRAIN_EDITED: u32 = 9;
 /// A response to GetBalance: `player` carries the Shard amount, not a
 /// player id, for this one event kind.
 pub const NEXUS_NET_EVENT_BALANCE: u32 = 10;
+/// A response to TurnInQuest: `value` carries the XP awarded, `player`
+/// the Shards awarded (0 if the quest paid none), `code` the levels
+/// gained.
+pub const NEXUS_NET_EVENT_QUEST_TURNED_IN: u32 = 11;
 
 pub const NEXUS_NET_CLAIM_GRANTED: u32 = 0;
 pub const NEXUS_NET_CLAIM_ALREADY_YOURS: u32 = 1;
@@ -61,19 +65,21 @@ pub struct NexusNetEvent {
     pub kind: u32,
     /// The request this answers (CLAIM_RESULT, REFUSED).
     pub request_id: u32,
-    /// CLAIM_RESULT: a NEXUS_NET_CLAIM_* value.
+    /// CLAIM_RESULT: a NEXUS_NET_CLAIM_* value. QUEST_TURNED_IN: levels
+    /// gained (0 if none).
     pub code: u32,
     pub cell: [i32; 3],
     /// CORRECTED: where the character should be (world cm). TERRAIN_EDITED:
     /// the edit's centre.
     pub pos: [f32; 3],
-    /// TERRAIN_EDITED: the edit's radius.
+    /// TERRAIN_EDITED: the edit's radius. QUEST_TURNED_IN: the XP awarded.
     pub value: f32,
     /// CORRECTED: the character's velocity (cm/s); code is 1 if it is in
     /// the air.
     pub vel: [f32; 3],
     /// CONNECTED: this player. CLAIM_RESULT and CELL_CLAIMED: the cell's
-    /// owner. BALANCE: the Shard amount, not a player id.
+    /// owner. BALANCE: the Shard amount, not a player id. QUEST_TURNED_IN:
+    /// the Shards awarded (0 if none), not a player id.
     pub player: u64,
     /// UTF-8, NUL-terminated (cut short if needed). CONNECTED: the realm.
     /// DISCONNECTED and REFUSED: the reason. CELL_CLAIMED: the zone.
@@ -192,6 +198,21 @@ impl NexusNetEvent {
                 request_id: *id,
                 player: *amount,
                 ..Self::new(NEXUS_NET_EVENT_BALANCE)
+            },
+            ClientEvent::Response {
+                id,
+                response:
+                    Response::QuestTurnedIn {
+                        xp,
+                        shards,
+                        levels_gained,
+                    },
+            } => Self {
+                request_id: *id,
+                value: *xp as f32,
+                player: shards.unwrap_or(0),
+                code: *levels_gained,
+                ..Self::new(NEXUS_NET_EVENT_QUEST_TURNED_IN)
             },
             ClientEvent::Notice(
                 Notice::Look { .. } | Notice::TerrainEdited { .. } | Notice::ZoneEdits { .. },
@@ -521,6 +542,50 @@ pub unsafe extern "C" fn nexus_net_encode_get_balance(out: *mut u8, cap: usize) 
     write_out(&encode(&Request::GetBalance), out, cap)
 }
 
+/// Encodes an UnlockNode request for [`nexus_net_send_request`]: unlocks
+/// skill-tree node `node_id`, spending skill points and Shards as it
+/// requires. Returns its length, or 0 if `out` is too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_unlock_node(
+    node_id: u32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    write_out(&encode(&Request::UnlockNode(node_id)), out, cap)
+}
+
+/// Encodes an AcceptQuest request for [`nexus_net_send_request`]. Returns
+/// its length, or 0 if `out` is too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_accept_quest(
+    quest_id: u32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    write_out(&encode(&Request::AcceptQuest(quest_id)), out, cap)
+}
+
+/// Encodes a TurnInQuest request for [`nexus_net_send_request`]: the
+/// server answers with a QUEST_TURNED_IN event. Returns its length, or 0
+/// if `out` is too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_turn_in_quest(
+    quest_id: u32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    write_out(&encode(&Request::TurnInQuest(quest_id)), out, cap)
+}
+
 /// Records one frame of the player's input after the game moved their
 /// character with it: the requested direction in world XY (length up to
 /// 1), the frame's length in seconds, and whether jump was pressed
@@ -692,5 +757,37 @@ mod tests {
         });
         assert_eq!(event.kind, NEXUS_NET_EVENT_BALANCE);
         assert_eq!(event.player, 150);
+    }
+
+    #[test]
+    fn progression_and_quest_requests_encode() {
+        let mut out = [0u8; 32];
+        let n = unsafe { nexus_net_encode_unlock_node(42, out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(decode::<Request>(&out[..n]), Some(Request::UnlockNode(42)));
+
+        let n = unsafe { nexus_net_encode_accept_quest(7, out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(decode::<Request>(&out[..n]), Some(Request::AcceptQuest(7)));
+
+        let n = unsafe { nexus_net_encode_turn_in_quest(7, out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(decode::<Request>(&out[..n]), Some(Request::TurnInQuest(7)));
+    }
+
+    #[test]
+    fn quest_turned_in_response_carries_xp_shards_and_levels() {
+        let event = NexusNetEvent::from_single(&ClientEvent::Response {
+            id: 9,
+            response: Response::QuestTurnedIn {
+                xp: 500,
+                shards: Some(15),
+                levels_gained: 1,
+            },
+        });
+        assert_eq!(event.kind, NEXUS_NET_EVENT_QUEST_TURNED_IN);
+        assert_eq!(event.value, 500.0);
+        assert_eq!(event.player, 15);
+        assert_eq!(event.code, 1);
     }
 }
