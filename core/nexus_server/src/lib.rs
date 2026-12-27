@@ -8,17 +8,18 @@
 //! world and the persistence tier move in behind the same `Realm` interface
 //! later.
 //!
-//! Five gameplay-system chokepoint crates are wired into a live server so
+//! Six gameplay-system chokepoint crates are wired into a live server so
 //! far: `nexus_economy`/`nexus_claims` (`ClaimCell` spends real Shards
 //! through `nexus_economy::Ledger` and records real ownership through
 //! `nexus_claims::ClaimStore`, rather than the free, zone-unaware
 //! `HashMap<CellRef, PlayerId>` this crate used before), `nexus_progression`/
-//! `nexus_quests` (`UnlockNode`, `AcceptQuest` and `TurnInQuest`), and now
+//! `nexus_quests` (`UnlockNode`, `AcceptQuest` and `TurnInQuest`),
 //! `nexus_combat` (`ResolveHit`, settling damage, armor mitigation and kill
-//! rewards through `nexus_combat::CombatStore`). The remaining three
-//! chokepoint crates (`nexus_inventory`, `nexus_social`, and the rest of
-//! `nexus_claims` itself — upkeep, release, ore yield) are still not wired
-//! here; this is still a narrow, incremental slice, not the whole job.
+//! rewards through `nexus_combat::CombatStore`), and now `nexus_inventory`
+//! (`MoveItem`, `PickupItem`, `DropItem` through `nexus_inventory::InventoryStore`).
+//! The remaining chokepoint crates (`nexus_social`'s `SocialStore`, and the
+//! rest of `nexus_claims` itself — upkeep, release, ore yield) are still not
+//! wired here; this is still a narrow, incremental slice, not the whole job.
 //! Known limits of what's wired so far, to revisit as the next chokepoint
 //! gets wired in:
 //! - One realm, one `ClaimStore`: `CellId` has no zone field, so two
@@ -54,10 +55,27 @@
 //!   NPC visibly despawns for everyone, not just its killer; a
 //!   non-lethal hit is not — NPC health isn't synced to observers at all
 //!   yet (no snapshot entry for NPCs, unlike players).
-//! - The Shard wallet, claim store, skill-tree state, quest log and
-//!   combat store are all in-memory only, same as the claims they
-//!   replace were — persisting them alongside the zone edit logs
-//!   `save()` already handles is a follow-up.
+//! - Each player's personal bag is created lazily, on first use, at a
+//!   flat default capacity ([`DEFAULT_BAG_CAPACITY`]) — there's no
+//!   character-creation/starting-kit flow yet to size or seed it from.
+//!   Only a bag is wired; `nexus_inventory`'s bank container, its
+//!   `request_transfer_item` chokepoint (bag↔bank moves) and its
+//!   `request_expand_container` chokepoint (needs a Shard cost decided
+//!   first, same as claim staking) aren't exposed over the network yet.
+//!   `PickupItem` checks the sender's own (server-known) position
+//!   against the drop's tracked position — [`PICKUP_RANGE_CM`] — but
+//!   nothing yet checks that a drop's loot window admits this player
+//!   (every drop this crate creates has none, so every drop is public
+//!   immediately); nothing yet calls `nexus_inventory::spawn_world_item`
+//!   from a kill or a chest, either — no loot-table roller exists to
+//!   decide what a kill or chest should actually contain
+//!   (`nexus_combat::KillReceipt::loot_table_id` is carried through but
+//!   not resolved into real items anywhere yet). [`RealmState::spawn_world_item`]
+//!   is a direct passthrough for tests/tooling, not that roller.
+//! - The Shard wallet, claim store, skill-tree state, quest log, combat
+//!   store and inventory store are all in-memory only, same as the
+//!   claims they replace were — persisting them alongside the zone edit
+//!   logs `save()` already handles is a follow-up.
 
 pub mod movement;
 pub mod terrain;
@@ -71,6 +89,9 @@ use nexus_combat::{
     CombatError, CombatStore, EnemyId, EnemyTable, HitContext, NpcInstanceId, WeaponHit,
 };
 use nexus_economy::{EconomyError, Ledger};
+use nexus_inventory::{
+    ContainerId, ContainerOwner, ContainerVisibility, DropSource, InventoryError, InventoryStore,
+};
 use nexus_net::{
     look_hash, CellRef, ClaimOutcome, DamageType as WireDamageType, KillOutcome, MoveReport,
     MoveState, Notice, Outgoing, PlayerId, PlayerSnapshot, Realm, Request, Response, TerrainEdit,
@@ -207,6 +228,14 @@ pub const MAX_FRAME_S: f32 = 0.5;
 /// Fastest a player may edit terrain, edits per second.
 pub const MAX_EDITS_PER_S: f64 = 20.0;
 
+/// A personal bag's slot count when [`RealmState::bag_of`] creates one
+/// lazily, on first use — a placeholder until a character-creation/
+/// starting-kit flow exists to size and seed it instead.
+pub const DEFAULT_BAG_CAPACITY: u32 = 30;
+/// Farthest from a world-loot drop's tracked position a player may stand
+/// to pick it up — plausibility-checked, same spirit as [`EDIT_REACH_CM`].
+pub const PICKUP_RANGE_CM: f32 = 500.0;
+
 /// A player the realm has seen move.
 #[derive(Clone, Copy, Debug)]
 struct Player {
@@ -246,6 +275,18 @@ pub struct RealmState {
     /// (ADR-020) — empty enemy table by default, see this module's doc
     /// comment.
     combat: CombatStore,
+    /// Every container (bags, world-loot drops) and the chokepoints that
+    /// mutate them (ADR-023) — no bank containers wired yet, see this
+    /// module's doc comment.
+    inventory: InventoryStore,
+    /// Each player's personal bag, created lazily on first use (see
+    /// [`RealmState::bag_of`]).
+    bags: HashMap<PlayerId, ContainerId>,
+    /// Where each live world-loot drop is, so `PickupItem` can check
+    /// reach and a despawn notice can reach the right audience —
+    /// `nexus_inventory` itself tracks no position for a container (see
+    /// this module's doc comment).
+    world_item_positions: HashMap<ContainerId, [f32; 3]>,
     /// Players who have reported a move.
     players: HashMap<PlayerId, Player>,
     radius: u32,
@@ -368,6 +409,9 @@ impl RealmState {
             combat: CombatStore::new(
                 EnemyTable::build(Vec::new()).expect("an empty enemy table always validates"),
             ),
+            inventory: InventoryStore::new(),
+            bags: HashMap::new(),
+            world_item_positions: HashMap::new(),
             players: HashMap::new(),
             radius: DEFAULT_INTEREST_RADIUS,
             clock: 0.0,
@@ -449,6 +493,40 @@ impl RealmState {
         pos: [f32; 3],
     ) -> Result<NpcInstanceId, CombatError> {
         self.combat.spawn_npc(enemy_id, chunk, pos)
+    }
+
+    /// This player's personal bag, creating one at [`DEFAULT_BAG_CAPACITY`]
+    /// the first time it's needed (see this module's doc comment on why
+    /// there's no earlier, sized/seeded creation point yet).
+    fn bag_of(&mut self, player: PlayerId) -> ContainerId {
+        *self.bags.entry(player).or_insert_with(|| {
+            self.inventory.create_container(
+                ContainerOwner::Player(player),
+                DEFAULT_BAG_CAPACITY,
+                ContainerVisibility::Private,
+            )
+        })
+    }
+
+    /// Puts an item on the ground at `pos`, publicly lootable
+    /// immediately (no loot window). Not a network request — nothing yet
+    /// decides *what* a kill or a chest should drop (see this module's
+    /// doc comment); it exists today for tests/tooling and as the hook a
+    /// real loot-table roller will call once one exists.
+    pub fn spawn_world_item(
+        &mut self,
+        item_instance_id: nexus_inventory::ItemInstanceId,
+        stack_count: u32,
+        pos: [f32; 3],
+    ) -> ContainerId {
+        let drop = self.inventory.spawn_world_item(
+            item_instance_id,
+            stack_count,
+            DropSource::ChestOpen,
+            None,
+        );
+        self.world_item_positions.insert(drop, pos);
+        drop
     }
 
     /// Loads the zones' saved edit logs from `dir`, and saves them there
@@ -1145,6 +1223,119 @@ impl Realm for RealmState {
                     ),
                 }
             }
+            Request::MoveItem { from_slot, to_slot } => {
+                let bag = self.bag_of(player);
+                match self.inventory.request_move_item(bag, *from_slot, *to_slot) {
+                    Ok(()) => (Response::Ok, Vec::new()),
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::PickupItem {
+                drop,
+                destination_slot,
+            } => {
+                let Some(player_pos) = self.players.get(&player).map(|p| p.sim.position) else {
+                    return (
+                        Response::Refused {
+                            reason: "the server doesn't know where you are yet".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let Some(&drop_pos) = self.world_item_positions.get(drop) else {
+                    return (
+                        Response::Refused {
+                            reason: InventoryError::ContainerNotFound(*drop).to_string(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                if distance(player_pos, drop_pos) > PICKUP_RANGE_CM {
+                    return (
+                        Response::Refused {
+                            reason: "too far from that drop to pick it up".into(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                let bag = self.bag_of(player);
+                let epoch = self.now_epoch();
+                match self.inventory.request_pickup_item(
+                    *drop,
+                    player,
+                    bag,
+                    *destination_slot,
+                    epoch,
+                ) {
+                    Ok(item) => {
+                        self.world_item_positions.remove(drop);
+                        (
+                            Response::ItemPickedUp {
+                                item_instance_id: item.item_instance_id,
+                                stack_count: item.stack_count,
+                            },
+                            vec![Outgoing {
+                                to: self.audience(ChunkCoord::from_world(drop_pos)),
+                                notice: Notice::WorldItemRemoved { drop: *drop },
+                            }],
+                        )
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::DropItem { slot } => {
+                let Some(player_pos) = self.players.get(&player).map(|p| p.sim.position) else {
+                    return (
+                        Response::Refused {
+                            reason: "the server doesn't know where you are yet".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let bag = self.bag_of(player);
+                // Read the item before dropping it: request_drop_item
+                // vacates the slot and we need its contents for the
+                // notice, not just the new container id it returns.
+                let dropped_item = self
+                    .inventory
+                    .container(bag)
+                    .and_then(|c| c.slot(*slot).copied().flatten());
+                match self.inventory.request_drop_item(bag, *slot) {
+                    Ok(drop) => {
+                        self.world_item_positions.insert(drop, player_pos);
+                        let out = dropped_item
+                            .map(|item| {
+                                vec![Outgoing {
+                                    to: self.audience(ChunkCoord::from_world(player_pos)),
+                                    notice: Notice::WorldItemDropped {
+                                        drop,
+                                        item_instance_id: item.item_instance_id,
+                                        stack_count: item.stack_count,
+                                        pos: player_pos,
+                                    },
+                                }]
+                            })
+                            .unwrap_or_default();
+                        (Response::ItemDropped { drop }, out)
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
         }
     }
 
@@ -1730,6 +1921,159 @@ mod tests {
             .0,
             Response::Refused {
                 reason: CombatError::NpcNotFound(999).to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn moving_an_item_within_a_lazily_created_bag_succeeds_and_an_occupied_slot_is_refused() {
+        let mut r = realm();
+        put(&mut r, 1, NEAR);
+        // The bag doesn't exist until something needs it; an empty-slot
+        // move is just refused like any other empty-slot move.
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::MoveItem {
+                    from_slot: 0,
+                    to_slot: 1
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: InventoryError::SlotEmpty(0).to_string()
+            }
+        );
+
+        let drop = r.spawn_world_item(555, 1, NEAR);
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::PickupItem {
+                    drop,
+                    destination_slot: 0
+                }
+            )
+            .0,
+            Response::ItemPickedUp {
+                item_instance_id: 555,
+                stack_count: 1,
+            }
+        );
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::MoveItem {
+                    from_slot: 0,
+                    to_slot: 5
+                }
+            )
+            .0,
+            Response::Ok
+        );
+
+        // Put a second item in slot 0, then refuse moving slot 5's item
+        // onto it.
+        let drop2 = r.spawn_world_item(556, 1, NEAR);
+        r.handle(
+            1,
+            &Request::PickupItem {
+                drop: drop2,
+                destination_slot: 0,
+            },
+        );
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::MoveItem {
+                    from_slot: 5,
+                    to_slot: 0
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: InventoryError::SlotOccupied(0).to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn picking_up_a_drop_out_of_reach_is_refused_and_an_unknown_drop_is_refused() {
+        let mut r = realm();
+        put(&mut r, 1, NEAR);
+        let far_drop = r.spawn_world_item(1, 1, FAR);
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::PickupItem {
+                    drop: far_drop,
+                    destination_slot: 0
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: "too far from that drop to pick it up".into()
+            }
+        );
+
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::PickupItem {
+                    drop: 999,
+                    destination_slot: 0
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: InventoryError::ContainerNotFound(999).to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn dropping_an_item_spawns_a_world_drop_and_notifies_nearby_players() {
+        let mut r = realm();
+        put(&mut r, 1, NEAR);
+        put(&mut r, 2, NEAR); // near enough to hear the drop
+        let world = r.spawn_world_item(3, 1, NEAR);
+        r.handle(
+            1,
+            &Request::PickupItem {
+                drop: world,
+                destination_slot: 0,
+            },
+        );
+
+        let (resp, out) = r.handle(1, &Request::DropItem { slot: 0 });
+        let Response::ItemDropped { drop } = resp else {
+            panic!("expected ItemDropped, got {resp:?}");
+        };
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, vec![1, 2]);
+        assert_eq!(
+            out[0].notice,
+            Notice::WorldItemDropped {
+                drop,
+                item_instance_id: 3,
+                stack_count: 1,
+                pos: NEAR,
+            }
+        );
+
+        // It can be picked back up from where it landed.
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::PickupItem {
+                    drop,
+                    destination_slot: 0
+                }
+            )
+            .0,
+            Response::ItemPickedUp {
+                item_instance_id: 3,
+                stack_count: 1,
             }
         );
     }
