@@ -104,6 +104,13 @@ pub struct QuestDef {
     pub objectives: Vec<ObjectiveDef>,
     pub rewards: RewardBundle,
     pub repeatable: RepeatRule,
+    /// When true, [`crate::store::QuestStore::report_objective_progress`]
+    /// is also called for every other party member within AOI of the
+    /// triggering event, not just whoever triggered it — resolves
+    /// §7's "party/shared quests" open decision. A member still needs
+    /// their own `request_accept_quest` to have anything happen on
+    /// their own call; this never implies acceptance (ADR-024).
+    pub party_shareable: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -226,6 +233,7 @@ mod tests {
                 sets_flags: vec![],
             },
             repeatable: RepeatRule::Once,
+            party_shareable: false,
         }
     }
 

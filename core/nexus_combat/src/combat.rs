@@ -517,6 +517,7 @@ mod tests {
                 sets_flags: vec![],
             },
             repeatable: RepeatRule::Once,
+            party_shareable: false,
         }])
         .unwrap();
 

@@ -57,6 +57,7 @@ mod tests {
                 sets_flags: vec![42],
             },
             repeatable: RepeatRule::Once,
+            party_shareable: false,
         }])
         .unwrap();
 

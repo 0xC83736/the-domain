@@ -169,6 +169,14 @@ impl QuestStore {
             .ok_or(QuestError::QuestNotFound(quest))
     }
 
+    /// Public read of a quest's definition — lets a caller (e.g.
+    /// `nexus_social`'s party-share loop) check `party_shareable` before
+    /// deciding whether to fan a progress report out to a whole party,
+    /// without this crate needing to know parties exist (ADR-024).
+    pub fn quest_def(&self, quest: QuestId) -> Result<&QuestDef, QuestError> {
+        self.def(quest)
+    }
+
     /// Chokepoint 1: can `player` start `quest` right now. Nothing else
     /// is permitted to insert into `active` (design doc §3).
     pub fn request_accept_quest(
@@ -345,6 +353,7 @@ mod tests {
                 sets_flags: vec![],
             },
             repeatable: RepeatRule::Once,
+            party_shareable: false,
         }
     }
 
