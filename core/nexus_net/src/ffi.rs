@@ -44,6 +44,9 @@ pub const NEXUS_NET_EVENT_ZONE_RESET: u32 = 8;
 /// zone's minimum corner (cm); `value`: its radius (cm); `code`: 1 to
 /// build, 0 to dig.
 pub const NEXUS_NET_EVENT_TERRAIN_EDITED: u32 = 9;
+/// A response to GetBalance: `player` carries the Shard amount, not a
+/// player id, for this one event kind.
+pub const NEXUS_NET_EVENT_BALANCE: u32 = 10;
 
 pub const NEXUS_NET_CLAIM_GRANTED: u32 = 0;
 pub const NEXUS_NET_CLAIM_ALREADY_YOURS: u32 = 1;
@@ -69,7 +72,8 @@ pub struct NexusNetEvent {
     /// CORRECTED: the character's velocity (cm/s); code is 1 if it is in
     /// the air.
     pub vel: [f32; 3],
-    /// CONNECTED: this player. CLAIM_RESULT and CELL_CLAIMED: the cell's owner.
+    /// CONNECTED: this player. CLAIM_RESULT and CELL_CLAIMED: the cell's
+    /// owner. BALANCE: the Shard amount, not a player id.
     pub player: u64,
     /// UTF-8, NUL-terminated (cut short if needed). CONNECTED: the realm.
     /// DISCONNECTED and REFUSED: the reason. CELL_CLAIMED: the zone.
@@ -180,6 +184,14 @@ impl NexusNetEvent {
             } => Self {
                 request_id: *id,
                 ..Self::new(NEXUS_NET_EVENT_OK)
+            },
+            ClientEvent::Response {
+                id,
+                response: Response::Balance(amount),
+            } => Self {
+                request_id: *id,
+                player: *amount,
+                ..Self::new(NEXUS_NET_EVENT_BALANCE)
             },
             ClientEvent::Notice(
                 Notice::Look { .. } | Notice::TerrainEdited { .. } | Notice::ZoneEdits { .. },
@@ -499,6 +511,16 @@ pub unsafe extern "C" fn nexus_net_encode_sync_zone(
     write_out(&encode(&Request::SyncZone(zone.to_owned())), out, cap)
 }
 
+/// Encodes a GetBalance request: the server answers with this player's
+/// current Shard balance as a BALANCE event.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_get_balance(out: *mut u8, cap: usize) -> usize {
+    write_out(&encode(&Request::GetBalance), out, cap)
+}
+
 /// Records one frame of the player's input after the game moved their
 /// character with it: the requested direction in world XY (length up to
 /// 1), the frame's length in seconds, and whether jump was pressed
@@ -655,5 +677,20 @@ mod tests {
         assert_eq!(n, 0);
         let n = unsafe { nexus_net_encode_sync_zone(zone.as_ptr(), out.as_mut_ptr(), 2) };
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn get_balance_encodes_and_its_response_carries_the_amount_in_player() {
+        let mut out = [0u8; 32];
+        let n = unsafe { nexus_net_encode_get_balance(out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(decode::<Request>(&out[..n]), Some(Request::GetBalance));
+
+        let event = NexusNetEvent::from_single(&ClientEvent::Response {
+            id: 4,
+            response: Response::Balance(150),
+        });
+        assert_eq!(event.kind, NEXUS_NET_EVENT_BALANCE);
+        assert_eq!(event.player, 150);
     }
 }

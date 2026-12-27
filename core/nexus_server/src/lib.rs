@@ -7,19 +7,47 @@
 //! about each change and sees whom (area of interest, ADR-009). The ECS
 //! world and the persistence tier move in behind the same `Realm` interface
 //! later.
+//!
+//! As of this pass, `ClaimCell` is the first gameplay-system chokepoint
+//! actually wired into a live server: it spends real Shards through
+//! `nexus_economy::Ledger` and records real ownership through
+//! `nexus_claims::ClaimStore`, rather than the free, zone-unaware
+//! `HashMap<CellRef, PlayerId>` this crate used before. The other seven
+//! chokepoint crates (`nexus_progression`, `nexus_quests`, `nexus_combat`,
+//! `nexus_equipment`, `nexus_inventory`, `nexus_social`, and the rest of
+//! `nexus_claims` itself — upkeep, release, ore yield) are still not
+//! wired here; this is a first, deliberately narrow slice, not the whole
+//! job. Known limits of this slice, to revisit when the next chokepoint
+//! gets wired in:
+//! - One realm, one `ClaimStore`: `CellId` has no zone field, so two
+//!   zones in the same realm with overlapping cell coordinates would
+//!   collide. Every launch realm currently defines exactly one sandbox
+//!   zone, so this is safe today but not a real invariant.
+//! - Claim ownership is always `GroupRef::Player` here — party/guild
+//!   claims (mining doc §14) need `nexus_social`'s `SocialStore` wired
+//!   in too, which this slice deliberately doesn't do.
+//! - Ore yield, upkeep payment and claim release aren't exposed over the
+//!   network yet, only the initial stake.
+//! - The Shard wallet and the claim store are in-memory only, same as
+//!   the claims they replace were — persisting them alongside the zone
+//!   edit logs `save()` already handles is a follow-up.
 
 pub mod movement;
 pub mod terrain;
 
 pub use movement::MoveRules;
+pub use nexus_economy::Reason;
 pub use nexus_physics::{CollisionWorld, MoveParams};
 
+use nexus_claims::{CellId, ClaimError, ClaimStore, OreTable, DEFAULT_UPKEEP_GRACE_EPOCHS};
+use nexus_economy::{EconomyError, Ledger};
 use nexus_net::{
     look_hash, CellRef, ClaimOutcome, MoveReport, MoveState, Notice, Outgoing, PlayerId,
     PlayerSnapshot, Realm, Request, Response, TerrainEdit, MAX_LOOK_BYTES, MOVE_AIRBORNE,
     ZONE_EDITS_PER_NOTICE,
 };
 use nexus_physics::{CharacterState, MoveInput, MoveMode};
+use nexus_social::GroupRef;
 use nexus_world::{ChunkCoord, ChunkRange};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -27,6 +55,20 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use terrain::ZoneState;
+
+/// Shards a claim stake costs. A placeholder tuning value — the mining
+/// doc's §4 names Shards-for-claims and a Standing-gated discount as the
+/// design, not a number; this is picked to be "a little more than a
+/// single quest reward" until the economy's faucets are wired in and can
+/// be balanced against it for real.
+pub const CLAIM_STAKE_COST_SHARDS: u64 = 50;
+
+/// Real-time seconds one claim epoch spans, for upkeep/grace-period
+/// purposes. A placeholder (one real day) until the project settles on
+/// a real in-game calendar; `RealmState::now_epoch` is the one place
+/// this constant is read, so changing the definition of an epoch later
+/// only touches this.
+pub const CLAIM_EPOCH_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 
 /// A sandbox zone as the server sees it: where its claim cells are, and
 /// how to build its terrain.
@@ -154,7 +196,14 @@ struct Player {
 /// A realm's claims, terrain, and where its players are.
 pub struct RealmState {
     def: RealmDef,
-    claims: HashMap<CellRef, PlayerId>,
+    /// Real claim ownership and the staking/upkeep/release chokepoints
+    /// (ADR-025) — see this module's doc comment for what isn't wired
+    /// here yet (upkeep, release, ore yield, party/guild ownership).
+    claims: ClaimStore,
+    /// Every player's Shard wallet and the hash-chained ledger behind it
+    /// (ADR-017). Shared by every chokepoint this realm wires in that
+    /// touches Shards, `ClaimStore::request_claim_cell` first among them.
+    economy: Ledger,
     /// Players who have reported a move.
     players: HashMap<PlayerId, Player>,
     radius: u32,
@@ -219,6 +268,13 @@ fn zone_chunk_key(zone: usize, chunk: [i32; 3]) -> u64 {
     ((zone as u64) << 32) | ((chunk[0] as u64) << 16) | ((chunk[1] as u64) << 8) | chunk[2] as u64
 }
 
+/// A `nexus_net::CellRef`'s coordinates as the `nexus_claims` crate's
+/// own key type. Drops the zone name — see this module's doc comment on
+/// the one-`ClaimStore`-per-realm assumption that makes that safe today.
+fn cell_id_of(cell: &CellRef) -> CellId {
+    CellId::new(cell.cell[0], cell.cell[1], cell.cell[2])
+}
+
 impl RealmState {
     pub fn new(def: RealmDef) -> Self {
         let zones = def
@@ -234,7 +290,8 @@ impl RealmState {
             .collect();
         Self {
             def,
-            claims: HashMap::new(),
+            claims: ClaimStore::new(OreTable::default()),
+            economy: Ledger::new(),
             players: HashMap::new(),
             radius: DEFAULT_INTEREST_RADIUS,
             clock: 0.0,
@@ -440,12 +497,43 @@ impl RealmState {
         &self.def
     }
 
+    /// The cell's owner, if it's an individual player — `None` for an
+    /// unclaimed cell, and also (for now — see this module's doc
+    /// comment) for a party/guild-owned one, since those aren't
+    /// resolvable to one player id without `nexus_social` wired in.
     pub fn owner(&self, cell: &CellRef) -> Option<PlayerId> {
-        self.claims.get(cell).copied()
+        match self.claims.claim(cell_id_of(cell)).map(|c| c.owner)? {
+            GroupRef::Player(p) => Some(p),
+            GroupRef::Party(_) | GroupRef::Guild(_) => None,
+        }
     }
 
     pub fn claim_count(&self) -> usize {
         self.claims.len()
+    }
+
+    /// This realm's claim epoch, derived from its clock — see
+    /// `CLAIM_EPOCH_SECONDS`.
+    fn now_epoch(&self) -> u64 {
+        (self.clock / CLAIM_EPOCH_SECONDS) as u64
+    }
+
+    /// Credits `player`'s wallet. The entry point a quest reward, vendor
+    /// sellback or other faucet will call once those systems are wired
+    /// in here too — nothing else is permitted to credit a wallet
+    /// directly (ADR-017's `Ledger::apply` is the one chokepoint).
+    pub fn credit_shards(
+        &mut self,
+        player: PlayerId,
+        amount: u64,
+        reason: Reason,
+    ) -> Result<(), EconomyError> {
+        self.economy.apply(None, Some(player), amount, reason)?;
+        Ok(())
+    }
+
+    pub fn shard_balance(&self, player: PlayerId) -> u64 {
+        self.economy.balance(player)
     }
 
     /// The look hash `player` has set, if any.
@@ -533,18 +621,28 @@ impl RealmState {
             return Vec::new();
         }
         let radius = self.radius;
+        // One zone per realm today (see this module's doc comment), so
+        // the single zone's id is every claim's zone.
+        let zone_id = self.def.zones.first().map(|z| z.id.clone());
         let mut entered: Vec<Outgoing> = self
             .claims
             .iter()
-            .filter_map(|(cell, owner)| {
-                let at = self.chunk_of(cell)?;
+            .filter_map(|(cell_id, claim)| {
+                let owner = match claim.owner {
+                    GroupRef::Player(p) => p,
+                    // Not resolvable to one player id yet (see this
+                    // module's doc comment on party/guild claims).
+                    GroupRef::Party(_) | GroupRef::Guild(_) => return None,
+                };
+                let cell = CellRef {
+                    zone: zone_id.clone()?,
+                    cell: [cell_id.x, cell_id.y, cell_id.z],
+                };
+                let at = self.chunk_of(&cell)?;
                 let was_near = before.is_some_and(|b| b.within(at, radius));
                 (now.within(at, radius) && !was_near).then(|| Outgoing {
                     to: vec![player],
-                    notice: Notice::CellClaimed {
-                        cell: cell.clone(),
-                        owner: *owner,
-                    },
+                    notice: Notice::CellClaimed { cell, owner },
                 })
             })
             .collect();
@@ -720,16 +818,42 @@ impl Realm for RealmState {
                     let reason = format!("{} has no cell {:?}", cell.zone, cell.cell);
                     return (Response::Refused { reason }, Vec::new());
                 }
-                match self.claims.get(cell) {
-                    Some(&owner) if owner == player => {
-                        (Response::ClaimCell(ClaimOutcome::AlreadyYours), Vec::new())
+                let cell_id = cell_id_of(cell);
+                let now_epoch = self.now_epoch();
+                if let Some(existing) = self.claims.claim(cell_id) {
+                    let active = now_epoch
+                        <= existing.upkeep_paid_through_epoch + DEFAULT_UPKEEP_GRACE_EPOCHS;
+                    if active {
+                        return match existing.owner {
+                            GroupRef::Player(owner) if owner == player => {
+                                (Response::ClaimCell(ClaimOutcome::AlreadyYours), Vec::new())
+                            }
+                            GroupRef::Player(owner) => (
+                                Response::ClaimCell(ClaimOutcome::ClaimedByOther { owner }),
+                                Vec::new(),
+                            ),
+                            // Party/guild claims aren't wired yet (see this
+                            // module's doc comment) — report it taken
+                            // rather than resolve a real owner id.
+                            GroupRef::Party(_) | GroupRef::Guild(_) => (
+                                Response::ClaimCell(ClaimOutcome::ClaimedByOther { owner: 0 }),
+                                Vec::new(),
+                            ),
+                        };
                     }
-                    Some(&owner) => (
-                        Response::ClaimCell(ClaimOutcome::ClaimedByOther { owner }),
-                        Vec::new(),
-                    ),
-                    None => {
-                        self.claims.insert(cell.clone(), player);
+                    // Past its grace period: fall through to
+                    // request_claim_cell, which records the lapse itself
+                    // and lets this request restake it.
+                }
+                match self.claims.request_claim_cell(
+                    &mut self.economy,
+                    cell_id,
+                    GroupRef::Player(player),
+                    player,
+                    CLAIM_STAKE_COST_SHARDS,
+                    now_epoch,
+                ) {
+                    Ok(()) => {
                         let at = self.chunk_of(cell).unwrap_or_default();
                         let notice = Notice::CellClaimed {
                             cell: cell.clone(),
@@ -743,8 +867,21 @@ impl Realm for RealmState {
                             }],
                         )
                     }
+                    Err(ClaimError::Economy(EconomyError::InsufficientBalance { have, need })) => (
+                        Response::Refused {
+                            reason: format!("claiming costs {need} Shards; you have {have}"),
+                        },
+                        Vec::new(),
+                    ),
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
                 }
             }
+            Request::GetBalance => (Response::Balance(self.economy.balance(player)), Vec::new()),
         }
     }
 
@@ -937,6 +1074,14 @@ mod tests {
         r.handle(p, &Request::ClaimCell(c))
     }
 
+    /// Credits `p` enough Shards for `stakes` claim attempts — test setup
+    /// standing in for the quest-reward/vendor-sellback faucets that
+    /// don't exist yet.
+    fn fund(r: &mut RealmState, p: PlayerId, stakes: u64) {
+        r.credit_shards(p, CLAIM_STAKE_COST_SHARDS * stakes, Reason::QuestReward)
+            .unwrap();
+    }
+
     const NEAR: [f32; 3] = [0.0, 0.0, 0.0];
     const FAR: [f32; 3] = [100_000.0, 0.0, 0.0];
 
@@ -977,6 +1122,8 @@ mod tests {
     #[test]
     fn first_claim_wins() {
         let mut r = realm();
+        fund(&mut r, 1, 1);
+        fund(&mut r, 2, 1);
         assert_eq!(
             claim(&mut r, 1, cell(2)).0,
             Response::ClaimCell(ClaimOutcome::Granted)
@@ -994,6 +1141,36 @@ mod tests {
             Response::ClaimCell(ClaimOutcome::Granted)
         );
         assert_eq!(r.claim_count(), 2);
+        // The second attempt on an already-owned cell (AlreadyYours) and
+        // the refused attempt on someone else's cell never charged.
+        assert_eq!(r.shard_balance(1), 0);
+        assert_eq!(r.shard_balance(2), 0);
+    }
+
+    #[test]
+    fn claiming_without_enough_shards_is_refused_and_nothing_is_staked() {
+        let mut r = realm();
+        assert_eq!(
+            claim(&mut r, 1, cell(2)).0,
+            Response::Refused {
+                reason: format!("claiming costs {CLAIM_STAKE_COST_SHARDS} Shards; you have 0")
+            }
+        );
+        assert_eq!(r.claim_count(), 0);
+        assert!(r.owner(&cell(2)).is_none());
+    }
+
+    #[test]
+    fn get_balance_reflects_credits_and_claim_spending() {
+        let mut r = realm();
+        assert_eq!(r.handle(1, &Request::GetBalance).0, Response::Balance(0));
+        fund(&mut r, 1, 1);
+        assert_eq!(
+            r.handle(1, &Request::GetBalance).0,
+            Response::Balance(CLAIM_STAKE_COST_SHARDS)
+        );
+        claim(&mut r, 1, cell(2));
+        assert_eq!(r.handle(1, &Request::GetBalance).0, Response::Balance(0));
     }
 
     #[test]
@@ -1021,6 +1198,7 @@ mod tests {
     #[test]
     fn only_nearby_players_hear_a_claim() {
         let mut r = realm();
+        fund(&mut r, 1, 1);
         put(&mut r, 1, NEAR);
         put(&mut r, 2, NEAR);
         put(&mut r, 3, FAR);
@@ -1033,6 +1211,7 @@ mod tests {
     #[test]
     fn coming_into_range_brings_the_claims_already_there() {
         let mut r = realm();
+        fund(&mut r, 1, 3);
         put(&mut r, 1, NEAR);
         claim(&mut r, 1, cell(0));
         claim(&mut r, 1, cell(1));

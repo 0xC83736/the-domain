@@ -45,6 +45,28 @@ impl ClaimStore {
         self.claims.get(&cell)
     }
 
+    /// How many cells currently have a claim recorded — including ones
+    /// past their upkeep grace period that nothing has lapsed yet, so
+    /// this can over-count relative to "cells a new stake would succeed
+    /// on" until a chokepoint call walks and lapses them.
+    pub fn len(&self) -> usize {
+        self.claims.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.claims.is_empty()
+    }
+
+    /// Every claim currently recorded, cell and component together — a
+    /// caller resolving area-of-interest (telling a player about claims
+    /// they've just come in range of, say) needs to walk all of them,
+    /// not look one up by a cell it already knows.
+    pub fn iter(&self) -> impl Iterator<Item = (CellId, &ClaimComponent)> {
+        self.claims
+            .iter()
+            .map(|(&cell, component)| (cell, component))
+    }
+
     pub fn ore_table(&self) -> &OreTable {
         &self.ore_table
     }
@@ -94,12 +116,7 @@ impl ClaimStore {
             // shows the full story rather than silently overwriting.
             self.chain.append(ClaimEventKind::Lapsed { cell });
         }
-        ledger.apply(
-            Some(payer),
-            None,
-            cost,
-            nexus_economy::Reason::Other("claim_stake".to_string()),
-        )?;
+        ledger.apply(Some(payer), None, cost, nexus_economy::Reason::ClaimStake)?;
         self.claims.insert(
             cell,
             ClaimComponent {
@@ -126,12 +143,7 @@ impl ClaimStore {
     ) -> Result<(), ClaimError> {
         let claim = self.claims.get(&cell).ok_or(ClaimError::NotClaimed(cell))?;
         let extend_to_epoch = extend_to_epoch.max(claim.upkeep_paid_through_epoch);
-        ledger.apply(
-            Some(payer),
-            None,
-            cost,
-            nexus_economy::Reason::Other("claim_upkeep".to_string()),
-        )?;
+        ledger.apply(Some(payer), None, cost, nexus_economy::Reason::ClaimUpkeep)?;
         self.claims
             .get_mut(&cell)
             .unwrap()

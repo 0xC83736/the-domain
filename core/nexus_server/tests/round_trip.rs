@@ -6,7 +6,7 @@
 //! position is corrected.
 
 use nexus_net::*;
-use nexus_server::{CollisionWorld, MoveRules, RealmDef, RealmState};
+use nexus_server::{CollisionWorld, MoveRules, RealmDef, RealmState, Reason};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -35,7 +35,26 @@ impl TestServer {
     }
 
     fn start_with(rules: MoveRules) -> Self {
-        Self::launch(rules, false)
+        Self::launch(rules, false, &[])
+    }
+
+    /// Like [`Self::start`], but each `(player, shards)` pair is credited
+    /// to that player's wallet before the server starts accepting
+    /// connections — test setup standing in for the quest-reward/vendor
+    /// faucets that don't exist yet, so claim-cost tests don't need a
+    /// network round trip just to get funded.
+    fn start_funded(grants: &[(PlayerId, u64)]) -> Self {
+        Self::launch(
+            MoveRules {
+                max_speed_cm_s: 1.0e9,
+                max_rise_cm_s: 1.0e9,
+                max_fall_cm_s: 1.0e9,
+                max_elapsed_s: 1.0,
+                ..MoveRules::default()
+            },
+            false,
+            grants,
+        )
     }
 
     /// A Regolith server that simulates movement on a floor whose top is
@@ -49,10 +68,11 @@ impl TestServer {
                 ..MoveRules::default()
             },
             true,
+            &[],
         )
     }
 
-    fn launch(rules: MoveRules, simulate: bool) -> Self {
+    fn launch(rules: MoveRules, simulate: bool, fund: &[(PlayerId, u64)]) -> Self {
         let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let mut server = NetServer::bind(local, local, DEV_KEY, 8).unwrap();
         let addr = server.public_addr();
@@ -60,6 +80,11 @@ impl TestServer {
         let mut def = RealmDef::builtin("Regolith");
         def.movement = rules;
         let mut realm = RealmState::new(def).with_interest_radius(2);
+        for &(player, amount) in fund {
+            realm
+                .credit_shards(player, amount, Reason::QuestReward)
+                .unwrap();
+        }
         if simulate {
             let floor = r#"{"realm":"Regolith","shapes":[
                 {"actor":"Floor","box":{"centre":[0,0,-50],"half":[20000,20000,50]}}]}"#;
@@ -180,7 +205,12 @@ fn welcomed(client: &mut NetClient) -> ClientEvent {
 
 #[test]
 fn claims_round_trip_between_two_nearby_players() {
-    let server = TestServer::start();
+    // Alice stakes twice (cell 3, then retakes AlreadyYours for free), Bob
+    // stakes once (cell 2; his cell-3 attempt is refused before it charges).
+    let server = TestServer::start_funded(&[
+        (1001, nexus_server::CLAIM_STAKE_COST_SHARDS * 2),
+        (1002, nexus_server::CLAIM_STAKE_COST_SHARDS),
+    ]);
     let mut alice = connect(server.addr, 1001, &DEV_KEY);
     let mut bob = connect(server.addr, 1002, &DEV_KEY);
     assert_eq!(
@@ -238,7 +268,7 @@ fn claims_round_trip_between_two_nearby_players() {
 
 #[test]
 fn far_away_players_hear_nothing_until_they_come_near() {
-    let server = TestServer::start();
+    let server = TestServer::start_funded(&[(1001, nexus_server::CLAIM_STAKE_COST_SHARDS * 2)]);
     let mut alice = connect(server.addr, 1001, &DEV_KEY);
     let mut carol = connect(server.addr, 1003, &DEV_KEY);
     welcomed(&mut alice);
