@@ -71,6 +71,17 @@ pub const NEXUS_NET_EVENT_ITEM_DROPPED: u32 = 15;
 pub const NEXUS_NET_EVENT_WORLD_ITEM_DROPPED: u32 = 16;
 /// A world-loot drop is gone: `player` the container id.
 pub const NEXUS_NET_EVENT_WORLD_ITEM_REMOVED: u32 = 17;
+/// A response to CreateParty: `player` carries the new party's id, not
+/// a player id.
+pub const NEXUS_NET_EVENT_PARTY_CREATED: u32 = 18;
+/// Someone joined a party (seen by every member, the new member
+/// included): `player` the party id, not a player id; `code` the player
+/// who joined.
+pub const NEXUS_NET_EVENT_PARTY_JOINED: u32 = 19;
+/// Someone left a party (seen by any members left behind; nothing is
+/// sent if the party disbanded): `player` the party id, not a player
+/// id; `code` the player who left.
+pub const NEXUS_NET_EVENT_PARTY_LEFT: u32 = 20;
 
 pub const NEXUS_NET_CLAIM_GRANTED: u32 = 0;
 pub const NEXUS_NET_CLAIM_ALREADY_YOURS: u32 = 1;
@@ -91,7 +102,8 @@ pub struct NexusNetEvent {
     pub code: u32,
     /// CELL_CLAIMED: the cell. HIT_RESOLVED (lethal only): `[0]` the
     /// enemy id. NPC_KILLED: `[0]` the enemy id. WORLD_ITEM_DROPPED:
-    /// `[0]` the item instance id.
+    /// `[0]` the item instance id. PARTY_JOINED and PARTY_LEFT: `[0]`
+    /// the player who joined/left.
     pub cell: [i32; 3],
     /// CORRECTED: where the character should be (world cm). TERRAIN_EDITED:
     /// the edit's centre. HIT_RESOLVED (lethal only): `[0]` the XP
@@ -110,6 +122,8 @@ pub struct NexusNetEvent {
     /// NPC instance id, not a player id. ITEM_PICKED_UP: the item
     /// instance id, not a player id. ITEM_DROPPED, WORLD_ITEM_DROPPED
     /// and WORLD_ITEM_REMOVED: the drop's container id, not a player id.
+    /// PARTY_CREATED, PARTY_JOINED and PARTY_LEFT: the party id, not a
+    /// player id (see `code` for the player, on the latter two).
     pub player: u64,
     /// UTF-8, NUL-terminated (cut short if needed). CONNECTED: the realm.
     /// DISCONNECTED and REFUSED: the reason. CELL_CLAIMED: the zone.
@@ -321,6 +335,24 @@ impl NexusNetEvent {
             ClientEvent::Notice(Notice::WorldItemRemoved { drop }) => Self {
                 player: *drop,
                 ..Self::new(NEXUS_NET_EVENT_WORLD_ITEM_REMOVED)
+            },
+            ClientEvent::Response {
+                id,
+                response: Response::PartyCreated { party },
+            } => Self {
+                request_id: *id,
+                player: *party,
+                ..Self::new(NEXUS_NET_EVENT_PARTY_CREATED)
+            },
+            ClientEvent::Notice(Notice::PartyJoined { party, player }) => Self {
+                player: *party,
+                cell: [*player as i32, 0, 0],
+                ..Self::new(NEXUS_NET_EVENT_PARTY_JOINED)
+            },
+            ClientEvent::Notice(Notice::PartyLeft { party, player }) => Self {
+                player: *party,
+                cell: [*player as i32, 0, 0],
+                ..Self::new(NEXUS_NET_EVENT_PARTY_LEFT)
             },
             ClientEvent::Corrected { pos, vel, airborne } => Self {
                 pos: *pos,
@@ -797,6 +829,45 @@ pub unsafe extern "C" fn nexus_net_encode_drop_item(slot: u16, out: *mut u8, cap
     write_out(&encode(&Request::DropItem { slot }), out, cap)
 }
 
+/// Encodes a CreateParty request for [`nexus_net_send_request`]: creates
+/// a new party with the sender as its sole member and leader. The
+/// server answers with a PARTY_CREATED event, or REFUSED. Returns its
+/// length, or 0 if `out` is too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_create_party(out: *mut u8, cap: usize) -> usize {
+    write_out(&encode(&Request::CreateParty), out, cap)
+}
+
+/// Encodes an InviteToParty request for [`nexus_net_send_request`]:
+/// invites player `target` into the sender's own current party. The
+/// server answers with a plain OK event, or REFUSED. Returns its
+/// length, or 0 if `out` is too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_invite_to_party(
+    target: u64,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    write_out(&encode(&Request::InviteToParty { target }), out, cap)
+}
+
+/// Encodes a LeaveParty request for [`nexus_net_send_request`]: leaves
+/// the sender's own current party. The server answers with a plain OK
+/// event, or REFUSED. Returns its length, or 0 if `out` is too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_leave_party(out: *mut u8, cap: usize) -> usize {
+    write_out(&encode(&Request::LeaveParty), out, cap)
+}
+
 /// Records one frame of the player's input after the game moved their
 /// character with it: the requested direction in world XY (length up to
 /// 1), the frame's length in seconds, and whether jump was pressed
@@ -1085,6 +1156,52 @@ mod tests {
             NexusNetEvent::from_single(&ClientEvent::Notice(Notice::WorldItemRemoved { drop: 42 }));
         assert_eq!(world_removed.kind, NEXUS_NET_EVENT_WORLD_ITEM_REMOVED);
         assert_eq!(world_removed.player, 42);
+    }
+
+    #[test]
+    fn party_requests_encode() {
+        let mut out = [0u8; 32];
+
+        let n = unsafe { nexus_net_encode_create_party(out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(decode::<Request>(&out[..n]), Some(Request::CreateParty));
+
+        let n = unsafe { nexus_net_encode_invite_to_party(2, out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::InviteToParty { target: 2 })
+        );
+
+        let n = unsafe { nexus_net_encode_leave_party(out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(decode::<Request>(&out[..n]), Some(Request::LeaveParty));
+    }
+
+    #[test]
+    fn party_response_and_notices_carry_their_fields() {
+        let created = NexusNetEvent::from_single(&ClientEvent::Response {
+            id: 12,
+            response: Response::PartyCreated { party: 7 },
+        });
+        assert_eq!(created.kind, NEXUS_NET_EVENT_PARTY_CREATED);
+        assert_eq!(created.player, 7);
+
+        let joined = NexusNetEvent::from_single(&ClientEvent::Notice(Notice::PartyJoined {
+            party: 7,
+            player: 2,
+        }));
+        assert_eq!(joined.kind, NEXUS_NET_EVENT_PARTY_JOINED);
+        assert_eq!(joined.player, 7);
+        assert_eq!(joined.cell[0], 2);
+
+        let left = NexusNetEvent::from_single(&ClientEvent::Notice(Notice::PartyLeft {
+            party: 7,
+            player: 2,
+        }));
+        assert_eq!(left.kind, NEXUS_NET_EVENT_PARTY_LEFT);
+        assert_eq!(left.player, 7);
+        assert_eq!(left.cell[0], 2);
     }
 
     #[test]
