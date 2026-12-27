@@ -8,17 +8,18 @@
 //! world and the persistence tier move in behind the same `Realm` interface
 //! later.
 //!
-//! As of this pass, `ClaimCell` is the first gameplay-system chokepoint
-//! actually wired into a live server: it spends real Shards through
-//! `nexus_economy::Ledger` and records real ownership through
+//! Four gameplay-system chokepoint crates are wired into a live server so
+//! far: `nexus_economy`/`nexus_claims` (`ClaimCell` spends real Shards
+//! through `nexus_economy::Ledger` and records real ownership through
 //! `nexus_claims::ClaimStore`, rather than the free, zone-unaware
-//! `HashMap<CellRef, PlayerId>` this crate used before. The other seven
-//! chokepoint crates (`nexus_progression`, `nexus_quests`, `nexus_combat`,
+//! `HashMap<CellRef, PlayerId>` this crate used before), and now
+//! `nexus_progression`/`nexus_quests` (`UnlockNode`, `AcceptQuest` and
+//! `TurnInQuest`). The remaining four chokepoint crates (`nexus_combat`,
 //! `nexus_equipment`, `nexus_inventory`, `nexus_social`, and the rest of
 //! `nexus_claims` itself — upkeep, release, ore yield) are still not
-//! wired here; this is a first, deliberately narrow slice, not the whole
-//! job. Known limits of this slice, to revisit when the next chokepoint
-//! gets wired in:
+//! wired here; this is still a narrow, incremental slice, not the whole
+//! job. Known limits of what's wired so far, to revisit as the next
+//! chokepoint gets wired in:
 //! - One realm, one `ClaimStore`: `CellId` has no zone field, so two
 //!   zones in the same realm with overlapping cell coordinates would
 //!   collide. Every launch realm currently defines exactly one sandbox
@@ -28,9 +29,18 @@
 //!   in too, which this slice deliberately doesn't do.
 //! - Ore yield, upkeep payment and claim release aren't exposed over the
 //!   network yet, only the initial stake.
-//! - The Shard wallet and the claim store are in-memory only, same as
-//!   the claims they replace were — persisting them alongside the zone
-//!   edit logs `save()` already handles is a follow-up.
+//! - `nexus_progression`'s skill tree and `nexus_quests`' quest table are
+//!   empty by default ([`RealmState::new`]): the design docs' actual
+//!   trees and quests are content to author, not this crate's job to
+//!   invent, so a realm has nothing to unlock or accept until
+//!   [`RealmState::with_skill_tree`]/[`RealmState::with_quests`] installs
+//!   some. `request_respec_node` and party-shared quest objective
+//!   progress (needs `nexus_social`) aren't exposed over the network
+//!   either, only unlock/accept/turn-in.
+//! - The Shard wallet, claim store, skill-tree state and quest log are
+//!   all in-memory only, same as the claims they replace were —
+//!   persisting them alongside the zone edit logs `save()` already
+//!   handles is a follow-up.
 
 pub mod movement;
 pub mod terrain;
@@ -47,6 +57,8 @@ use nexus_net::{
     ZONE_EDITS_PER_NOTICE,
 };
 use nexus_physics::{CharacterState, MoveInput, MoveMode};
+use nexus_progression::{ProgressionStore, SkillTreeTable};
+use nexus_quests::{LevelTable, QuestEventKind, QuestStore, QuestTable};
 use nexus_social::GroupRef;
 use nexus_world::{ChunkCoord, ChunkRange};
 use serde::Deserialize;
@@ -204,6 +216,12 @@ pub struct RealmState {
     /// (ADR-017). Shared by every chokepoint this realm wires in that
     /// touches Shards, `ClaimStore::request_claim_cell` first among them.
     economy: Ledger,
+    /// Skill trees and every player's unlocked nodes/skill points
+    /// (ADR-018) — empty tree by default, see this module's doc comment.
+    progression: ProgressionStore,
+    /// Quests, XP/leveling and every player's quest log (ADR-019) —
+    /// empty quest table by default, see this module's doc comment.
+    quests: QuestStore,
     /// Players who have reported a move.
     players: HashMap<PlayerId, Player>,
     radius: u32,
@@ -292,6 +310,16 @@ impl RealmState {
             def,
             claims: ClaimStore::new(OreTable::default()),
             economy: Ledger::new(),
+            // Empty by default: no skill tree or quest content is
+            // authored yet (see this module's doc comment). An empty
+            // `Vec` always validates, so these never fail.
+            progression: ProgressionStore::new(
+                SkillTreeTable::build(Vec::new()).expect("an empty skill tree always validates"),
+            ),
+            quests: QuestStore::new(
+                QuestTable::build(Vec::new()).expect("an empty quest table always validates"),
+                LevelTable::new(1),
+            ),
             players: HashMap::new(),
             radius: DEFAULT_INTEREST_RADIUS,
             clock: 0.0,
@@ -329,6 +357,25 @@ impl RealmState {
             let all = self.zones[i].all_chunks();
             self.remesh(i, all);
         }
+        self
+    }
+
+    /// Installs this realm's skill tree, replacing the empty one
+    /// [`RealmState::new`] starts with. Any player state already recorded
+    /// against the old tree (unlocks, skill points) is kept as-is —
+    /// installing a tree mid-flight is a test/tooling convenience, not a
+    /// live content-reload story (that's a separate follow-up).
+    pub fn with_skill_tree(mut self, tree: SkillTreeTable) -> Self {
+        self.progression = ProgressionStore::new(tree);
+        self
+    }
+
+    /// Installs this realm's quest table and level curve, replacing the
+    /// empty ones [`RealmState::new`] starts with. Same caveat as
+    /// [`RealmState::with_skill_tree`] about player state already
+    /// recorded.
+    pub fn with_quests(mut self, quests: QuestTable, levels: LevelTable) -> Self {
+        self.quests = QuestStore::new(quests, levels);
         self
     }
 
@@ -882,6 +929,76 @@ impl Realm for RealmState {
                 }
             }
             Request::GetBalance => (Response::Balance(self.economy.balance(player)), Vec::new()),
+            Request::UnlockNode(node) => {
+                match self
+                    .progression
+                    .request_unlock_node(&mut self.economy, player, *node)
+                {
+                    Ok(()) => (Response::Ok, Vec::new()),
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::AcceptQuest(quest) => {
+                // One realm per server, so this realm's own id is the
+                // only `current_realm` a quest's `realm_scope` can match.
+                let level = self.progression.progression(player).level;
+                let epoch = self.now_epoch();
+                match self.quests.request_accept_quest(
+                    player,
+                    *quest,
+                    level,
+                    Some(self.def.realm.as_str()),
+                    epoch,
+                ) {
+                    Ok(()) => (Response::Ok, Vec::new()),
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::TurnInQuest(quest) => {
+                let epoch = self.now_epoch();
+                match self.quests.request_turn_in(
+                    &mut self.economy,
+                    &mut self.progression,
+                    player,
+                    *quest,
+                    epoch,
+                ) {
+                    Ok(event) => {
+                        let QuestEventKind::TurnedIn {
+                            xp,
+                            shards,
+                            levels_gained,
+                        } = event.payload.kind
+                        else {
+                            unreachable!("request_turn_in's own event is always TurnedIn")
+                        };
+                        (
+                            Response::QuestTurnedIn {
+                                xp,
+                                shards,
+                                levels_gained,
+                            },
+                            Vec::new(),
+                        )
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
         }
     }
 
@@ -1171,6 +1288,130 @@ mod tests {
         );
         claim(&mut r, 1, cell(2));
         assert_eq!(r.handle(1, &Request::GetBalance).0, Response::Balance(0));
+    }
+
+    /// A one-node tree, free of a level or Shard gate, for progression
+    /// tests that don't care about those checks (covered already by
+    /// `nexus_progression`'s own unit tests).
+    fn one_free_node() -> SkillTreeTable {
+        use nexus_progression::{NodeEffect, SkillNodeDef};
+        SkillTreeTable::build(vec![SkillNodeDef {
+            node_id: 1,
+            tree_id: "Combat".to_string(),
+            tier: 0,
+            prerequisites: vec![],
+            min_level: None,
+            skill_point_cost: 0,
+            shard_cost: None,
+            effect: NodeEffect::PassiveTrait {
+                trait_id: "iron_grip".to_string(),
+            },
+        }])
+        .unwrap()
+    }
+
+    #[test]
+    fn unlocking_a_free_node_succeeds_and_a_second_attempt_is_refused() {
+        let mut r = realm().with_skill_tree(one_free_node());
+        assert_eq!(r.handle(1, &Request::UnlockNode(1)).0, Response::Ok);
+        assert!(matches!(
+            r.handle(1, &Request::UnlockNode(1)).0,
+            Response::Refused { .. }
+        ));
+        assert!(matches!(
+            r.handle(1, &Request::UnlockNode(999)).0,
+            Response::Refused { .. }
+        ));
+    }
+
+    /// A single quest with a `KillCount` objective and a Shard+XP reward —
+    /// enough to drive accept/turn-in through the server without needing
+    /// real content (quest/skill-tree data is a content-authoring job,
+    /// not this crate's — see this module's doc comment).
+    fn one_quest() -> QuestTable {
+        use nexus_quests::{ObjectiveDef, QuestDef, QuestGiverRef, RepeatRule, RewardBundle};
+        QuestTable::build(vec![QuestDef {
+            quest_id: 1,
+            giver: QuestGiverRef::Board("concourse_board".to_string()),
+            realm_scope: None,
+            prerequisites: vec![],
+            min_level: None,
+            objectives: vec![ObjectiveDef::KillCount {
+                target: "wolf".to_string(),
+                count: 1,
+            }],
+            rewards: RewardBundle {
+                xp: 500,
+                shards: Some(15),
+                items: vec![],
+                bonus_skill_points: 0,
+                sets_flags: vec![],
+            },
+            repeatable: RepeatRule::Once,
+            party_shareable: false,
+        }])
+        .unwrap()
+    }
+
+    #[test]
+    fn accepting_a_quest_then_turning_it_in_before_objectives_are_met_is_refused() {
+        let mut r = realm().with_quests(one_quest(), LevelTable::new(1).with_threshold(1_000));
+        assert_eq!(r.handle(1, &Request::AcceptQuest(1)).0, Response::Ok);
+        assert!(matches!(
+            r.handle(1, &Request::TurnInQuest(1)).0,
+            Response::Refused { .. }
+        ));
+        // Re-accepting while already active is refused too.
+        assert!(matches!(
+            r.handle(1, &Request::AcceptQuest(1)).0,
+            Response::Refused { .. }
+        ));
+    }
+
+    #[test]
+    fn a_zero_target_quest_turns_in_right_after_accept() {
+        // This quest's objective needs a real kill-resolution join point
+        // (`nexus_quests::QuestStore::report_kill_progress`, combat doc
+        // §5) that nothing in `nexus_server` calls yet — combat isn't
+        // wired in this pass. A `KillCount` with `count: 0` is already
+        // satisfied the moment it's accepted (0 progress >= a 0 target),
+        // so that's what this test turns in, to exercise the reward
+        // settlement (XP, Shards, level-up) through the server's own
+        // request/response path without needing progress reporting.
+        use nexus_quests::{ObjectiveDef, QuestDef, QuestGiverRef, RepeatRule, RewardBundle};
+        let table = QuestTable::build(vec![QuestDef {
+            quest_id: 2,
+            giver: QuestGiverRef::Board("concourse_board".to_string()),
+            realm_scope: None,
+            prerequisites: vec![],
+            min_level: None,
+            objectives: vec![ObjectiveDef::KillCount {
+                target: "none".to_string(),
+                count: 0,
+            }],
+            rewards: RewardBundle {
+                xp: 500,
+                shards: Some(15),
+                items: vec![],
+                bonus_skill_points: 0,
+                sets_flags: vec![],
+            },
+            repeatable: RepeatRule::Once,
+            party_shareable: false,
+        }])
+        .unwrap();
+        let mut r = realm().with_quests(table, LevelTable::new(1).with_threshold(200));
+
+        assert_eq!(r.handle(7, &Request::AcceptQuest(2)).0, Response::Ok);
+        assert_eq!(
+            r.handle(7, &Request::TurnInQuest(2)).0,
+            Response::QuestTurnedIn {
+                xp: 500,
+                shards: Some(15),
+                levels_gained: 1, // 500 xp crosses the 200 threshold
+            }
+        );
+        assert_eq!(r.shard_balance(7), 15);
     }
 
     #[test]

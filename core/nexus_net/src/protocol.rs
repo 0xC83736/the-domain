@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 6;
+pub const PROTOCOL_VERSION: u64 = 7;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -23,6 +23,15 @@ pub const CHANNEL_SNAPSHOTS: u8 = 2;
 
 /// A player, as named by their connect ticket.
 pub type PlayerId = u64;
+
+/// A skill-tree node id (`nexus_progression::NodeId`, kept as a plain
+/// `u32` here rather than a dependency on that crate — same reasoning
+/// `nexus_quests::QuestId` gives for staying leaf-crate-local).
+pub type NodeId = u32;
+
+/// A quest id (`nexus_quests::QuestId`), likewise kept local rather than
+/// pulling that crate into the wire layer.
+pub type QuestId = u32;
 
 /// Chosen by the client, unique per connection; echoed in the response.
 pub type RequestId = u32;
@@ -57,6 +66,21 @@ pub enum Request {
     SyncZone(String),
     /// My current Shard balance ([`Response::Balance`], ADR-017).
     GetBalance,
+    /// Unlocks a skill-tree node, spending skill points and (if the node
+    /// has one) Shards (`nexus_progression`, ADR-018). Refused as
+    /// [`Response::Refused`] if a prerequisite, level, skill-point or
+    /// Shard check fails.
+    UnlockNode(NodeId),
+    /// Starts a quest (`nexus_quests`, ADR-019). Refused as
+    /// [`Response::Refused`] if it's already active/completed/on
+    /// cooldown, a prerequisite or level gate isn't met, or it's scoped
+    /// to a different realm than this one.
+    AcceptQuest(QuestId),
+    /// Turns in a quest whose objectives are all complete, settling its
+    /// XP, Shard reward and any level-up in one call
+    /// ([`Response::QuestTurnedIn`]). Refused if the quest isn't active
+    /// for this player or its objectives aren't finished yet.
+    TurnInQuest(QuestId),
 }
 
 /// One sphere edit to a sandbox zone, named by its persistence id
@@ -108,6 +132,13 @@ pub enum Response {
     },
     /// Answers GetBalance: this player's current Shard balance.
     Balance(u64),
+    /// Answers TurnInQuest: the XP and Shards it paid out, and how many
+    /// levels that XP crossed (0 if none).
+    QuestTurnedIn {
+        xp: u64,
+        shards: Option<u64>,
+        levels_gained: u32,
+    },
 }
 
 #[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
@@ -377,6 +408,37 @@ mod tests {
         let r = ServerMessage::Response {
             id: 3,
             response: Response::Balance(150),
+        };
+        assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+    }
+
+    #[test]
+    fn progression_and_quest_requests_round_trip() {
+        let m = ClientMessage::Request {
+            id: 5,
+            request: Request::UnlockNode(42),
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 6,
+            request: Request::AcceptQuest(7),
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 7,
+            request: Request::TurnInQuest(7),
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let r = ServerMessage::Response {
+            id: 7,
+            response: Response::QuestTurnedIn {
+                xp: 500,
+                shards: Some(15),
+                levels_gained: 1,
+            },
         };
         assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
     }
