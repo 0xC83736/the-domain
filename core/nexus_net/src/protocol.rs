@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 8;
+pub const PROTOCOL_VERSION: u64 = 9;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -59,6 +59,18 @@ pub enum DamageType {
     /// target wears.
     True,
 }
+
+/// A container id (`nexus_inventory::ContainerId`), likewise kept local
+/// rather than pulling that crate into the wire layer. Identifies a
+/// player's own bag (never sent — the server always resolves "your bag"
+/// from the sender) or a world-loot drop (sent, since a client has to
+/// name which drop it's picking up).
+pub type ContainerId = u64;
+
+/// An item instance id (`nexus_inventory::ItemInstanceId`), likewise
+/// kept local. Opaque here, same as in `nexus_inventory` itself: no
+/// itemization catalog exists yet to look anything up in (ADR-023).
+pub type ItemInstanceId = u64;
 
 /// Chosen by the client, unique per connection; echoed in the response.
 pub type RequestId = u32;
@@ -133,6 +145,25 @@ pub enum Request {
         range_cm: f32,
         damage_type: DamageType,
     },
+    /// Reorders two slots within the sender's own bag (`nexus_inventory`,
+    /// ADR-023). Refused if `from_slot` is empty or `to_slot` is already
+    /// occupied — merging onto an occupied slot is `TransferItem`'s job
+    /// (not yet exposed here, see this crate's module doc comment), not
+    /// a move's.
+    MoveItem { from_slot: u16, to_slot: u16 },
+    /// Claims a world-loot drop into a slot in the sender's own bag.
+    /// Refused if `drop` isn't a known drop, is too far from the
+    /// sender's own (server-known) position to reach, or `destination_slot`
+    /// is already occupied.
+    PickupItem {
+        drop: ContainerId,
+        destination_slot: u16,
+    },
+    /// Drops the item in bag slot `slot` onto the ground at the sender's
+    /// own (server-known) position, answered as
+    /// [`Response::ItemDropped`] and announced to nearby players as
+    /// [`Notice::WorldItemDropped`]. Refused if `slot` is empty.
+    DropItem { slot: u16 },
 }
 
 /// One sphere edit to a sandbox zone, named by its persistence id
@@ -199,6 +230,18 @@ pub enum Response {
         target_health_remaining: f32,
         kill: Option<KillOutcome>,
     },
+    /// Answers PickupItem: what was actually picked up (so the client
+    /// can render it without waiting on anything else).
+    ItemPickedUp {
+        item_instance_id: ItemInstanceId,
+        stack_count: u32,
+    },
+    /// Answers DropItem: the id of the new world-loot container, so the
+    /// dropper can refer back to their own drop (e.g. to cancel showing
+    /// a "pick it back up" prompt once it despawns).
+    ItemDropped {
+        drop: ContainerId,
+    },
 }
 
 /// What a lethal [`Request::ResolveHit`] paid out — mirrors
@@ -257,6 +300,20 @@ pub enum Notice {
     NpcKilled {
         instance: NpcInstanceId,
         enemy_id: EnemyId,
+    },
+    /// A world-loot drop appeared at `pos` (`DropItem`, or in future a
+    /// chest/kill), sent to everyone near enough to see it.
+    WorldItemDropped {
+        drop: ContainerId,
+        item_instance_id: ItemInstanceId,
+        stack_count: u32,
+        pos: [f32; 3],
+    },
+    /// A world-loot drop is gone (picked up), sent to everyone who could
+    /// have seen it, so their client despawns it even if they weren't
+    /// the one who picked it up.
+    WorldItemRemoved {
+        drop: ContainerId,
     },
 }
 
@@ -555,6 +612,59 @@ mod tests {
             instance: 42,
             enemy_id: 1,
         });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+    }
+
+    #[test]
+    fn inventory_requests_responses_and_notices_round_trip() {
+        let m = ClientMessage::Request {
+            id: 9,
+            request: Request::MoveItem {
+                from_slot: 0,
+                to_slot: 5,
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 10,
+            request: Request::PickupItem {
+                drop: 42,
+                destination_slot: 0,
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 11,
+            request: Request::DropItem { slot: 3 },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let r = ServerMessage::Response {
+            id: 10,
+            response: Response::ItemPickedUp {
+                item_instance_id: 77,
+                stack_count: 5,
+            },
+        };
+        assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+
+        let r = ServerMessage::Response {
+            id: 11,
+            response: Response::ItemDropped { drop: 42 },
+        };
+        assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+
+        let n = ServerMessage::Notice(Notice::WorldItemDropped {
+            drop: 42,
+            item_instance_id: 77,
+            stack_count: 5,
+            pos: [1.0, 2.0, 3.0],
+        });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+
+        let n = ServerMessage::Notice(Notice::WorldItemRemoved { drop: 42 });
         assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
     }
 

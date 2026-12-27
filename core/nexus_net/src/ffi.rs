@@ -60,6 +60,17 @@ pub const NEXUS_NET_EVENT_HIT_RESOLVED: u32 = 12;
 /// A notice that an NPC instance died (seen by anyone near it): `player`
 /// the instance id, `code` the enemy id.
 pub const NEXUS_NET_EVENT_NPC_KILLED: u32 = 13;
+/// A response to PickupItem: `player` the item instance id (not a
+/// player id), `code` the stack count.
+pub const NEXUS_NET_EVENT_ITEM_PICKED_UP: u32 = 14;
+/// A response to DropItem: `player` the new drop's container id (not a
+/// player id).
+pub const NEXUS_NET_EVENT_ITEM_DROPPED: u32 = 15;
+/// A world-loot drop appeared: `player` the container id, `cell[0]` the
+/// item instance id, `code` the stack count, `pos` where it landed.
+pub const NEXUS_NET_EVENT_WORLD_ITEM_DROPPED: u32 = 16;
+/// A world-loot drop is gone: `player` the container id.
+pub const NEXUS_NET_EVENT_WORLD_ITEM_REMOVED: u32 = 17;
 
 pub const NEXUS_NET_CLAIM_GRANTED: u32 = 0;
 pub const NEXUS_NET_CLAIM_ALREADY_YOURS: u32 = 1;
@@ -76,13 +87,16 @@ pub struct NexusNetEvent {
     pub request_id: u32,
     /// CLAIM_RESULT: a NEXUS_NET_CLAIM_* value. QUEST_TURNED_IN: levels
     /// gained (0 if none). HIT_RESOLVED: 1 if the hit was lethal, else 0.
+    /// ITEM_PICKED_UP and WORLD_ITEM_DROPPED: the stack count.
     pub code: u32,
     /// CELL_CLAIMED: the cell. HIT_RESOLVED (lethal only): `[0]` the
-    /// enemy id. NPC_KILLED: `[0]` the enemy id.
+    /// enemy id. NPC_KILLED: `[0]` the enemy id. WORLD_ITEM_DROPPED:
+    /// `[0]` the item instance id.
     pub cell: [i32; 3],
     /// CORRECTED: where the character should be (world cm). TERRAIN_EDITED:
     /// the edit's centre. HIT_RESOLVED (lethal only): `[0]` the XP
-    /// awarded, `[1]` the levels gained.
+    /// awarded, `[1]` the levels gained. WORLD_ITEM_DROPPED: where it
+    /// landed.
     pub pos: [f32; 3],
     /// TERRAIN_EDITED: the edit's radius. QUEST_TURNED_IN: the XP
     /// awarded. HIT_RESOLVED: the damage dealt.
@@ -93,7 +107,9 @@ pub struct NexusNetEvent {
     /// CONNECTED: this player. CLAIM_RESULT and CELL_CLAIMED: the cell's
     /// owner. BALANCE: the Shard amount, not a player id. QUEST_TURNED_IN:
     /// the Shards awarded (0 if none), not a player id. NPC_KILLED: the
-    /// NPC instance id, not a player id.
+    /// NPC instance id, not a player id. ITEM_PICKED_UP: the item
+    /// instance id, not a player id. ITEM_DROPPED, WORLD_ITEM_DROPPED
+    /// and WORLD_ITEM_REMOVED: the drop's container id, not a player id.
     pub player: u64,
     /// UTF-8, NUL-terminated (cut short if needed). CONNECTED: the realm.
     /// DISCONNECTED and REFUSED: the reason. CELL_CLAIMED: the zone.
@@ -268,6 +284,43 @@ impl NexusNetEvent {
                 player: *instance,
                 code: *enemy_id,
                 ..Self::new(NEXUS_NET_EVENT_NPC_KILLED)
+            },
+            ClientEvent::Response {
+                id,
+                response:
+                    Response::ItemPickedUp {
+                        item_instance_id,
+                        stack_count,
+                    },
+            } => Self {
+                request_id: *id,
+                player: *item_instance_id,
+                code: *stack_count,
+                ..Self::new(NEXUS_NET_EVENT_ITEM_PICKED_UP)
+            },
+            ClientEvent::Response {
+                id,
+                response: Response::ItemDropped { drop },
+            } => Self {
+                request_id: *id,
+                player: *drop,
+                ..Self::new(NEXUS_NET_EVENT_ITEM_DROPPED)
+            },
+            ClientEvent::Notice(Notice::WorldItemDropped {
+                drop,
+                item_instance_id,
+                stack_count,
+                pos,
+            }) => Self {
+                player: *drop,
+                cell: [*item_instance_id as i32, 0, 0],
+                code: *stack_count,
+                pos: *pos,
+                ..Self::new(NEXUS_NET_EVENT_WORLD_ITEM_DROPPED)
+            },
+            ClientEvent::Notice(Notice::WorldItemRemoved { drop }) => Self {
+                player: *drop,
+                ..Self::new(NEXUS_NET_EVENT_WORLD_ITEM_REMOVED)
             },
             ClientEvent::Corrected { pos, vel, airborne } => Self {
                 pos: *pos,
@@ -691,6 +744,59 @@ pub unsafe extern "C" fn nexus_net_encode_resolve_hit(
     )
 }
 
+/// Encodes a MoveItem request for [`nexus_net_send_request`]: reorders
+/// two slots within the sender's own bag. The server answers with a
+/// plain OK event, or REFUSED. Returns its length, or 0 if `out` is too
+/// small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_move_item(
+    from_slot: u16,
+    to_slot: u16,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    write_out(&encode(&Request::MoveItem { from_slot, to_slot }), out, cap)
+}
+
+/// Encodes a PickupItem request for [`nexus_net_send_request`]: claims
+/// world-loot drop `drop` into the sender's own bag at
+/// `destination_slot`. The server answers with an ITEM_PICKED_UP event,
+/// or REFUSED. Returns its length, or 0 if `out` is too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_pickup_item(
+    drop: u64,
+    destination_slot: u16,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    write_out(
+        &encode(&Request::PickupItem {
+            drop,
+            destination_slot,
+        }),
+        out,
+        cap,
+    )
+}
+
+/// Encodes a DropItem request for [`nexus_net_send_request`]: drops the
+/// item in bag slot `slot` onto the ground. The server answers with an
+/// ITEM_DROPPED event, or REFUSED. Returns its length, or 0 if `out` is
+/// too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_drop_item(slot: u16, out: *mut u8, cap: usize) -> usize {
+    write_out(&encode(&Request::DropItem { slot }), out, cap)
+}
+
 /// Records one frame of the player's input after the game moved their
 /// character with it: the requested direction in world XY (length up to
 /// 1), the frame's length in seconds, and whether jump was pressed
@@ -908,6 +1014,77 @@ mod tests {
             nexus_net_encode_resolve_hit(42, 20.0, 500.0, 999, out.as_mut_ptr(), out.len())
         };
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn inventory_requests_encode() {
+        let mut out = [0u8; 32];
+
+        let n = unsafe { nexus_net_encode_move_item(0, 5, out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::MoveItem {
+                from_slot: 0,
+                to_slot: 5
+            })
+        );
+
+        let n = unsafe { nexus_net_encode_pickup_item(42, 0, out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::PickupItem {
+                drop: 42,
+                destination_slot: 0
+            })
+        );
+
+        let n = unsafe { nexus_net_encode_drop_item(3, out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::DropItem { slot: 3 })
+        );
+    }
+
+    #[test]
+    fn inventory_responses_and_notices_carry_their_fields() {
+        let picked_up = NexusNetEvent::from_single(&ClientEvent::Response {
+            id: 10,
+            response: Response::ItemPickedUp {
+                item_instance_id: 77,
+                stack_count: 5,
+            },
+        });
+        assert_eq!(picked_up.kind, NEXUS_NET_EVENT_ITEM_PICKED_UP);
+        assert_eq!(picked_up.player, 77);
+        assert_eq!(picked_up.code, 5);
+
+        let dropped = NexusNetEvent::from_single(&ClientEvent::Response {
+            id: 11,
+            response: Response::ItemDropped { drop: 42 },
+        });
+        assert_eq!(dropped.kind, NEXUS_NET_EVENT_ITEM_DROPPED);
+        assert_eq!(dropped.player, 42);
+
+        let world_dropped =
+            NexusNetEvent::from_single(&ClientEvent::Notice(Notice::WorldItemDropped {
+                drop: 42,
+                item_instance_id: 77,
+                stack_count: 5,
+                pos: [1.0, 2.0, 3.0],
+            }));
+        assert_eq!(world_dropped.kind, NEXUS_NET_EVENT_WORLD_ITEM_DROPPED);
+        assert_eq!(world_dropped.player, 42);
+        assert_eq!(world_dropped.cell[0], 77);
+        assert_eq!(world_dropped.code, 5);
+        assert_eq!(world_dropped.pos, [1.0, 2.0, 3.0]);
+
+        let world_removed =
+            NexusNetEvent::from_single(&ClientEvent::Notice(Notice::WorldItemRemoved { drop: 42 }));
+        assert_eq!(world_removed.kind, NEXUS_NET_EVENT_WORLD_ITEM_REMOVED);
+        assert_eq!(world_removed.player, 42);
     }
 
     #[test]

@@ -25,5 +25,6 @@ nexus_claims      = { path = "../nexus_claims" }
 nexus_progression = { path = "../nexus_progression" }
 nexus_quests      = { path = "../nexus_quests" }
 nexus_combat      = { path = "../nexus_combat" }
+nexus_inventory   = { path = "../nexus_inventory" }
 serde.workspace      = true
 serde_json.workspace = true
