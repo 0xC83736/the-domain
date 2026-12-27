@@ -70,6 +70,13 @@ FONT = eal.load_asset("/Engine/EngineFonts/RobotoDistanceField.RobotoDistanceFie
 TEXT_MAT = None  # set in build(): glowing sign text
 GRID = eal.load_asset("/Engine/EngineMaterials/WorldGridMaterial.WorldGridMaterial")
 
+# Hero-asset swap-in path for gate_regolith(). Not created by this script: a
+# one-time manual import of tools/asset-gen/portals/exports/RegolithGate_Orion.fbx
+# via the Content Browser (Combine Meshes on, so the ~175 sub-objects collapse
+# to one StaticMesh), placed at this path. gate_regolith() checks for it and
+# falls back to its procedural arch when it isn't there yet.
+REGOLITH_HERO_MESH_PATH = "/Game/Regolith/Meshes/SM_RegolithGate_Orion.SM_RegolithGate_Orion"
+
 
 # --------------------------------------------------------------------------
 # Realm manifest
@@ -290,6 +297,24 @@ class Gate:
         return self.part(pos, size, mat or self.glow_mi, mesh=mesh, x=x, z=z, collision=False)
 
     # Field shapes -----------------------------------------------------------
+    def hero_mesh(self, label, static_mesh, scale=1.0, z_offset=0.0, materials=None):
+        """Places one pre-authored hero static mesh at the gate's origin, facing
+        out along local +X (away from the plaza) the same way procedural gate
+        parts do. Used in place of a gate_*() function's procedural geometry
+        once that gate has a real imported asset; see REGOLITH_HERO_MESH_PATH."""
+        rotation = unreal.MathLibrary.make_rot_from_zx(self.vec((0, 0, 1)), self.vec((1, 0, 0)))
+        loc = self.world((0, 0, z_offset))
+        world_loc = unreal.Vector(loc[0] * M, loc[1] * M, loc[2] * M)
+        a = actors.spawn_actor_from_class(unreal.StaticMeshActor, world_loc, rotation)
+        smc = a.static_mesh_component
+        smc.set_static_mesh(static_mesh)
+        a.set_actor_scale3d(unreal.Vector(scale, scale, scale))
+        if materials:
+            for i, mat in enumerate(materials):
+                if mat is not None:
+                    smc.set_material(i, mat)
+        return finish(a, label, self.folder)
+
     def field_rect(self, z0, z1, half_w):
         self.glow((0, 0, (z0 + z1) / 2), (0.1, half_w * 2, z1 - z0), mat=self.field_mi)
 
@@ -314,17 +339,28 @@ class Gate:
 
 
 def gate_regolith(g, m):
-    """Lunar frontier: a heavy regolith arch, boulders at its feet, a moon above.
+    """Lunar frontier, now an industrial ore-containment gate.
 
-    Graybox placeholder. tools/asset-gen/portals/regolith_shrine.py builds
-    this gate's intended hero replacement — a bespoke carved-stone shrine
-    arch, per concourse-planet-scale-and-portal-modelling.md §3/§4.1 — as
-    a re-runnable bpy script with its own concept render and FBX/glTF
-    export under that folder. Swapping it in here (replacing this
-    function's basic-shape geometry with a single static-mesh actor
-    importing that export) is a live-editor import step, not something
-    this headless script can do on its own; until then this procedural
-    arch stays the in-game gate."""
+    27 Dec 2026: the realm's hero-portal direction changed from the carved
+    shrine-arch concept (tools/asset-gen/portals/regolith_shrine.py, still
+    present for reference) to an "Orion Mining Corp" ore-containment gate,
+    modelled live in Blender and exported to
+    tools/asset-gen/portals/exports/RegolithGate_Orion.{fbx,glb} (source
+    .blend alongside it). concourse-planet-scale-and-portal-modelling.md
+    needs its §3/§4.1 updated to match — not done yet, flagged here so it
+    isn't lost.
+
+    This function uses that hero mesh if it has been imported into the
+    project as REGOLITH_HERO_MESH_PATH (a one-time Content Browser import
+    this headless script can't do itself — see that constant's comment),
+    and falls back to the original basic-shape procedural arch otherwise,
+    so the gate never goes missing if the import hasn't happened yet."""
+    hero = eal.load_asset(REGOLITH_HERO_MESH_PATH) if eal.does_asset_exist(REGOLITH_HERO_MESH_PATH) else None
+    if hero is not None:
+        g.hero_mesh("Gate_%s_Hero" % g.tag, hero, scale=1.0)
+        g.field_round(6.0, 2.3)  # keep the portal-zone trigger volume the same size/spot
+        return 17.0
+
     R, spring, t = 5.0, 6.0, 1.2
     inner = R - t / 2
     for side in (-1, 1):
