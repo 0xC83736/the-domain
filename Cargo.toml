@@ -16,6 +16,7 @@ members = [
     "core/nexus_equipment",
     "core/nexus_inventory",
     "core/nexus_social",
+    "core/nexus_claims",
 ]
 
 [workspace.package]
