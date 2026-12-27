@@ -1,0 +1,29 @@
+[package]
+name        = "nexus_inventory"
+description = "The Domain — container/slot inventory, world-loot pickup and bank transfer chokepoints (ADR-023)"
+version.workspace    = true
+edition.workspace    = true
+authors.workspace    = true
+license.workspace    = true
+repository.workspace = true
+
+[lib]
+bench = false
+
+# The fifth chokepoint crate (after economy, progression, quests,
+# combat): one Container shape, N owner kinds (inventory-loot-bank-
+# system.md §1), with request_move_item/request_transfer_item/
+# request_expand_container/spawn_world_item/request_pickup_item/
+# request_drop_item as its chokepoints. Depends on nothing but
+# serde/sha2/thiserror — it deliberately does NOT depend on
+# nexus_equipment or any itemization system: an item is an opaque
+# ItemInstanceId here, same "container never decides stacking, it asks
+# the item" discipline the design doc itself states (§2.1), just taken
+# one step further since no ItemDef catalog crate exists yet (see
+# ADR-023). No nexus_net (replication deferred), no party/group crate
+# (DropSource::NpcKill takes a single PlayerId stand-in for a party id).
+[dependencies]
+serde.workspace     = true
+bincode             = { workspace = true, features = ["serde"] }
+sha2.workspace      = true
+thiserror.workspace = true
