@@ -56,6 +56,13 @@ pub enum Reason {
     SkillTraining,
     /// A cosmetic-only purchase (a sink).
     CosmeticPurchase,
+    /// Staking a mining claim cell (`nexus_claims`, mining doc §4) — a
+    /// sink, promoted out of `Other("claim_stake")` once a second caller
+    /// (the realm server's own claim handling) needed the same reason.
+    ClaimStake,
+    /// Extending a claim's upkeep-paid-through epoch (`nexus_claims`,
+    /// mining doc §4's "land/property-tax backlog") — a recurring sink.
+    ClaimUpkeep,
     /// Anything not covered above; carries a short free-text tag so new
     /// callers aren't blocked on a crate release, at the cost of losing
     /// exact grouping in telemetry until it's promoted to its own variant.

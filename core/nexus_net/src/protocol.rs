@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 5;
+pub const PROTOCOL_VERSION: u64 = 6;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -39,7 +39,9 @@ pub struct CellRef {
 /// What a client asks the realm server to do.
 #[derive(Encode, Decode, Clone, Debug, PartialEq)]
 pub enum Request {
-    /// Stake a claim on a cell. (Its Shard cost arrives with nexus_economy.)
+    /// Stake a claim on a cell. Costs Shards (`nexus_economy`,
+    /// `nexus_claims` ADR-025); refused as [`Response::Refused`] if the
+    /// player can't afford it.
     ClaimCell(CellRef),
     /// Sets how this player looks to others: an avatar appearance block,
     /// at most [`MAX_LOOK_BYTES`]. The server doesn't read it; the game
@@ -53,6 +55,8 @@ pub enum Request {
     /// Send me a sandbox zone's whole edit log ([`Notice::ZoneEdits`]), so
     /// my copy of the zone matches the server's.
     SyncZone(String),
+    /// My current Shard balance ([`Response::Balance`], ADR-017).
+    GetBalance,
 }
 
 /// One sphere edit to a sandbox zone, named by its persistence id
@@ -97,10 +101,13 @@ pub enum Response {
     /// Done, nothing more to say (SetLook).
     Ok,
     /// The request was well-formed but this server can't serve it
-    /// (e.g. no such zone in this realm).
+    /// (e.g. no such zone in this realm, or not enough Shards for a
+    /// ClaimCell stake).
     Refused {
         reason: String,
     },
+    /// Answers GetBalance: this player's current Shard balance.
+    Balance(u64),
 }
 
 #[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,6 +365,20 @@ mod tests {
         assert_ne!(look_hash(b"a"), look_hash(b"b"));
         assert_ne!(look_hash(&[]), 0);
         assert_eq!(look_hash(b"same"), look_hash(b"same"));
+    }
+
+    #[test]
+    fn get_balance_round_trips() {
+        let m = ClientMessage::Request {
+            id: 3,
+            request: Request::GetBalance,
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+        let r = ServerMessage::Response {
+            id: 3,
+            response: Response::Balance(150),
+        };
+        assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
     }
 
     #[test]
