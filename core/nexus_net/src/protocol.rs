@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 9;
+pub const PROTOCOL_VERSION: u64 = 10;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -71,6 +71,12 @@ pub type ContainerId = u64;
 /// kept local. Opaque here, same as in `nexus_inventory` itself: no
 /// itemization catalog exists yet to look anything up in (ADR-023).
 pub type ItemInstanceId = u64;
+
+/// A party id (`nexus_social::PartyId`), likewise kept local rather than
+/// pulling that crate into the wire layer. Never sent for "my own
+/// party" (the server always resolves that from the sender), only in
+/// [`Response::PartyCreated`] and party notices.
+pub type PartyId = u64;
 
 /// Chosen by the client, unique per connection; echoed in the response.
 pub type RequestId = u32;
@@ -164,6 +170,21 @@ pub enum Request {
     /// [`Response::ItemDropped`] and announced to nearby players as
     /// [`Notice::WorldItemDropped`]. Refused if `slot` is empty.
     DropItem { slot: u16 },
+    /// Creates a new party with the sender as its sole member and
+    /// leader (`nexus_social`, ADR-024), answered as
+    /// [`Response::PartyCreated`]. Refused if the sender is already in
+    /// a party.
+    CreateParty,
+    /// Invites `target` into the sender's own current party. Refused if
+    /// the sender isn't in a party, `target` is already in one, or the
+    /// party is already at its member cap. Announced to the party's
+    /// members (the new member included) as [`Notice::PartyJoined`].
+    InviteToParty { target: PlayerId },
+    /// Leaves the sender's own current party. If this drops membership
+    /// to one, the party disbands too (`nexus_social`'s own rule, not a
+    /// second request). Announced to any members left behind as
+    /// [`Notice::PartyLeft`]. Refused if the sender isn't in a party.
+    LeaveParty,
 }
 
 /// One sphere edit to a sandbox zone, named by its persistence id
@@ -242,6 +263,10 @@ pub enum Response {
     ItemDropped {
         drop: ContainerId,
     },
+    /// Answers CreateParty: the new party's id.
+    PartyCreated {
+        party: PartyId,
+    },
 }
 
 /// What a lethal [`Request::ResolveHit`] paid out — mirrors
@@ -314,6 +339,19 @@ pub enum Notice {
     /// the one who picked it up.
     WorldItemRemoved {
         drop: ContainerId,
+    },
+    /// `player` joined `party` (via `InviteToParty`), sent to every
+    /// member of that party, the new member included.
+    PartyJoined {
+        party: PartyId,
+        player: PlayerId,
+    },
+    /// `player` left `party` (via `LeaveParty`), sent to whichever
+    /// members are left; not sent at all if the party disbanded (no one
+    /// left to tell — the leaver already has their own response).
+    PartyLeft {
+        party: PartyId,
+        player: PlayerId,
     },
 }
 
@@ -665,6 +703,45 @@ mod tests {
         assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
 
         let n = ServerMessage::Notice(Notice::WorldItemRemoved { drop: 42 });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+    }
+
+    #[test]
+    fn party_requests_responses_and_notices_round_trip() {
+        let m = ClientMessage::Request {
+            id: 12,
+            request: Request::CreateParty,
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 13,
+            request: Request::InviteToParty { target: 2 },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 14,
+            request: Request::LeaveParty,
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let r = ServerMessage::Response {
+            id: 12,
+            response: Response::PartyCreated { party: 7 },
+        };
+        assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+
+        let n = ServerMessage::Notice(Notice::PartyJoined {
+            party: 7,
+            player: 2,
+        });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+
+        let n = ServerMessage::Notice(Notice::PartyLeft {
+            party: 7,
+            player: 2,
+        });
         assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
     }
 

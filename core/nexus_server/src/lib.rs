@@ -8,18 +8,20 @@
 //! world and the persistence tier move in behind the same `Realm` interface
 //! later.
 //!
-//! Six gameplay-system chokepoint crates are wired into a live server so
+//! Seven gameplay-system chokepoint crates are wired into a live server so
 //! far: `nexus_economy`/`nexus_claims` (`ClaimCell` spends real Shards
 //! through `nexus_economy::Ledger` and records real ownership through
 //! `nexus_claims::ClaimStore`, rather than the free, zone-unaware
 //! `HashMap<CellRef, PlayerId>` this crate used before), `nexus_progression`/
 //! `nexus_quests` (`UnlockNode`, `AcceptQuest` and `TurnInQuest`),
 //! `nexus_combat` (`ResolveHit`, settling damage, armor mitigation and kill
-//! rewards through `nexus_combat::CombatStore`), and now `nexus_inventory`
-//! (`MoveItem`, `PickupItem`, `DropItem` through `nexus_inventory::InventoryStore`).
-//! The remaining chokepoint crates (`nexus_social`'s `SocialStore`, and the
-//! rest of `nexus_claims` itself — upkeep, release, ore yield) are still not
-//! wired here; this is still a narrow, incremental slice, not the whole job.
+//! rewards through `nexus_combat::CombatStore`), `nexus_inventory`
+//! (`MoveItem`, `PickupItem`, `DropItem` through `nexus_inventory::InventoryStore`),
+//! and now `nexus_social`'s party half (`CreateParty`, `InviteToParty`,
+//! `LeaveParty` through `nexus_social::SocialStore`). The guild half of
+//! `nexus_social`, and the rest of `nexus_claims` itself — upkeep, release,
+//! ore yield — are still not wired here; this is still a narrow,
+//! incremental slice, not the whole job.
 //! Known limits of what's wired so far, to revisit as the next chokepoint
 //! gets wired in:
 //! - One realm, one `ClaimStore`: `CellId` has no zone field, so two
@@ -73,9 +75,26 @@
 //!   not resolved into real items anywhere yet). [`RealmState::spawn_world_item`]
 //!   is a direct passthrough for tests/tooling, not that roller.
 //! - The Shard wallet, claim store, skill-tree state, quest log, combat
-//!   store and inventory store are all in-memory only, same as the
-//!   claims they replace were — persisting them alongside the zone edit
-//!   logs `save()` already handles is a follow-up.
+//!   store, inventory store and social store are all in-memory only,
+//!   same as the claims they replace were — persisting them alongside
+//!   the zone edit logs `save()` already handles is a follow-up.
+//! - Only the party half of `nexus_social` is wired: `CreateParty`,
+//!   `InviteToParty` and `LeaveParty`. The guild half (`request_create_guild`
+//!   and its own invite/kick/rank-change chokepoints) isn't exposed over
+//!   the network yet — it needs a charter-cost decision first, the same
+//!   kind of gap `nexus_inventory`'s `request_expand_container` has.
+//!   Neither is the quest-sharing extension (`SocialStore::share_objective_progress`,
+//!   which needs hooking into `AcceptQuest`/`TurnInQuest`/`ResolveHit`'s
+//!   quest-progress calls to actually fan progress out to a party) or
+//!   `loot_attribution_target` (which `ResolveHit`'s kill payout doesn't
+//!   consult yet — every kill still credits only the player who landed
+//!   the hit). Party/guild claim ownership (mining doc §14) still isn't
+//!   wired either, for the same reason this module's claims section
+//!   above already names. [`RealmState::player_parties`] exists only
+//!   because `nexus_social::SocialStore` has no public "this player's
+//!   current party" lookup of its own (`party_of` is private to that
+//!   crate) — the same reason [`RealmState::world_item_positions`]
+//!   exists beside `nexus_inventory`.
 
 pub mod movement;
 pub mod terrain;
@@ -100,7 +119,7 @@ use nexus_net::{
 use nexus_physics::{CharacterState, MoveInput, MoveMode};
 use nexus_progression::{ProgressionStore, SkillTreeTable};
 use nexus_quests::{LevelTable, QuestEventKind, QuestStore, QuestTable};
-use nexus_social::GroupRef;
+use nexus_social::{GroupRef, PartyId, SocialStore};
 use nexus_world::{ChunkCoord, ChunkRange};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -287,6 +306,16 @@ pub struct RealmState {
     /// `nexus_inventory` itself tracks no position for a container (see
     /// this module's doc comment).
     world_item_positions: HashMap<ContainerId, [f32; 3]>,
+    /// Parties and guilds and the chokepoints that mutate them
+    /// (ADR-024) — only the party half is wired here, see this module's
+    /// doc comment.
+    social: SocialStore,
+    /// Each player's current party, if any — `nexus_social` itself has
+    /// no public lookup for "this player's current party" (its own
+    /// `party_of` is private to that crate), so this mirrors it here,
+    /// the same reason [`RealmState::world_item_positions`] exists
+    /// beside `nexus_inventory`.
+    player_parties: HashMap<PlayerId, PartyId>,
     /// Players who have reported a move.
     players: HashMap<PlayerId, Player>,
     radius: u32,
@@ -412,6 +441,8 @@ impl RealmState {
             inventory: InventoryStore::new(),
             bags: HashMap::new(),
             world_item_positions: HashMap::new(),
+            social: SocialStore::new(),
+            player_parties: HashMap::new(),
             players: HashMap::new(),
             radius: DEFAULT_INTEREST_RADIUS,
             clock: 0.0,
@@ -1336,6 +1367,105 @@ impl Realm for RealmState {
                     ),
                 }
             }
+            Request::CreateParty => match self.social.request_create_party(player) {
+                Ok(party) => {
+                    self.player_parties.insert(player, party);
+                    (Response::PartyCreated { party }, Vec::new())
+                }
+                Err(e) => (
+                    Response::Refused {
+                        reason: e.to_string(),
+                    },
+                    Vec::new(),
+                ),
+            },
+            Request::InviteToParty { target } => {
+                let Some(&party) = self.player_parties.get(&player) else {
+                    return (
+                        Response::Refused {
+                            reason: "you're not in a party".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                match self.social.request_invite_to_party(party, *target) {
+                    Ok(()) => {
+                        self.player_parties.insert(*target, party);
+                        let to = self
+                            .social
+                            .party(party)
+                            .map(|p| p.members.clone())
+                            .unwrap_or_default();
+                        (
+                            Response::Ok,
+                            vec![Outgoing {
+                                to,
+                                notice: Notice::PartyJoined {
+                                    party,
+                                    player: *target,
+                                },
+                            }],
+                        )
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::LeaveParty => {
+                let Some(&party) = self.player_parties.get(&player) else {
+                    return (
+                        Response::Refused {
+                            reason: "you're not in a party".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                // Capture the full roster before leaving: a disbanding
+                // leave (membership drops to one) removes the party from
+                // the store entirely, so there'd be nothing left to
+                // query afterward.
+                let before_members = self
+                    .social
+                    .party(party)
+                    .map(|p| p.members.clone())
+                    .unwrap_or_default();
+                match self.social.request_leave_party(party, player) {
+                    Ok(()) => {
+                        self.player_parties.remove(&player);
+                        let still_exists = self.social.party(party).is_some();
+                        let to: Vec<PlayerId> = before_members
+                            .into_iter()
+                            .filter(|m| *m != player && still_exists)
+                            .collect();
+                        if !still_exists {
+                            // Disbanded: nobody is in this party anymore
+                            // (see this module's doc comment for why
+                            // only this leave arm has to clean up more
+                            // than its own entry).
+                            self.player_parties.retain(|_, p| *p != party);
+                        }
+                        let out = if to.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![Outgoing {
+                                to,
+                                notice: Notice::PartyLeft { party, player },
+                            }]
+                        };
+                        (Response::Ok, out)
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
         }
     }
 
@@ -1512,6 +1642,7 @@ pub fn default_data_dir(realm: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nexus_social::SocialError;
 
     fn realm() -> RealmState {
         RealmState::new(RealmDef::builtin("Regolith")).with_interest_radius(2)
@@ -2233,6 +2364,85 @@ mod tests {
             .sum::<f32>()
             .sqrt();
         assert!((250.0..=310.0).contains(&moved), "{moved}");
+    }
+
+    #[test]
+    fn creating_a_party_then_inviting_notifies_every_current_member() {
+        let mut r = realm();
+        let (resp, out) = r.handle(1, &Request::CreateParty);
+        let Response::PartyCreated { party } = resp else {
+            panic!("expected PartyCreated, got {resp:?}");
+        };
+        assert!(out.is_empty(), "no one else to notify yet");
+
+        // Inviting without first creating/being in a party is refused.
+        assert_eq!(
+            r.handle(2, &Request::InviteToParty { target: 3 }).0,
+            Response::Refused {
+                reason: "you're not in a party".into()
+            }
+        );
+
+        let (resp, out) = r.handle(1, &Request::InviteToParty { target: 2 });
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, vec![1, 2]);
+        assert_eq!(out[0].notice, Notice::PartyJoined { party, player: 2 });
+
+        // Someone already in a party can't create or join another.
+        assert_eq!(
+            r.handle(2, &Request::CreateParty).0,
+            Response::Refused {
+                reason: SocialError::AlreadyInAParty(2).to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn leaving_down_to_one_member_disbands_the_party_and_notifies_nobody() {
+        let mut r = realm();
+        r.handle(1, &Request::CreateParty);
+        r.handle(1, &Request::InviteToParty { target: 2 });
+
+        let (resp, out) = r.handle(2, &Request::LeaveParty);
+        assert_eq!(resp, Response::Ok);
+        // The party disbanded (down to one member) — nobody's left to tell.
+        assert!(out.is_empty());
+
+        // Both players are free to start fresh parties now.
+        assert!(matches!(
+            r.handle(1, &Request::CreateParty).0,
+            Response::PartyCreated { .. }
+        ));
+        assert!(matches!(
+            r.handle(2, &Request::CreateParty).0,
+            Response::PartyCreated { .. }
+        ));
+    }
+
+    #[test]
+    fn leaving_a_larger_party_notifies_the_members_left_behind() {
+        let mut r = realm();
+        let (resp, _) = r.handle(1, &Request::CreateParty);
+        let Response::PartyCreated { party } = resp else {
+            panic!("expected PartyCreated, got {resp:?}");
+        };
+        r.handle(1, &Request::InviteToParty { target: 2 });
+        r.handle(1, &Request::InviteToParty { target: 3 });
+
+        let (resp, out) = r.handle(2, &Request::LeaveParty);
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, vec![1, 3]);
+        assert_eq!(out[0].notice, Notice::PartyLeft { party, player: 2 });
+
+        // Player 2 left for good — a second leave finds no party.
+        assert_eq!(
+            r.handle(2, &Request::LeaveParty).0,
+            Response::Refused {
+                reason: "you're not in a party".into()
+            }
+        );
     }
 }
 #[cfg(test)]
