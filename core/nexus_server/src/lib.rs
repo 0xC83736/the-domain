@@ -8,18 +8,19 @@
 //! world and the persistence tier move in behind the same `Realm` interface
 //! later.
 //!
-//! Four gameplay-system chokepoint crates are wired into a live server so
+//! Five gameplay-system chokepoint crates are wired into a live server so
 //! far: `nexus_economy`/`nexus_claims` (`ClaimCell` spends real Shards
 //! through `nexus_economy::Ledger` and records real ownership through
 //! `nexus_claims::ClaimStore`, rather than the free, zone-unaware
-//! `HashMap<CellRef, PlayerId>` this crate used before), and now
-//! `nexus_progression`/`nexus_quests` (`UnlockNode`, `AcceptQuest` and
-//! `TurnInQuest`). The remaining four chokepoint crates (`nexus_combat`,
-//! `nexus_equipment`, `nexus_inventory`, `nexus_social`, and the rest of
-//! `nexus_claims` itself — upkeep, release, ore yield) are still not
-//! wired here; this is still a narrow, incremental slice, not the whole
-//! job. Known limits of what's wired so far, to revisit as the next
-//! chokepoint gets wired in:
+//! `HashMap<CellRef, PlayerId>` this crate used before), `nexus_progression`/
+//! `nexus_quests` (`UnlockNode`, `AcceptQuest` and `TurnInQuest`), and now
+//! `nexus_combat` (`ResolveHit`, settling damage, armor mitigation and kill
+//! rewards through `nexus_combat::CombatStore`). The remaining three
+//! chokepoint crates (`nexus_inventory`, `nexus_social`, and the rest of
+//! `nexus_claims` itself — upkeep, release, ore yield) are still not wired
+//! here; this is still a narrow, incremental slice, not the whole job.
+//! Known limits of what's wired so far, to revisit as the next chokepoint
+//! gets wired in:
 //! - One realm, one `ClaimStore`: `CellId` has no zone field, so two
 //!   zones in the same realm with overlapping cell coordinates would
 //!   collide. Every launch realm currently defines exactly one sandbox
@@ -29,18 +30,34 @@
 //!   in too, which this slice deliberately doesn't do.
 //! - Ore yield, upkeep payment and claim release aren't exposed over the
 //!   network yet, only the initial stake.
-//! - `nexus_progression`'s skill tree and `nexus_quests`' quest table are
-//!   empty by default ([`RealmState::new`]): the design docs' actual
-//!   trees and quests are content to author, not this crate's job to
-//!   invent, so a realm has nothing to unlock or accept until
-//!   [`RealmState::with_skill_tree`]/[`RealmState::with_quests`] installs
-//!   some. `request_respec_node` and party-shared quest objective
+//! - `nexus_progression`'s skill tree, `nexus_quests`' quest table and
+//!   `nexus_combat`'s enemy table are all empty by default
+//!   ([`RealmState::new`]): the design docs' actual trees, quests and
+//!   NPCs are content to author, not this crate's job to invent, so a
+//!   realm has nothing to unlock, accept or fight until
+//!   [`RealmState::with_skill_tree`]/[`RealmState::with_quests`]/
+//!   [`RealmState::with_enemies`] installs some, and nothing spawns an
+//!   `NpcInstance` at runtime yet either — [`RealmState::spawn_npc`] is a
+//!   direct passthrough for tests/tooling, not a worldgen-driven spawn
+//!   loop. `request_respec_node` and party-shared quest objective
 //!   progress (needs `nexus_social`) aren't exposed over the network
 //!   either, only unlock/accept/turn-in.
-//! - The Shard wallet, claim store, skill-tree state and quest log are
-//!   all in-memory only, same as the claims they replace were —
-//!   persisting them alongside the zone edit logs `save()` already
-//!   handles is a follow-up.
+//! - `ResolveHit` trusts the client for the hit's damage/range/damage
+//!   type: there is no `EquipmentComponent` store yet (`nexus_equipment`,
+//!   ADR-021 — a leaf crate with no chokepoint of its own to wire, since
+//!   there's no per-player equipped-gear state for one to guard) for the
+//!   server to resolve a player's actually-equipped weapon stats itself.
+//!   Only the target's position (read from the server's own `NpcInstance`)
+//!   and the attacker's position (read from the realm's own last-accepted
+//!   move, same as `EditTerrain`) are server-authoritative here.
+//! - A kill is broadcast to nearby players ([`Notice::NpcKilled`]) so the
+//!   NPC visibly despawns for everyone, not just its killer; a
+//!   non-lethal hit is not — NPC health isn't synced to observers at all
+//!   yet (no snapshot entry for NPCs, unlike players).
+//! - The Shard wallet, claim store, skill-tree state, quest log and
+//!   combat store are all in-memory only, same as the claims they
+//!   replace were — persisting them alongside the zone edit logs
+//!   `save()` already handles is a follow-up.
 
 pub mod movement;
 pub mod terrain;
@@ -50,11 +67,14 @@ pub use nexus_economy::Reason;
 pub use nexus_physics::{CollisionWorld, MoveParams};
 
 use nexus_claims::{CellId, ClaimError, ClaimStore, OreTable, DEFAULT_UPKEEP_GRACE_EPOCHS};
+use nexus_combat::{
+    CombatError, CombatStore, EnemyId, EnemyTable, HitContext, NpcInstanceId, WeaponHit,
+};
 use nexus_economy::{EconomyError, Ledger};
 use nexus_net::{
-    look_hash, CellRef, ClaimOutcome, MoveReport, MoveState, Notice, Outgoing, PlayerId,
-    PlayerSnapshot, Realm, Request, Response, TerrainEdit, MAX_LOOK_BYTES, MOVE_AIRBORNE,
-    ZONE_EDITS_PER_NOTICE,
+    look_hash, CellRef, ClaimOutcome, DamageType as WireDamageType, KillOutcome, MoveReport,
+    MoveState, Notice, Outgoing, PlayerId, PlayerSnapshot, Realm, Request, Response, TerrainEdit,
+    MAX_LOOK_BYTES, MOVE_AIRBORNE, ZONE_EDITS_PER_NOTICE,
 };
 use nexus_physics::{CharacterState, MoveInput, MoveMode};
 use nexus_progression::{ProgressionStore, SkillTreeTable};
@@ -222,6 +242,10 @@ pub struct RealmState {
     /// Quests, XP/leveling and every player's quest log (ADR-019) —
     /// empty quest table by default, see this module's doc comment.
     quests: QuestStore,
+    /// The enemy table, every spawned NPC, and damage/kill resolution
+    /// (ADR-020) — empty enemy table by default, see this module's doc
+    /// comment.
+    combat: CombatStore,
     /// Players who have reported a move.
     players: HashMap<PlayerId, Player>,
     radius: u32,
@@ -293,6 +317,27 @@ fn cell_id_of(cell: &CellRef) -> CellId {
     CellId::new(cell.cell[0], cell.cell[1], cell.cell[2])
 }
 
+/// The wire's [`WireDamageType`] as `nexus_combat`'s own (re-exported
+/// from `nexus_equipment`) — kept as two separate enums rather than one
+/// shared type so the wire layer never depends on a gameplay crate (see
+/// this module's doc comment's reasoning for `NodeId`/`QuestId` staying
+/// plain integers; a damage type needs its variants, not just an id, so
+/// it's a mirrored enum instead of a mirrored alias).
+fn damage_type_of(d: WireDamageType) -> nexus_combat::DamageType {
+    use nexus_combat::DamageType as D;
+    match d {
+        WireDamageType::Slash => D::Slash,
+        WireDamageType::Pierce => D::Pierce,
+        WireDamageType::Blunt => D::Blunt,
+        WireDamageType::Fire => D::Fire,
+        WireDamageType::Frost => D::Frost,
+        WireDamageType::Shock => D::Shock,
+        WireDamageType::Arcane => D::Arcane,
+        WireDamageType::Radiation => D::Radiation,
+        WireDamageType::True => D::True,
+    }
+}
+
 impl RealmState {
     pub fn new(def: RealmDef) -> Self {
         let zones = def
@@ -319,6 +364,9 @@ impl RealmState {
             quests: QuestStore::new(
                 QuestTable::build(Vec::new()).expect("an empty quest table always validates"),
                 LevelTable::new(1),
+            ),
+            combat: CombatStore::new(
+                EnemyTable::build(Vec::new()).expect("an empty enemy table always validates"),
             ),
             players: HashMap::new(),
             radius: DEFAULT_INTEREST_RADIUS,
@@ -377,6 +425,30 @@ impl RealmState {
     pub fn with_quests(mut self, quests: QuestTable, levels: LevelTable) -> Self {
         self.quests = QuestStore::new(quests, levels);
         self
+    }
+
+    /// Installs this realm's enemy table, replacing the empty one
+    /// [`RealmState::new`] starts with. Any NPC already spawned against
+    /// the old table is kept as-is — same caveat as
+    /// [`RealmState::with_skill_tree`].
+    pub fn with_enemies(mut self, enemies: EnemyTable) -> Self {
+        self.combat = CombatStore::new(enemies);
+        self
+    }
+
+    /// Spawns an NPC from this realm's enemy table. Not a network
+    /// request — spawning is a worldgen/server-tick concern (design doc
+    /// §4), not something a client asks for, and no such loop calls this
+    /// yet (see this module's doc comment); it exists today for
+    /// tests/tooling and as the hook a real spawn system will call once
+    /// one exists.
+    pub fn spawn_npc(
+        &mut self,
+        enemy_id: EnemyId,
+        chunk: ChunkCoord,
+        pos: [f32; 3],
+    ) -> Result<NpcInstanceId, CombatError> {
+        self.combat.spawn_npc(enemy_id, chunk, pos)
     }
 
     /// Loads the zones' saved edit logs from `dir`, and saves them there
@@ -999,6 +1071,80 @@ impl Realm for RealmState {
                     ),
                 }
             }
+            Request::ResolveHit {
+                target,
+                damage,
+                range_cm,
+                damage_type,
+            } => {
+                let Some(attacker_pos) = self.players.get(&player).map(|p| p.sim.position) else {
+                    return (
+                        Response::Refused {
+                            reason: "the server doesn't know where you are yet".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let Some(target_pos) = self.combat.instance(*target).map(|n| n.pos) else {
+                    return (
+                        Response::Refused {
+                            reason: CombatError::NpcNotFound(*target).to_string(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let hit = HitContext {
+                    attacker_pos,
+                    target_pos,
+                };
+                let weapon = WeaponHit {
+                    damage: *damage,
+                    range_cm: *range_cm,
+                    damage_type: damage_type_of(*damage_type),
+                };
+                match self.combat.resolve_damage_event(
+                    &mut self.quests,
+                    &mut self.progression,
+                    player,
+                    *target,
+                    weapon,
+                    hit,
+                ) {
+                    Ok(receipt) => {
+                        let out = if let Some(k) = &receipt.kill {
+                            vec![Outgoing {
+                                to: self.audience(ChunkCoord::from_world(target_pos)),
+                                notice: Notice::NpcKilled {
+                                    instance: *target,
+                                    enemy_id: k.enemy_id,
+                                },
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        let kill = receipt.kill.map(|k| KillOutcome {
+                            enemy_id: k.enemy_id,
+                            xp_awarded: k.xp_awarded,
+                            levels_gained: k.levels_gained,
+                            loot_table_id: k.loot_table_id,
+                        });
+                        (
+                            Response::HitResolved {
+                                damage_dealt: receipt.damage_dealt,
+                                target_health_remaining: receipt.target_health_remaining,
+                                kill,
+                            },
+                            out,
+                        )
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
         }
     }
 
@@ -1412,6 +1558,180 @@ mod tests {
             }
         );
         assert_eq!(r.shard_balance(7), 15);
+    }
+
+    fn unarmored() -> nexus_combat::ArmorStatBlock {
+        nexus_combat::ArmorStatBlock {
+            physical_resist_slash: 0.0,
+            physical_resist_pierce: 0.0,
+            physical_resist_blunt: 0.0,
+            elemental_resist_fire: 0.0,
+            elemental_resist_frost: 0.0,
+            elemental_resist_shock: 0.0,
+            elemental_resist_arcane: 0.0,
+            elemental_resist_radiation: 0.0,
+            env_protection_cold: 0.0,
+            env_protection_heat: 0.0,
+            env_protection_vacuum: 0.0,
+            env_protection_toxin: 0.0,
+            env_protection_radiation: 0.0,
+            encumbrance: 0.0,
+            mobility_mult: 1.0,
+            stealth_mult: 1.0,
+        }
+    }
+
+    /// A single unarmored grunt, 50 health, for combat tests that don't
+    /// care about armor mitigation (covered already by `nexus_combat`'s
+    /// own unit tests).
+    fn one_enemy() -> EnemyTable {
+        EnemyTable::build(vec![nexus_combat::EnemyDef {
+            enemy_id: 1,
+            archetype: nexus_combat::EnemyArchetype::Grunt,
+            tier: 1,
+            max_health: 50.0,
+            armor: unarmored(),
+            behavior: nexus_combat::BehaviorTier::Aggro,
+            aggro_range_cm: 1_000.0,
+            flees_below_health: None,
+            loot_table_id: "wolf_common".to_string(),
+            xp_award: 25,
+            quest_kill_tags: Vec::new(),
+        }])
+        .expect("one enemy, no duplicates")
+    }
+
+    /// 1000cm from `NEAR` on the x axis — far enough that a short-range
+    /// weapon misses, close enough that a longer one lands.
+    const MID_RANGE: [f32; 3] = [1_000.0, 0.0, 0.0];
+
+    #[test]
+    fn a_hit_in_range_damages_the_target_and_an_out_of_range_hit_is_refused() {
+        let mut r = realm().with_enemies(one_enemy());
+        put(&mut r, 1, NEAR);
+        let target = r
+            .spawn_npc(1, ChunkCoord::from_world(MID_RANGE), MID_RANGE)
+            .expect("enemy 1 exists");
+
+        // Out of range: the attacker is at NEAR, the target 1000cm away,
+        // but a 500cm weapon can't reach that far — the server computed
+        // the distance itself from its own known positions, rather than
+        // trusting a client-supplied one.
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::ResolveHit {
+                    target,
+                    damage: 10.0,
+                    range_cm: 500.0,
+                    damage_type: WireDamageType::Slash,
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: CombatError::HitOutOfRange.to_string()
+            }
+        );
+
+        let (resp, out) = r.handle(
+            1,
+            &Request::ResolveHit {
+                target,
+                damage: 20.0,
+                range_cm: 1_500.0,
+                damage_type: WireDamageType::Slash,
+            },
+        );
+        assert_eq!(
+            resp,
+            Response::HitResolved {
+                damage_dealt: 20.0,
+                target_health_remaining: 30.0,
+                kill: None,
+            }
+        );
+        // Not lethal: no despawn notice goes out.
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_lethal_hit_pays_out_xp_and_notifies_nearby_players() {
+        let mut r = realm().with_enemies(one_enemy());
+        put(&mut r, 1, NEAR);
+        put(&mut r, 2, NEAR); // near enough to hear the kill
+        let target = r
+            .spawn_npc(1, ChunkCoord::from_world(NEAR), NEAR)
+            .expect("enemy 1 exists");
+
+        let (resp, out) = r.handle(
+            1,
+            &Request::ResolveHit {
+                target,
+                damage: 999.0,
+                range_cm: 500.0,
+                damage_type: WireDamageType::Slash,
+            },
+        );
+        assert_eq!(
+            resp,
+            Response::HitResolved {
+                damage_dealt: 999.0,
+                target_health_remaining: 0.0,
+                kill: Some(KillOutcome {
+                    enemy_id: 1,
+                    xp_awarded: 25,
+                    levels_gained: 0,
+                    loot_table_id: "wolf_common".to_string(),
+                }),
+            }
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, vec![1, 2]);
+        assert_eq!(
+            out[0].notice,
+            Notice::NpcKilled {
+                instance: target,
+                enemy_id: 1,
+            }
+        );
+
+        // Already dead: a second hit finds no such instance.
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::ResolveHit {
+                    target,
+                    damage: 10.0,
+                    range_cm: 500.0,
+                    damage_type: WireDamageType::Slash,
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: CombatError::NpcNotFound(target).to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn resolving_a_hit_against_an_unknown_target_is_refused() {
+        let mut r = realm().with_enemies(one_enemy());
+        put(&mut r, 1, NEAR);
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::ResolveHit {
+                    target: 999,
+                    damage: 10.0,
+                    range_cm: 500.0,
+                    damage_type: WireDamageType::Slash,
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: CombatError::NpcNotFound(999).to_string()
+            }
+        );
     }
 
     #[test]
