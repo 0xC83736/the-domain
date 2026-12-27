@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 10;
+pub const PROTOCOL_VERSION: u64 = 11;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -185,6 +185,19 @@ pub enum Request {
     /// second request). Announced to any members left behind as
     /// [`Notice::PartyLeft`]. Refused if the sender isn't in a party.
     LeaveParty,
+    /// Extends a claim's paid-through epoch by a server-chosen period,
+    /// spending a server-chosen Shard cost (`nexus_claims`, ADR-025),
+    /// answered as [`Response::UpkeepPaid`]. Refused if the cell isn't
+    /// in a known zone, or isn't currently claimed. Any player may pay
+    /// a claim's upkeep, not only its owner — `nexus_claims` itself
+    /// doesn't gate this chokepoint on ownership.
+    PayClaimUpkeep(CellRef),
+    /// Voluntarily gives up a claim, answered as [`Response::Ok`] and
+    /// announced to nearby players as [`Notice::ClaimReleased`].
+    /// Refused if the cell isn't in a known zone, isn't currently
+    /// claimed, or the sender isn't a member of its owning player,
+    /// party or guild.
+    ReleaseClaim(CellRef),
 }
 
 /// One sphere edit to a sandbox zone, named by its persistence id
@@ -266,6 +279,10 @@ pub enum Response {
     /// Answers CreateParty: the new party's id.
     PartyCreated {
         party: PartyId,
+    },
+    /// Answers PayClaimUpkeep: the claim's new paid-through epoch.
+    UpkeepPaid {
+        paid_through_epoch: u64,
     },
 }
 
@@ -352,6 +369,12 @@ pub enum Notice {
     PartyLeft {
         party: PartyId,
         player: PlayerId,
+    },
+    /// A claim was voluntarily released (`ReleaseClaim`), sent to
+    /// everyone near enough to have seen it claimed, so their client
+    /// shows the cell as free again.
+    ClaimReleased {
+        cell: CellRef,
     },
 }
 
@@ -742,6 +765,37 @@ mod tests {
             party: 7,
             player: 2,
         });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+    }
+
+    #[test]
+    fn claim_upkeep_and_release_requests_responses_and_notices_round_trip() {
+        let cell = CellRef {
+            zone: "Regolith.DigSite".into(),
+            cell: [1, 2, 3],
+        };
+
+        let m = ClientMessage::Request {
+            id: 15,
+            request: Request::PayClaimUpkeep(cell.clone()),
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 16,
+            request: Request::ReleaseClaim(cell.clone()),
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let r = ServerMessage::Response {
+            id: 15,
+            response: Response::UpkeepPaid {
+                paid_through_epoch: 14,
+            },
+        };
+        assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+
+        let n = ServerMessage::Notice(Notice::ClaimReleased { cell });
         assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
     }
 
