@@ -314,7 +314,17 @@ class Gate:
 
 
 def gate_regolith(g, m):
-    """Lunar frontier: a heavy regolith arch, boulders at its feet, a moon above."""
+    """Lunar frontier: a heavy regolith arch, boulders at its feet, a moon above.
+
+    Graybox placeholder. tools/asset-gen/portals/regolith_shrine.py builds
+    this gate's intended hero replacement — a bespoke carved-stone shrine
+    arch, per concourse-planet-scale-and-portal-modelling.md §3/§4.1 — as
+    a re-runnable bpy script with its own concept render and FBX/glTF
+    export under that folder. Swapping it in here (replacing this
+    function's basic-shape geometry with a single static-mesh actor
+    importing that export) is a live-editor import step, not something
+    this headless script can do on its own; until then this procedural
+    arch stays the in-game gate."""
     R, spring, t = 5.0, 6.0, 1.2
     inner = R - t / 2
     for side in (-1, 1):
@@ -460,6 +470,96 @@ def point_light(label, folder, pos_m, rgb, candelas, radius_m):
 
 
 # --------------------------------------------------------------------------
+# Lived-in dressing: a repeated-prop pass over the Plaza, Market Row and
+# Skywalk so the Concourse reads as inhabited rather than an empty graybox.
+# Everything here is the same basic-shape-plus-material-instance vocabulary
+# the rest of this script uses (no bespoke meshes), and nothing overhead or
+# decorative carries collision, so it never blocks movement or the dig/build
+# tool.
+# --------------------------------------------------------------------------
+
+def _lamp_post(folder, label, pos_m, m, height=4.2):
+    x, y, z = pos_m
+    box(label + "_Post", folder, (x, y, z + height / 2), (0.22, 0.22, height), m["tower"])
+    box(label + "_Arm", folder, (x, y, z + height - 0.15), (0.6, 0.22, 0.18), m["tower"], collision=False)
+    box(label + "_Globe", folder, (x, y, z + height - 0.05), (0.42, 0.42, 0.42), m["bollard"],
+        mesh=SPHERE, collision=False)
+
+
+def _bench(folder, label, pos_m, yaw, m):
+    x, y, z = pos_m
+    box(label + "_Seat", folder, (x, y, z + 0.45), (1.8, 0.55, 0.08), m["tower"], yaw=yaw)
+    box(label + "_Back", folder, (x, y, z + 0.8), (1.8, 0.08, 0.55), m["tower"], yaw=yaw, collision=False)
+    for side in (-1, 1):
+        dx = side * 0.8 * math.cos(math.radians(yaw))
+        dy = side * 0.8 * math.sin(math.radians(yaw))
+        box("%s_Leg%d" % (label, side), folder, (x + dx, y + dy, z + 0.22), (0.1, 0.1, 0.45), m["tower"],
+            yaw=yaw, collision=False)
+
+
+def _planter(folder, label, pos_m, m, radius=0.55):
+    x, y, z = pos_m
+    box(label + "_Pot", folder, (x, y, z + 0.3), (radius * 2, radius * 2, 0.6), m["plaza"], mesh=CYLINDER)
+    for i in range(5):
+        ang = 2 * math.pi * i / 5
+        r = radius * 0.5
+        box("%s_Leaf%d" % (label, i), folder, (x + r * math.cos(ang), y + r * math.sin(ang), z + 0.75),
+            (0.5, 0.5, 0.9), m["foliage"], mesh=SPHERE, collision=False)
+
+
+def build_lived_in_dressing(m):
+    # --- Plaza ring: alternating lamp posts, benches and planters ----------
+    f = "Plaza"
+    ring_r, n = 34.0, 18
+    for i in range(n):
+        ang = 2 * math.pi * i / n
+        x, y = ring_r * math.cos(ang), ring_r * math.sin(ang)
+        kind = i % 3
+        if kind == 0:
+            _lamp_post(f, "PlazaLamp_%02d" % i, (x, y, 0.1), m)
+        elif kind == 1:
+            _bench(f, "PlazaBench_%02d" % i, (x, y, 0.1), math.degrees(ang) + 90.0, m)
+        else:
+            _planter(f, "PlazaPlanter_%02d" % i, (x, y, 0.1), m)
+
+    # --- Market Row: awnings, banners, lamps, planters, crate clutter ------
+    f = "MarketRow"
+    for side in (-1, 1):
+        for i in range(6):
+            x = -42.0 - i * 13.0
+            y = side * 24.0
+            tag = "%s%d" % ("E" if side > 0 else "W", i)
+            awning_mat = m["gold"] if i % 2 else m["purple"]
+            box("Shop_%s_Awning" % tag, f, (x, y - side * 4.6, 5.1), (8.6, 1.6, 0.1), awning_mat,
+                pitch=-side * 18.0, collision=False)
+            _lamp_post(f, "Shop_%s_Lamp" % tag, (x + 4.5, y - side * 6.0, 0.05), m)
+            _planter(f, "Shop_%s_Planter" % tag, (x - 4.5, y - side * 6.0, 0.05), m)
+            for k in range(3):  # a loose stack of market crates by the counter
+                box("Shop_%s_Crate%d" % (tag, k), f,
+                    (x + 2.0 - k * 0.9, y - side * 4.9, 0.3 + (k % 2) * 0.55),
+                    (0.7, 0.7, 0.6), m["crate"], yaw=12.0 * k)
+    for i in range(6):  # bunting banners strung across the boulevard
+        x = -36.0 - i * 13.0
+        box("Banner_%d" % i, f, (x, 0.0, 7.4), (0.3, 48.0, 0.25), m["cyan"] if i % 2 else m["purple"],
+            collision=False)
+
+    # --- Skywalk deck: edge railings and a line of lamps --------------------
+    f = "Skywalk"
+    rise = 10.0
+    deck_x0, deck_x1, deck_y0, deck_y1 = -12.0, 12.0, 60.0, 86.0
+    for x0, x1, y0, y1 in ((deck_x0, deck_x1, deck_y1, deck_y1),
+                           (deck_x0, deck_x0, deck_y0, deck_y1),
+                           (deck_x1, deck_x1, deck_y0, deck_y1)):
+        length = max(x1 - x0, y1 - y0)
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        along_x = x1 == x0
+        size = (0.15, length, 0.15) if along_x else (length, 0.15, 0.15)
+        box("Skywalk_DeckRail_%+.0f_%.0f" % (cx, cy), f, (cx, cy, rise + 1.1), size, m["cyan"], collision=False)
+    for i in range(5):
+        _lamp_post(f, "Skywalk_Lamp_%d" % i, (-9.0 + i * 4.5, 61.0, rise + 0.05), m)
+
+
+# --------------------------------------------------------------------------
 # Build
 # --------------------------------------------------------------------------
 
@@ -491,6 +591,9 @@ def build():
         "white": make_instance(parent, "MI_Backlot_White", (0.85, 0.85, 0.85), emissive=0.6, roughness=0.5),
         "bulb": make_instance(parent, "MI_Backlot_Bulb", (1.0, 0.85, 0.55), emissive=14.0),
         "plot": make_instance(parent, "MI_CreatorPlot_Ground", (0.32, 0.28, 0.23), roughness=0.9),
+        "bollard": make_instance(parent, "MI_Lamp_Warm", (1.0, 0.82, 0.5), emissive=12.0),
+        "foliage": make_instance(parent, "MI_Foliage_Planter", (0.08, 0.32, 0.12), roughness=0.6),
+        "crate": make_instance(parent, "MI_MarketRow_Crate", (0.32, 0.22, 0.13), roughness=0.85),
     })
     global TEXT_MAT
     TEXT_MAT = make_text_material()
@@ -646,6 +749,9 @@ def build():
         box("Tower_%02d" % i, f, (x, y, h / 2), (w, w, h), mi["tower"])
         for j, z in enumerate(range(25, int(h), 35)):
             box("Tower_%02d_Band%d" % (i, j), f, (x, y, z), (w + 0.4, w + 0.4, 0.5), neon[(i + j) % 3], collision=False)
+
+    # --- Lived-in dressing: lamps, benches, planters, awnings, clutter -----
+    build_lived_in_dressing(mi)
 
     # --- Zones ---------------------------------------------------------------
     zone("Zone_Concourse", (0, 0, 100.0), (G, G, 150.0), unreal.NexusZoneKind.AUTHORED, "Concourse")
