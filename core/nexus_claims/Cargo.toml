@@ -1,0 +1,42 @@
+[package]
+name        = "nexus_claims"
+description = "The Domain — Regolith mining-claim ownership and ore-yield chokepoints (ADR-025)"
+version.workspace    = true
+edition.workspace    = true
+authors.workspace    = true
+license.workspace    = true
+repository.workspace = true
+
+[lib]
+bench = false
+
+# The seventh chokepoint crate. Implements mining-building-system.md §4
+# (claim ownership) and §5 (ore model/yield), the two pieces that doc's
+# own §10 flags as blocked on nexus_economy existing — the core
+# SVO/marching-cubes/dig-build mechanics (§2, §3) are NOT this crate's
+# job: they already live in nexus_world (Phase 2, built, ADR-006) as
+# actual chunk data and remeshing. This crate is the ownership gate and
+# yield table that sits in front of that engine-side system, same
+# "keep the real engine work separate from the gameplay-systems
+# chokepoint" discipline nexus_combat/nexus_equipment already used for
+# combat vs. weapon data.
+#
+# Depends on nexus_economy (the real Shard sink for claim cost/upkeep —
+# the §10-named blocker) and nexus_social (GroupRef, so a claim can be
+# owned by a party or guild per §14's "Collaborative claims" bullet,
+# and a membership check for who may dig/build on a shared claim).
+# Does NOT depend on nexus_world: a claim cell is keyed by plain
+# (i32, i32, i32) coordinates, the same fields nexus_world::ChunkCoord
+# already carries, rather than taking that crate as a dependency for a
+# type this crate never needs to construct a real ChunkCoord from (see
+# ADR-025). Does NOT depend on nexus_inventory: ore yield is a plain
+# (OreId, u32) pair a caller hands to spawn_world_item/the inventory
+# path itself, same "return data, let the caller deliver it" discipline
+# nexus_combat's loot-by-id uses.
+[dependencies]
+serde.workspace      = true
+bincode              = { workspace = true, features = ["serde"] }
+sha2.workspace        = true
+thiserror.workspace   = true
+nexus_economy  = { path = "../nexus_economy" }
+nexus_social   = { path = "../nexus_social" }

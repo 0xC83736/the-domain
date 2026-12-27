@@ -48,6 +48,27 @@ impl SocialStore {
         self.guilds.get(&id)
     }
 
+    /// Whether `player` may act for `group` — the predicate a
+    /// collaborative-claim dig/build check (`mining-building-system.md`
+    /// §5, §14) needs without this crate having to know claims exist.
+    /// `GroupRef::Player` is true only for that exact player (a claim
+    /// owned by a lone player has no "members" beyond the owner); an
+    /// unknown party/guild id is `false`, not an error, since the
+    /// caller is asking a yes/no question, not performing a lookup.
+    pub fn is_member_of(&self, group: GroupRef, player: PlayerId) -> bool {
+        match group {
+            GroupRef::Player(owner) => owner == player,
+            GroupRef::Party(id) => self
+                .party(id)
+                .map(|p| p.members.contains(&player))
+                .unwrap_or(false),
+            GroupRef::Guild(id) => self
+                .guild(id)
+                .map(|g| g.members.iter().any(|(p, _)| *p == player))
+                .unwrap_or(false),
+        }
+    }
+
     pub fn history(&self) -> &[crate::ledger::SocialEvent] {
         self.chain.history()
     }
@@ -479,6 +500,27 @@ mod tests {
             .members
             .iter()
             .all(|(p, _)| *p != 2));
+    }
+
+    #[test]
+    fn is_member_of_covers_all_three_group_ref_kinds() {
+        let mut store = SocialStore::new();
+        let mut l = ledger();
+        let party_id = store.request_create_party(1).unwrap();
+        store.request_invite_to_party(party_id, 2).unwrap();
+        let guild_id = store
+            .request_create_guild(&mut l, 1, "Iron Hands".to_string(), 500, 1)
+            .unwrap();
+
+        assert!(store.is_member_of(GroupRef::Player(7), 7));
+        assert!(!store.is_member_of(GroupRef::Player(7), 8));
+        assert!(store.is_member_of(GroupRef::Party(party_id), 2));
+        assert!(!store.is_member_of(GroupRef::Party(party_id), 99));
+        assert!(store.is_member_of(GroupRef::Guild(guild_id), 1));
+        assert!(!store.is_member_of(GroupRef::Guild(guild_id), 99));
+        // An unknown group id is false, not a panic or error.
+        assert!(!store.is_member_of(GroupRef::Party(999), 1));
+        assert!(!store.is_member_of(GroupRef::Guild(999), 1));
     }
 
     fn shareable_quest() -> QuestDef {
