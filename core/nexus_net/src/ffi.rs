@@ -1282,6 +1282,77 @@ pub unsafe extern "C" fn nexus_net_encode_open_chest(
     write_out(&encode(&Request::OpenChest(chest_id.to_owned())), out, cap)
 }
 
+/// Encodes an EquipWeapon request for [`nexus_net_send_request`]:
+/// equips weapon table entry `weapon_id` into the sender's weapon slot.
+/// The server answers with a plain OK event, or REFUSED. Returns its
+/// length, or 0 if `out` is too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_equip_weapon(
+    weapon_id: u32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    write_out(&encode(&Request::EquipWeapon(weapon_id)), out, cap)
+}
+
+/// Encodes an UnequipWeapon request for [`nexus_net_send_request`]:
+/// clears the sender's weapon slot. The server answers with a plain OK
+/// event, or REFUSED. Returns its length, or 0 if `out` is too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_unequip_weapon(out: *mut u8, cap: usize) -> usize {
+    write_out(&encode(&Request::UnequipWeapon), out, cap)
+}
+
+/// Encodes an EquipArmor request for [`nexus_net_send_request`]: equips
+/// armor table entry `armor_id` into whichever slot its own definition
+/// names. The server answers with a plain OK event, or REFUSED. Returns
+/// its length, or 0 if `out` is too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_equip_armor(
+    armor_id: u32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    write_out(&encode(&Request::EquipArmor(armor_id)), out, cap)
+}
+
+/// Encodes an UnequipArmor request for [`nexus_net_send_request`]:
+/// clears the sender's armor slot named by `slot` (0=Head, 1=Chest,
+/// 2=Shoulders, 3=Arms, 4=Hands, 5=Legs, 6=Feet, 7=Back). The server
+/// answers with a plain OK event, or REFUSED. Returns its length, or 0
+/// if `slot` is out of range or `out` is too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_unequip_armor(
+    slot: u8,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let slot = match slot {
+        0 => ArmorSlot::Head,
+        1 => ArmorSlot::Chest,
+        2 => ArmorSlot::Shoulders,
+        3 => ArmorSlot::Arms,
+        4 => ArmorSlot::Hands,
+        5 => ArmorSlot::Legs,
+        6 => ArmorSlot::Feet,
+        7 => ArmorSlot::Back,
+        _ => return 0,
+    };
+    write_out(&encode(&Request::UnequipArmor(slot)), out, cap)
+}
+
 /// Records one frame of the player's input after the game moved their
 /// character with it: the requested direction in world XY (length up to
 /// 1), the frame's length in seconds, and whether jump was pressed
@@ -1531,6 +1602,33 @@ mod tests {
             decode::<Request>(&out[..n]),
             Some(Request::DropItem { slot: 3 })
         );
+    }
+
+    #[test]
+    fn equipment_requests_encode_and_bad_slots_are_refused() {
+        let mut out = [0u8; 32];
+
+        let n = unsafe { nexus_net_encode_equip_weapon(7, out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(decode::<Request>(&out[..n]), Some(Request::EquipWeapon(7)));
+
+        let n = unsafe { nexus_net_encode_unequip_weapon(out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(decode::<Request>(&out[..n]), Some(Request::UnequipWeapon));
+
+        let n = unsafe { nexus_net_encode_equip_armor(3, out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(decode::<Request>(&out[..n]), Some(Request::EquipArmor(3)));
+
+        let n = unsafe { nexus_net_encode_unequip_armor(1, out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::UnequipArmor(ArmorSlot::Chest))
+        );
+
+        let n = unsafe { nexus_net_encode_unequip_armor(8, out.as_mut_ptr(), out.len()) };
+        assert_eq!(n, 0);
     }
 
     #[test]

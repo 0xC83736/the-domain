@@ -7,7 +7,7 @@ use crate::common::{apply_modifiers, ItemRarityTier, ModSlot, ModSlotType, Modif
 use crate::ArmorId;
 use std::collections::HashMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ArmorSlot {
     Head,
     Chest,
