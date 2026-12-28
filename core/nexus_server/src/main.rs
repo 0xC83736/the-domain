@@ -30,6 +30,17 @@
 //!                  spawning nothing. `loot_tables`/`chests` are
 //!                  installed independently via `RealmState::with_loot_tables`/
 //!                  `with_chests`
+//! --skill-tree-file F  optional override of the global skill tree
+//!                  (JSON, a bare array of `nexus_progression::SkillNodeDef`
+//!                  — see `nexus_server::builtin_skill_tree`). Unlike
+//!                  every flag above, this is never realm-scoped: with no
+//!                  override, every realm — whichever `--realm` was
+//!                  given — loads the exact same built-in table via
+//!                  `RealmState::with_skill_tree`, always, with no flag
+//!                  needed. There is deliberately no "per-realm skill
+//!                  tree" — skills-progression-system.md §1: "a player's
+//!                  unlocked nodes are a property of the player, not the
+//!                  realm they're standing in."
 //! --data-dir DIR   where sandbox edits are saved (default
 //!                  realm-data/<realm> beside the executable)
 //! --no-save        keep edits in memory only (tests)
@@ -81,6 +92,7 @@ fn run() -> Result<(), String> {
     let mut bots = 0usize;
     let mut collision_file: Option<String> = None;
     let mut worldgen_file: Option<String> = None;
+    let mut skill_tree_file: Option<String> = None;
     let mut data_dir: Option<PathBuf> = None;
     let mut save = true;
     let mut verbose = false;
@@ -96,6 +108,7 @@ fn run() -> Result<(), String> {
             "--realm-file" => realm_file = Some(value()?),
             "--collision-file" => collision_file = Some(value()?),
             "--worldgen-file" => worldgen_file = Some(value()?),
+            "--skill-tree-file" => skill_tree_file = Some(value()?),
             "--data-dir" => data_dir = Some(value()?.into()),
             "--no-save" => save = false,
             "--verbose" => verbose = true,
@@ -154,6 +167,18 @@ fn run() -> Result<(), String> {
         }
         None => None,
     };
+    // Never realm-scoped, unlike everything else parsed above: the same
+    // table loads for every `--realm`, always (see
+    // `nexus_server::builtin_skill_tree`'s doc comment for why).
+    let skill_tree = match skill_tree_file {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("--skill-tree-file {path}: {e}"))?;
+            nexus_server::skill_tree_from_json(&text)
+                .map_err(|e| format!("--skill-tree-file {path}: {e}"))?
+        }
+        None => nexus_server::builtin_skill_tree(),
+    };
     let zones: Vec<_> = def.zones.iter().map(|z| z.id.clone()).collect();
 
     let mut server = NetServer::bind(
@@ -175,9 +200,14 @@ fn run() -> Result<(), String> {
         }
         c
     });
+    let skill_tree_node_count = skill_tree.len();
     let mut realm = RealmState::new(def)
         .with_interest_radius(radius)
-        .with_verbose(verbose);
+        .with_verbose(verbose)
+        .with_skill_tree(skill_tree);
+    println!(
+        "nexus_server: loaded the global skill tree ({skill_tree_node_count} nodes — identical for every realm)"
+    );
     if let Some(world) = collision {
         realm = realm.with_collision(world);
     }

@@ -19,6 +19,16 @@
 //! this crate's own code, and `nexus_quests`' bonus-skill-point rewards
 //! are that crate's job to call [`ProgressionStore::grant_level`] (or a
 //! sibling entry point) for, once it exists — not built here.
+//!
+//! [`SkillNodeDef`]/[`NodeEffect`] derive `Deserialize` so that content
+//! can actually be authored as data (PR #79): see
+//! `nexus_server::builtin_skill_tree` for the one global tree every
+//! realm server loads — **not** per-realm content, per this doc's own
+//! §1 design goal ("global, not realm-walled"). [`SkillTreeTable`]
+//! itself has no notion of "which realm" at all; it's deliberately just
+//! a flat, validated node table, with [`SkillNodeDef::tree_id`] the only
+//! thing distinguishing Combat from Traversal from the others *within*
+//! that one table.
 
 mod bitset;
 mod progression;
