@@ -22,13 +22,14 @@
 
 use nexus_equipment::itemization::TierWeights;
 use nexus_equipment::{ArmorModDef, ModSlotType, WeaponModDef};
+use serde::Deserialize;
 use std::collections::HashMap;
 
 /// Which of `nexus_equipment::itemization`'s two roll functions a
 /// [`LootTableEntry`] uses, and the candidate pool that function needs.
 /// `roll_weapon_mods`/`roll_armor_mods` take different mod-def types, so
 /// this is a real branch, not a flag on one shared shape.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub enum LootItemKind {
     Weapon {
         slot_type: ModSlotType,
@@ -46,7 +47,7 @@ pub enum LootItemKind {
 /// base item, say); only *how good* a rolled copy of it is is random.
 /// That split keeps this crate from needing an item-selection algorithm
 /// on top of `nexus_equipment::itemization`'s tier/affix one.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct LootTableEntry {
     /// `0.0..=1.0` — a kill resolving against this entry drops nothing at
     /// all below this coin flip. Checked by [`LootTable::build`].

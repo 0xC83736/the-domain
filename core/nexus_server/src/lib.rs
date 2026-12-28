@@ -319,6 +319,15 @@ impl RealmDef {
         let text = match realm {
             "Regolith" => Some(include_str!("../realms/Regolith.json")),
             "Concourse" => Some(include_str!("../realms/Concourse.json")),
+            // Minimal real realm, added for the Ember Rally PvE pass
+            // (cinderreach-pvp-ruleset.md's new §5): no sandbox zones —
+            // Cinderreach has no dig/build terrain, only a hand-placed
+            // combat encounter — so `zones` is empty and moves are
+            // plausibility-checked only (no `builtin_collision` entry
+            // below). Full PvP (Team Deathmatch, instance allocation,
+            // hazard zones) remains design-only/deferred; this realm
+            // file is scoped to hosting the PvE encounter alone.
+            "Cinderreach" => Some(include_str!("../realms/Cinderreach.json")),
             _ => None,
         };
         text.and_then(|t| Self::from_json(t).ok())
@@ -353,6 +362,47 @@ pub struct WorldgenDef {
     pub ore: Option<OreGenDef>,
     #[serde(default)]
     pub npcs: Option<NpcGenDef>,
+    /// Real loot-table content, installed via
+    /// [`RealmState::with_loot_tables`] before anything resolves a
+    /// `loot_table_id` — same "content has nowhere to load from yet"
+    /// gap `OreGenDef::ore_defs`/`NpcGenDef::enemy_defs` close for ore
+    /// and enemies; without this, an `EnemyDef.loot_table_id` authored
+    /// in `npcs.enemy_defs` would resolve against the empty
+    /// [`RealmState::new`] default and every kill would silently drop
+    /// nothing. Optional and independent of the other sections, same as
+    /// they are of each other.
+    #[serde(default)]
+    pub loot_tables: Vec<LootTableContentEntry>,
+    /// Real chest placements, installed via [`RealmState::with_chests`].
+    /// Independent of `loot_tables` in loading order (chests resolve
+    /// their own `loot_table_id` lazily, on open, not at install time),
+    /// but a chest naming a table absent from `loot_tables` simply rolls
+    /// nothing when opened — same "a dangling id is a content gap, not a
+    /// load-time error" choice `loot_table_id`/`quest_kill_tags` already
+    /// make elsewhere in this file.
+    #[serde(default)]
+    pub chests: Vec<ChestContentEntry>,
+}
+
+/// One named entry for [`WorldgenDef::loot_tables`] — `LootTable::build`
+/// itself takes `Vec<(String, LootTableEntry)>`, but a bare 2-tuple
+/// serializes as a terse, easy-to-miswrite 2-element JSON array; this
+/// gives worldgen-file authors a named `id`/`entry` shape instead, at
+/// the one call site that needs the tuple back ([`RealmState::with_loot_tables`]'s
+/// caller in `main.rs`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct LootTableContentEntry {
+    pub id: String,
+    pub entry: loot::LootTableEntry,
+}
+
+/// [`WorldgenDef::chests`]'s sibling of [`LootTableContentEntry`], same
+/// named-shape-over-bare-tuple reasoning, for `ChestTable::build`'s own
+/// `Vec<(String, ChestDef)>`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ChestContentEntry {
+    pub id: String,
+    pub chest: chest::ChestDef,
 }
 
 /// The bounds and recipes [`RealmState::populate_ore_deposits`] needs,
@@ -374,9 +424,24 @@ pub struct OreGenDef {
     pub recipes: Vec<nexus_worldgen::OreVeinRecipe>,
 }
 
-/// The bounds and recipe [`RealmState::populate_npc_spawns`] needs.
+/// The bounds and recipe [`RealmState::populate_npc_spawns`] needs, plus
+/// the enemy catalog each placement's tier resolves against.
+/// `enemy_defs` is loaded into [`RealmState::with_enemies`] *before*
+/// `populate_npc_spawns` runs — the same ordering [`OreGenDef::ore_defs`]
+/// needs relative to `populate_ore_deposits`, for the same reason:
+/// without it, `--worldgen-file` would place spawn points against a
+/// realm whose `EnemyTable` is still [`RealmState::new`]'s empty
+/// default, `EnemyTable::ids_at_tier` would return nothing for every
+/// placement's tier, and `populate_npc_spawns`'s own "no enemy at this
+/// tier" skip (its doc comment) would silently discard every single
+/// placement rather than spawning any NPC at all. Optional, like
+/// `OreGenDef::ore_defs`: a file that omits it leaves whatever
+/// `EnemyTable` the realm already has (empty, unless something else
+/// installed one).
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct NpcGenDef {
+    #[serde(default)]
+    pub enemy_defs: Vec<nexus_combat::EnemyDef>,
     pub bounds: nexus_worldgen::AreaBounds,
     pub recipe: nexus_worldgen::SpawnTableRecipe,
 }
@@ -5061,6 +5126,166 @@ mod tests {
             !ore_ids_seen.is_empty(),
             "the shipped seed should place at least one resolvable deposit"
         );
+    }
+
+    #[test]
+    fn cinderreachs_shipped_worldgen_file_parses_and_runs_the_ember_rally_content() {
+        // End-to-end for the Ember Rally PvE pass (cinderreach-pvp-ruleset.md
+        // §5): the shipped file installs real enemies, loot tables and
+        // chests, and every one of them actually resolves — not just
+        // "the JSON parses."
+        let text = include_str!("../realms/Cinderreach.worldgen.json");
+        let wg = WorldgenDef::from_json(text).expect("ships as valid JSON");
+        assert!(wg.ore.is_none(), "Cinderreach has no mining/dig content");
+
+        let npcs = wg
+            .npcs
+            .expect("Cinderreach's worldgen file has an npcs section");
+        assert_eq!(
+            npcs.enemy_defs.len(),
+            2,
+            "Cinder Wretch (tier 1), Slag Warden (tier 2)"
+        );
+
+        let mut r = realm().with_enemies(
+            EnemyTable::build(npcs.enemy_defs.clone()).expect("no duplicate enemy_id"),
+        );
+        let raw_placements =
+            nexus_worldgen::generate_spawn_points(wg.seed, &npcs.bounds, &npcs.recipe)
+                .expect("valid recipe and bounds");
+        let spawned = r
+            .populate_npc_spawns(wg.seed, &npcs.bounds, &npcs.recipe)
+            .expect("valid recipe and bounds");
+        assert!(
+            spawned > 0,
+            "the shipped seed/recipe should place real NPCs"
+        );
+        // Every raw placement actually spawned — if either authored tier
+        // (1 or 2) had no matching enemy, `populate_npc_spawns`' own
+        // "no enemy at this tier" skip (its doc comment) would silently
+        // drop some placements, and this count would fall short.
+        assert_eq!(
+            spawned,
+            raw_placements.len(),
+            "both authored tiers (Cinder Wretch@1, Slag Warden@2) should resolve every placement"
+        );
+
+        assert_eq!(
+            wg.loot_tables.len(),
+            2,
+            "ember_rally_common, ember_rally_elite"
+        );
+        assert_eq!(wg.chests.len(), 2, "one chest per loot table");
+
+        // The real behavioral guarantee this pass exists for: every tier
+        // each table's own `weights` can roll actually has enough
+        // distinct, slot-matching candidates authored for it — checked
+        // directly against `nexus_equipment::itemization`'s roll
+        // functions, deterministically, rather than depending on which
+        // way a coin-flip/tier roll happens to land for a given seed
+        // (same reason the existing chest/kill-drop tests always pass
+        // `drop_chance: 1.0`, a test-only value, rather than asserting
+        // on a real table's authored odds).
+        for e in &wg.loot_tables {
+            match &e.entry.kind {
+                LootItemKind::Weapon {
+                    slot_type,
+                    candidates,
+                } => {
+                    for tier in [
+                        nexus_equipment::ItemRarityTier::Uncommon,
+                        nexus_equipment::ItemRarityTier::Rare,
+                    ] {
+                        nexus_equipment::itemization::roll_weapon_mods(
+                            0, tier, *slot_type, candidates,
+                        )
+                        .unwrap_or_else(|err| {
+                            panic!("{}: not enough {tier:?} candidates: {err}", e.id);
+                        });
+                    }
+                }
+                LootItemKind::Armor {
+                    slot_type,
+                    candidates,
+                } => {
+                    for tier in [
+                        nexus_equipment::ItemRarityTier::Uncommon,
+                        nexus_equipment::ItemRarityTier::Rare,
+                    ] {
+                        nexus_equipment::itemization::roll_armor_mods(
+                            0, tier, *slot_type, candidates,
+                        )
+                        .expect("enough candidates for every weighted tier");
+                    }
+                }
+            }
+        }
+
+        r = r.with_loot_tables(
+            LootTable::build(
+                wg.loot_tables
+                    .iter()
+                    .cloned()
+                    .map(|e| (e.id, e.entry))
+                    .collect(),
+            )
+            .expect("no duplicate loot table id"),
+        );
+        r = r.with_chests(
+            ChestTable::build(wg.chests.iter().cloned().map(|e| (e.id, e.chest)).collect())
+                .expect("no duplicate chest id"),
+        );
+
+        // Both chests actually open and resolve against the right table
+        // (a dropped item, if the coin flip hits, carries the right
+        // `item_instance_id`; a miss is still a real, valid outcome for
+        // a `drop_chance < 1.0` table, so this doesn't assert a drop
+        // happens — only that the plumbing from chest id to the right
+        // loot table is wired, same as `opening_a_chest_in_reach_drops_a_rolled_item_and_cant_be_opened_twice`'s
+        // real assertions, minus its `drop_chance: 1.0` test-only rigging).
+        put(&mut r, 1, NEAR);
+        let (resp, out) = r.handle(
+            1,
+            &Request::OpenChest("cinderreach_ember_chest_1".to_string()),
+        );
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(
+            out[0].notice,
+            Notice::ChestOpened {
+                chest_id: "cinderreach_ember_chest_1".to_string()
+            }
+        );
+        if let Some(Notice::WorldItemDropped {
+            item_instance_id, ..
+        }) = out
+            .iter()
+            .map(|o| &o.notice)
+            .find(|n| matches!(n, Notice::WorldItemDropped { .. }))
+        {
+            assert_eq!(*item_instance_id, 60001);
+        }
+
+        put(&mut r, 1, [-1500.0, 2000.0, 0.0]);
+        let (resp, out) = r.handle(
+            1,
+            &Request::OpenChest("cinderreach_ember_chest_2".to_string()),
+        );
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(
+            out[0].notice,
+            Notice::ChestOpened {
+                chest_id: "cinderreach_ember_chest_2".to_string()
+            }
+        );
+        if let Some(Notice::WorldItemDropped {
+            item_instance_id, ..
+        }) = out
+            .iter()
+            .map(|o| &o.notice)
+            .find(|n| matches!(n, Notice::WorldItemDropped { .. }))
+        {
+            assert_eq!(*item_instance_id, 60002);
+        }
     }
 
     #[test]

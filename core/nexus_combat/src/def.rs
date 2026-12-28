@@ -3,10 +3,11 @@
 //! doc §1/§2).
 
 use crate::EnemyId;
+use serde::Deserialize;
 use std::collections::HashMap;
 
 /// Gates loot/XP scale, not AI complexity (design doc §2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum EnemyArchetype {
     Grunt,
     Elite,
@@ -37,7 +38,7 @@ impl EnemyArchetype {
 /// intentionally not a fifth tier here: it's `EnemyDef::flees_below_health`,
 /// an orthogonal flag any tier can carry, per the doc's own framing
 /// ("an optional flag ... not a separate tier").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum BehaviorTier {
     Idle,
     Patrol,
@@ -57,7 +58,7 @@ pub use nexus_equipment::DamageType;
 /// piece. The old flat `mitigation: f32` layer is gone — `ArmorStatBlock`
 /// has no single flat-mitigation field, only per-damage-type resists
 /// (see [`crate::combat::resist_for`]).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct EnemyDef {
     pub enemy_id: EnemyId,
     pub archetype: EnemyArchetype,

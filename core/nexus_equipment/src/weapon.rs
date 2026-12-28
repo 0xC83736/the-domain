@@ -4,6 +4,7 @@
 
 use crate::common::{apply_modifiers, ItemRarityTier, ModSlot, ModSlotType, Modifier};
 use crate::WeaponId;
+use serde::Deserialize;
 use std::collections::HashMap;
 
 /// The only hard fork in combat-resolution logic (weapon-system.md §2) —
@@ -13,7 +14,7 @@ use std::collections::HashMap;
 /// `compatible_classes` on a mod needs to name exactly which of the
 /// three a mod fits (a `Magazine` mod fits `RangedFirearm`, not
 /// `RangedEnergy`'s heat pool).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum WeaponClass {
     Melee,
     RangedProjectile,
@@ -22,7 +23,7 @@ pub enum WeaponClass {
     Magic,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum DamageType {
     Slash,
     Pierce,
@@ -68,7 +69,7 @@ pub struct WeaponDef {
 /// A mod is just another item flagged with the slot(s) it fits
 /// (weapon-system.md §3.2) — no second itemization system. Rolling a
 /// set of these onto a rarity tier is [`crate::itemization::roll_weapon_mods`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct WeaponModDef {
     pub mod_id: u32,
     pub slot_type: ModSlotType,
@@ -77,7 +78,7 @@ pub struct WeaponModDef {
     pub tier: ItemRarityTier,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum WeaponStatField {
     Damage,
     AttackSpeed,

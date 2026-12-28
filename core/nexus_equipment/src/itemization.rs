@@ -67,8 +67,23 @@ pub enum ItemizationError {
 /// module doc). Weights need not sum to 1; they're normalized
 /// internally, the same convention `nexus_worldgen::SpawnTableRecipe`
 /// uses for its own tier weights.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(try_from = "Vec<(ItemRarityTier, f32)>")]
 pub struct TierWeights(Vec<(ItemRarityTier, f32)>);
+
+impl TryFrom<Vec<(ItemRarityTier, f32)>> for TierWeights {
+    type Error = ItemizationError;
+
+    /// Lets content JSON deserialize straight into a validated
+    /// `TierWeights` (`#[serde(try_from = ...)]` above) — `TierWeights::new`'s
+    /// own validation runs on every value loaded from a worldgen file, the
+    /// same discipline `OreTable::build`/`LootTable::build` already apply
+    /// to their own content at load time, rather than trusting JSON to
+    /// already be valid.
+    fn try_from(weights: Vec<(ItemRarityTier, f32)>) -> Result<Self, Self::Error> {
+        Self::new(weights)
+    }
+}
 
 impl TierWeights {
     pub fn new(weights: Vec<(ItemRarityTier, f32)>) -> Result<Self, ItemizationError> {

@@ -5,6 +5,7 @@
 
 use crate::common::{apply_modifiers, ItemRarityTier, ModSlot, ModSlotType, Modifier};
 use crate::ArmorId;
+use serde::Deserialize;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,7 +20,7 @@ pub enum ArmorSlot {
     Back,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum ArmorWeightClass {
     Light,
     Medium,
@@ -31,7 +32,7 @@ pub enum ArmorWeightClass {
 /// same reason `WeaponStatBlock` leaves out `resource_pool`: it needs a
 /// runtime value ticked by a combat loop that doesn't exist yet
 /// (ADR-021).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct ArmorStatBlock {
     pub physical_resist_slash: f32,
     pub physical_resist_pierce: f32,
@@ -68,7 +69,7 @@ pub struct ArmorDef {
     pub appearance_override: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct ArmorModDef {
     pub mod_id: u32,
     pub slot_type: ModSlotType,
@@ -77,7 +78,7 @@ pub struct ArmorModDef {
     pub tier: ItemRarityTier,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum ArmorStatField {
     PhysicalResistSlash,
     PhysicalResistPierce,
