@@ -114,7 +114,7 @@
 //!   [`RealmState::spawn_rolled_weapon_item`]/[`RealmState::spawn_rolled_armor_item`]
 //!   actually call `nexus_equipment::itemization::roll_tier`/
 //!   `roll_weapon_mods`/`roll_armor_mods` and attach the result to the
-//!   spawned stack. **PR #(loot-table roller)** closed the one piece
+//!   spawned stack. **PR #74** closed the one piece
 //!   those two left open: [`RealmState::roll_loot_drop`] resolves a
 //!   kill's `nexus_combat::KillReceipt::loot_table_id` against a new
 //!   [`loot::LootTable`] (installed via [`RealmState::with_loot_tables`],
