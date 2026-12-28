@@ -66,9 +66,8 @@ pub struct WeaponDef {
 }
 
 /// A mod is just another item flagged with the slot(s) it fits
-/// (weapon-system.md §3.2) — no second itemization system. Rolling one
-/// onto the real rarity/affix table is `nexus_economy`'s unbuilt job
-/// (ADR-021); this crate only carries the tier through.
+/// (weapon-system.md §3.2) — no second itemization system. Rolling a
+/// set of these onto a rarity tier is [`crate::itemization::roll_weapon_mods`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct WeaponModDef {
     pub mod_id: u32,

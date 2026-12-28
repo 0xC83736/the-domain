@@ -6,11 +6,20 @@
 //! deltas onto a base stat block, both as pure functions. There is no
 //! per-player equipped-mod state here and no hash-chained ledger,
 //! because there is no mutable authoritative state yet for a chokepoint
-//! to guard — see ADR-021 for exactly what's deferred (itemization/
-//! rarity rolling, an `EquipmentComponent` store, crafting) and why.
+//! to guard — see ADR-021 for exactly what's deferred (an
+//! `EquipmentComponent` store, crafting) and why.
+//!
+//! **Itemization/rarity-rolling** (`economy-system.md` §4), previously
+//! named here as deferred to `nexus_economy`, is built — see
+//! [`itemization`]. It's pure selection functions over this crate's own
+//! mod tables, same "leaf, not a chokepoint" shape as everything else
+//! here: there's still no per-instance rolled-item state to be
+//! authoritative over (see [`itemization`]'s module doc for exactly
+//! what that would still need).
 
 mod armor;
 mod common;
+pub mod itemization;
 mod weapon;
 
 pub use armor::{

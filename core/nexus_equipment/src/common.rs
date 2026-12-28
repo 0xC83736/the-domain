@@ -81,10 +81,10 @@ pub struct ModSlot {
 /// The same six-tier table the UI/design-system page and the economy
 /// doc's item rarity model both specify. Rolling an item onto this table
 /// (the "`StatAffixComponent` + `RarityComponent` rolling algorithm" both
-/// docs reference) is `economy-system.md` §4's job and isn't built in
-/// `nexus_economy` yet — this crate only carries the tier a mod was
-/// authored or rolled at, it doesn't roll anything (ADR-021).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// docs reference) is built in [`crate::itemization`], in this crate
+/// rather than `nexus_economy` (see that module's doc for why) — this
+/// type itself just carries the tier a mod was authored or rolled at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ItemRarityTier {
     Common,
     Uncommon,
