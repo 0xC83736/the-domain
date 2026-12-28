@@ -14,6 +14,11 @@
 //! --collision-file F  the realm's static collision (JSON, see realms/);
 //!                  default: the built-in file for --realm. Without
 //!                  collision, moves are only checked for plausibility
+//! --worldgen-file F  optional ore/NPC generation recipes (JSON,
+//!                  `nexus_server::WorldgenDef`) to run once at startup via
+//!                  `RealmState::populate_ore_deposits`/`populate_npc_spawns`;
+//!                  with none given, a realm starts with no generated ore
+//!                  deposits or NPCs, same as before this flag existed
 //! --data-dir DIR   where sandbox edits are saved (default
 //!                  realm-data/<realm> beside the executable)
 //! --no-save        keep edits in memory only (tests)
@@ -32,7 +37,7 @@
 
 use nexus_net::{NetServer, DEV_KEY};
 use nexus_server::{
-    builtin_collision, default_data_dir, CollisionWorld, RealmDef, RealmState,
+    builtin_collision, default_data_dir, CollisionWorld, RealmDef, RealmState, WorldgenDef,
     DEFAULT_INTEREST_RADIUS,
 };
 use std::net::{IpAddr, SocketAddr};
@@ -62,6 +67,7 @@ fn run() -> Result<(), String> {
     let mut max_players = 64usize;
     let mut bots = 0usize;
     let mut collision_file: Option<String> = None;
+    let mut worldgen_file: Option<String> = None;
     let mut data_dir: Option<PathBuf> = None;
     let mut save = true;
     let mut verbose = false;
@@ -76,6 +82,7 @@ fn run() -> Result<(), String> {
             "--public" => public = Some(value()?.parse().map_err(|e| format!("--public: {e}"))?),
             "--realm-file" => realm_file = Some(value()?),
             "--collision-file" => collision_file = Some(value()?),
+            "--worldgen-file" => worldgen_file = Some(value()?),
             "--data-dir" => data_dir = Some(value()?.into()),
             "--no-save" => save = false,
             "--verbose" => verbose = true,
@@ -123,6 +130,17 @@ fn run() -> Result<(), String> {
         }
         None => builtin_collision(&realm_id),
     };
+    let worldgen = match worldgen_file {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|e| format!("--worldgen-file {path}: {e}"))?;
+            Some(
+                WorldgenDef::from_json(&text)
+                    .map_err(|e| format!("--worldgen-file {path}: {e}"))?,
+            )
+        }
+        None => None,
+    };
     let zones: Vec<_> = def.zones.iter().map(|z| z.id.clone()).collect();
 
     let mut server = NetServer::bind(
@@ -154,6 +172,20 @@ fn run() -> Result<(), String> {
         let dir = data_dir.unwrap_or_else(|| default_data_dir(&realm_id));
         println!("nexus_server: saving edits in {}", dir.display());
         realm = realm.with_data_dir(dir);
+    }
+    if let Some(wg) = &worldgen {
+        if let Some(ore) = &wg.ore {
+            let n = realm
+                .populate_ore_deposits(wg.seed, &ore.bounds, &ore.recipes)
+                .map_err(|e| format!("--worldgen-file: ore recipes: {e}"))?;
+            println!("nexus_server: worldgen placed {n} ore deposit(s)");
+        }
+        if let Some(npcs) = &wg.npcs {
+            let n = realm
+                .populate_npc_spawns(wg.seed, &npcs.bounds, &npcs.recipe)
+                .map_err(|e| format!("--worldgen-file: npc recipe: {e}"))?;
+            println!("nexus_server: worldgen spawned {n} NPC(s)");
+        }
     }
     let mut realm = realm.with_bots(bots, centre);
     println!(
