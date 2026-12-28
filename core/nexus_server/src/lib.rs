@@ -109,24 +109,25 @@
 //!   against the drop's tracked position — [`PICKUP_RANGE_CM`] — but
 //!   nothing yet checks that a drop's loot window admits this player
 //!   (every drop this crate creates has none, so every drop is public
-//!   immediately); nothing yet calls `nexus_inventory::spawn_world_item`
-//!   from a kill or a chest, either — no loot-table roller exists to
-//!   decide what a kill or chest should actually contain
-//!   (`nexus_combat::KillReceipt::loot_table_id` is carried through but
-//!   not resolved into real items anywhere yet). [`RealmState::spawn_world_item`]
-//!   is a direct passthrough for tests/tooling, not that roller.
-//!   What *is* built now (PR #73): `nexus_inventory::ItemStackRef` can
-//!   carry a rolled result (`RolledItem`), and
+//!   immediately). `nexus_inventory::ItemStackRef` can carry a rolled
+//!   result (`RolledItem`, PR #73), and
 //!   [`RealmState::spawn_rolled_weapon_item`]/[`RealmState::spawn_rolled_armor_item`]
 //!   actually call `nexus_equipment::itemization::roll_tier`/
 //!   `roll_weapon_mods`/`roll_armor_mods` and attach the result to the
-//!   spawned stack — real, tested machinery with no network caller yet,
-//!   the same "selection algorithm, then wiring into a real creation
-//!   flow" split `nexus_worldgen::population` (PR #65) and its own PR
-//!   #66 wiring used. What still has to exist first is the loot-table
-//!   roller itself (which enemy/chest rolls which tier weights over
-//!   which mod catalog) — content/design, not this crate's job to
-//!   invent.
+//!   spawned stack. **PR #74** closed the one piece
+//!   those two left open: [`RealmState::roll_loot_drop`] resolves a
+//!   kill's `nexus_combat::KillReceipt::loot_table_id` against a new
+//!   [`loot::LootTable`] (installed via [`RealmState::with_loot_tables`],
+//!   empty by default — same "content, not engineering" split as the
+//!   enemy/skill/quest/ore tables) and, on a hit, spawns a real rolled
+//!   item at the kill site via the existing `Notice::WorldItemDropped`
+//!   mechanism. A chest-open flow still doesn't exist as a real
+//!   interactable — `DropSource::ChestOpen` remains a drop-source tag
+//!   used by tests/tooling, not a network-reachable object — so this
+//!   closes the kill half of "kill or chest," not both; a real chest
+//!   entity/interact-request pair is its own, separate feature.
+//!   [`RealmState::spawn_world_item`] is still a direct passthrough for
+//!   tests/tooling, not the roller.
 //! - The Shard wallet, claim store, skill-tree state, quest log, combat
 //!   store, inventory store and social store are all in-memory only,
 //!   same as the claims they replace were — persisting them alongside
@@ -149,9 +150,11 @@
 //!   crate) — the same reason [`RealmState::world_item_positions`]
 //!   exists beside `nexus_inventory`.
 
+pub mod loot;
 pub mod movement;
 pub mod terrain;
 
+pub use loot::{LootItemKind, LootTable, LootTableEntry, LootTableError};
 pub use movement::MoveRules;
 pub use nexus_economy::Reason;
 pub use nexus_physics::{CollisionWorld, MoveParams};
@@ -176,6 +179,7 @@ pub struct ItemRollSpec<'a> {
     pub weights: &'a TierWeights,
     pub slot_type: ModSlotType,
 }
+use loot::roll_unit;
 use nexus_inventory::{
     ContainerId, ContainerOwner, ContainerVisibility, DropSource, InventoryError, InventoryStore,
     ItemInstanceId, ItemRarityTier, RolledItem, StackPolicy,
@@ -509,6 +513,16 @@ pub struct RealmState {
     /// kill attributed; absent means "never consulted," same as
     /// starting at 0.
     loot_round_robin: HashMap<PartyId, usize>,
+    /// What a kill's `loot_table_id` actually resolves to — empty by
+    /// default, same discipline as the enemy/skill/quest/ore tables (see
+    /// [`RealmState::with_loot_tables`]).
+    loot_tables: LootTable,
+    /// Monotonic counter behind every loot roll's seed (see
+    /// [`RealmState::roll_loot_drop`]) — two draws per roll (the
+    /// drop-chance coin flip, then the item roll itself), so this
+    /// advances by 2 each time a kill resolves against a present loot
+    /// table entry.
+    loot_roll_seq: u64,
     /// Players who have reported a move.
     players: HashMap<PlayerId, Player>,
     radius: u32,
@@ -702,6 +716,8 @@ impl RealmState {
             social: SocialStore::new(),
             player_parties: HashMap::new(),
             loot_round_robin: HashMap::new(),
+            loot_tables: LootTable::default(),
+            loot_roll_seq: 0,
             players: HashMap::new(),
             radius: DEFAULT_INTEREST_RADIUS,
             clock: 0.0,
@@ -778,6 +794,18 @@ impl RealmState {
     /// relative to [`RealmState::populate_npc_spawns`].
     pub fn with_ore_table(mut self, ores: OreTable) -> Self {
         self.claims = ClaimStore::new(ores);
+        self
+    }
+
+    /// Installs this realm's loot tables, replacing the empty one
+    /// [`RealmState::new`] starts with — what a kill's `loot_table_id`
+    /// (an `EnemyDef` field carried unresolved through `KillReceipt`/
+    /// `KillOutcome` since ADR-020) actually awards. Same "content, not
+    /// engineering" reasoning as [`RealmState::with_enemies`]/
+    /// [`RealmState::with_quests`]/[`RealmState::with_skill_tree`]: a
+    /// realm has nothing to drop until this installs something.
+    pub fn with_loot_tables(mut self, tables: LootTable) -> Self {
+        self.loot_tables = tables;
         self
     }
 
@@ -932,10 +960,10 @@ impl RealmState {
     }
 
     /// Puts an item on the ground at `pos`, publicly lootable
-    /// immediately (no loot window). Not a network request — nothing yet
-    /// decides *what* a kill or a chest should drop (see this module's
-    /// doc comment); it exists today for tests/tooling and as the hook a
-    /// real loot-table roller will call once one exists.
+    /// immediately (no loot window). Not a network request — a real kill
+    /// drop goes through [`Self::roll_loot_drop`] now, which this method
+    /// predates; this one exists today for tests/tooling and for a
+    /// (still-unbuilt) chest-open flow to call once one exists.
     pub fn spawn_world_item(
         &mut self,
         item_instance_id: nexus_inventory::ItemInstanceId,
@@ -957,15 +985,13 @@ impl RealmState {
     /// `nexus_equipment::itemization`, then spawns the result the same
     /// way, carrying the roll on the dropped stack
     /// (`nexus_inventory::RolledItem`, via `spawn_rolled_world_item`).
-    /// Same caveat as `spawn_world_item` itself: nothing yet calls this
-    /// from a real kill or chest, since no loot-table roller exists to
-    /// decide *which* item, at what tier weights, should drop in the
-    /// first place (`economy-system.md` §4's content, not engineering —
-    /// same distinction this crate draws for the empty skill-tree/
-    /// quest/enemy tables). It's real, tested machinery today, exactly
-    /// the shape `nexus_worldgen::population` (PR #65) was before
-    /// `nexus_server` had a real caller for it (PR #66). `roll` bundles
-    /// the roll's own inputs (`seed`/`weights`/`slot_type`) into one
+    /// [`Self::roll_loot_drop`] is now the real caller for this, resolving
+    /// a kill's `loot_table_id` against [`loot::LootTable`] content to
+    /// decide *which* item, at what tier weights, to roll here — this
+    /// method itself stays the same shape `nexus_worldgen::population`
+    /// (PR #65) was before `nexus_server` had a real caller for it (PR
+    /// #66). `roll` bundles the roll's own inputs (`seed`/`weights`/
+    /// `slot_type`) into one
     /// parameter rather than three, since this method and its armor
     /// sibling already take four of their own.
     pub fn spawn_rolled_weapon_item(
@@ -1019,6 +1045,63 @@ impl RealmState {
         );
         self.world_item_positions.insert(drop, pos);
         Ok(drop)
+    }
+
+    /// Resolves a kill's `loot_table_id` into an actual spawned, rolled
+    /// item — the one piece [`Self::spawn_rolled_weapon_item`]/
+    /// [`Self::spawn_rolled_armor_item`] (PR #73) deliberately left open:
+    /// *which* enemy drops *what*, at what chance, isn't engineering, so
+    /// it's not decided here either — it's read from
+    /// [`Self::with_loot_tables`]'s content, same as
+    /// [`Self::spawn_npc`] reads from the enemy table rather than
+    /// hardcoding a monster. `None` means either no entry for that id
+    /// (an un-authored loot table, same as an empty enemy table meaning
+    /// nothing spawns) or the drop-chance coin flip missed. Two draws
+    /// from [`Self::loot_roll_seq`] keep the chance roll and the item
+    /// roll decorrelated, same reasoning as every other seeded roll in
+    /// this codebase using a distinct salt per sub-roll.
+    fn roll_loot_drop(&mut self, loot_table_id: &str, pos: [f32; 3]) -> Option<Outgoing> {
+        let entry = self.loot_tables.get(loot_table_id)?.clone();
+        let chance_seed = self.loot_roll_seq;
+        let item_seed = self.loot_roll_seq.wrapping_add(1);
+        self.loot_roll_seq = self.loot_roll_seq.wrapping_add(2);
+        if roll_unit(chance_seed) > entry.drop_chance {
+            return None;
+        }
+        let drop = match &entry.kind {
+            LootItemKind::Weapon {
+                slot_type,
+                candidates,
+            } => {
+                let roll = ItemRollSpec {
+                    seed: item_seed,
+                    weights: &entry.weights,
+                    slot_type: *slot_type,
+                };
+                self.spawn_rolled_weapon_item(entry.item_instance_id, 1, pos, roll, candidates)
+            }
+            LootItemKind::Armor {
+                slot_type,
+                candidates,
+            } => {
+                let roll = ItemRollSpec {
+                    seed: item_seed,
+                    weights: &entry.weights,
+                    slot_type: *slot_type,
+                };
+                self.spawn_rolled_armor_item(entry.item_instance_id, 1, pos, roll, candidates)
+            }
+        }
+        .ok()?;
+        Some(Outgoing {
+            to: self.audience(ChunkCoord::from_world(pos)),
+            notice: Notice::WorldItemDropped {
+                drop,
+                item_instance_id: entry.item_instance_id,
+                stack_count: 1,
+                pos,
+            },
+        })
     }
 
     /// Loads the zones' saved edit logs from `dir`, and saves them there
@@ -1797,7 +1880,7 @@ impl Realm for RealmState {
                     hit,
                 ) {
                     Ok(receipt) => {
-                        let out = if let Some(k) = &receipt.kill {
+                        let mut out = if let Some(k) = &receipt.kill {
                             vec![Outgoing {
                                 to: self.audience(ChunkCoord::from_world(target_pos)),
                                 notice: Notice::NpcKilled {
@@ -1808,6 +1891,20 @@ impl Realm for RealmState {
                         } else {
                             Vec::new()
                         };
+                        // What the kill actually drops, if the enemy's
+                        // `loot_table_id` resolves to anything —
+                        // `RealmState::roll_loot_drop` is the one caller
+                        // `spawn_rolled_weapon_item`/`spawn_rolled_armor_item`
+                        // (PR #73) were still missing. A realm with no
+                        // loot tables installed drops nothing, same as
+                        // before this existed.
+                        if let Some(k) = &receipt.kill {
+                            if let Some(drop_notice) =
+                                self.roll_loot_drop(&k.loot_table_id, target_pos)
+                            {
+                                out.push(drop_notice);
+                            }
+                        }
                         // Fan the killer's own quest progress out to their
                         // party (if any) — `receipt.kill.quest_progress`
                         // already names exactly which (quest,
@@ -4335,6 +4432,163 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, ItemizationError::NotEnoughCandidates { .. }));
+    }
+
+    /// A loot table with one entry under `"wolf_common"` — the id
+    /// `one_enemy()`'s `EnemyDef` already carries — rolling Rare-tier
+    /// weapon mods from a single-candidate `Barrel` pool, at a given
+    /// drop chance.
+    fn wolf_loot_table(drop_chance: f32) -> LootTable {
+        LootTable::build(vec![(
+            "wolf_common".to_string(),
+            LootTableEntry {
+                drop_chance,
+                item_instance_id: 9001,
+                weights: rare_only_weights(),
+                kind: LootItemKind::Weapon {
+                    slot_type: ModSlotType::Barrel,
+                    candidates: vec![
+                        barrel_mod(1, nexus_equipment::ItemRarityTier::Rare),
+                        barrel_mod(2, nexus_equipment::ItemRarityTier::Rare),
+                    ],
+                },
+            },
+        )])
+        .expect("one loot table, no duplicates")
+    }
+
+    #[test]
+    fn a_lethal_hit_against_a_guaranteed_loot_table_drops_a_rolled_item() {
+        let mut r = realm()
+            .with_enemies(one_enemy())
+            .with_loot_tables(wolf_loot_table(1.0));
+        put(&mut r, 1, NEAR);
+        let target = r
+            .spawn_npc(1, ChunkCoord::from_world(NEAR), NEAR)
+            .expect("enemy 1 exists");
+
+        let (_, out) = r.handle(
+            1,
+            &Request::ResolveHit {
+                target,
+                damage: 999.0,
+                range_cm: 500.0,
+                damage_type: WireDamageType::Slash,
+            },
+        );
+        assert_eq!(
+            out.len(),
+            2,
+            "expected an NpcKilled notice and a loot drop: {out:?}"
+        );
+        assert_eq!(
+            out[0].notice,
+            Notice::NpcKilled {
+                instance: target,
+                enemy_id: 1,
+            }
+        );
+        let Notice::WorldItemDropped {
+            drop,
+            item_instance_id,
+            stack_count,
+            pos,
+        } = &out[1].notice
+        else {
+            panic!(
+                "expected a WorldItemDropped notice, got {:?}",
+                out[1].notice
+            );
+        };
+        assert_eq!(*item_instance_id, 9001);
+        assert_eq!(*stack_count, 1);
+        assert_eq!(*pos, NEAR);
+
+        // The drop is real and pickupable, with a rolled result attached.
+        let (resp, _) = r.handle(
+            1,
+            &Request::PickupItem {
+                drop: *drop,
+                destination_slot: 0,
+            },
+        );
+        assert_eq!(
+            resp,
+            Response::ItemPickedUp {
+                item_instance_id: 9001,
+                stack_count: 1,
+            }
+        );
+        let bag = r.bag_of(1);
+        let rolled = r
+            .inventory
+            .container(bag)
+            .unwrap()
+            .slot(0)
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .rolled
+            .clone()
+            .expect("the picked-up stack carries its roll");
+        assert_eq!(rolled.tier, ItemRarityTier::Rare);
+        assert_eq!(rolled.mod_ids.len(), 2);
+    }
+
+    #[test]
+    fn a_lethal_hit_against_a_zero_chance_loot_table_drops_nothing() {
+        let mut r = realm()
+            .with_enemies(one_enemy())
+            .with_loot_tables(wolf_loot_table(0.0));
+        put(&mut r, 1, NEAR);
+        let target = r
+            .spawn_npc(1, ChunkCoord::from_world(NEAR), NEAR)
+            .expect("enemy 1 exists");
+
+        let (_, out) = r.handle(
+            1,
+            &Request::ResolveHit {
+                target,
+                damage: 999.0,
+                range_cm: 500.0,
+                damage_type: WireDamageType::Slash,
+            },
+        );
+        // Only the despawn notice — the coin flip always misses at 0.0,
+        // same as before this feature existed.
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].notice,
+            Notice::NpcKilled {
+                instance: target,
+                enemy_id: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn a_lethal_hit_with_no_matching_loot_table_drops_nothing() {
+        // `one_enemy()`'s `loot_table_id` is "wolf_common", but no loot
+        // table is installed at all here — a realm with no loot content
+        // authored, same as the regression this guards: existing
+        // behavior (no drop, one notice) is unchanged for every realm
+        // until loot content is installed.
+        let mut r = realm().with_enemies(one_enemy());
+        put(&mut r, 1, NEAR);
+        let target = r
+            .spawn_npc(1, ChunkCoord::from_world(NEAR), NEAR)
+            .expect("enemy 1 exists");
+
+        let (_, out) = r.handle(
+            1,
+            &Request::ResolveHit {
+                target,
+                damage: 999.0,
+                range_cm: 500.0,
+                damage_type: WireDamageType::Slash,
+            },
+        );
+        assert_eq!(out.len(), 1);
     }
 
     /// A dig centered on world origin, which `cell_at_is_cell_centre_s_inverse`
