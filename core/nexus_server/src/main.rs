@@ -14,16 +14,22 @@
 //! --collision-file F  the realm's static collision (JSON, see realms/);
 //!                  default: the built-in file for --realm. Without
 //!                  collision, moves are only checked for plausibility
-//! --worldgen-file F  optional ore/NPC generation recipes (JSON,
-//!                  `nexus_server::WorldgenDef`) to run once at startup via
+//! --worldgen-file F  optional ore/NPC generation recipes plus real loot/
+//!                  chest content (JSON, `nexus_server::WorldgenDef`) to
+//!                  install and run once at startup via
 //!                  `RealmState::populate_ore_deposits`/`populate_npc_spawns`;
 //!                  with none given, a realm starts with no generated ore
-//!                  deposits or NPCs, same as before this flag existed.
-//!                  The `ore` section's `ore_defs` (if any) are installed
-//!                  via `RealmState::with_ore_table` before any deposits
-//!                  are placed, so a dig against a placed deposit actually
-//!                  resolves to a real item instead of silently yielding
-//!                  nothing
+//!                  deposits, NPCs, loot tables or chests, same as before
+//!                  this flag existed. The `ore` section's `ore_defs` (if
+//!                  any) are installed via `RealmState::with_ore_table`
+//!                  before any deposits are placed, and the `npcs`
+//!                  section's `enemy_defs` (if any) are installed via
+//!                  `RealmState::with_enemies` before any spawn points
+//!                  are placed, so a dig or a kill actually resolves to a
+//!                  real item/enemy instead of silently yielding or
+//!                  spawning nothing. `loot_tables`/`chests` are
+//!                  installed independently via `RealmState::with_loot_tables`/
+//!                  `with_chests`
 //! --data-dir DIR   where sandbox edits are saved (default
 //!                  realm-data/<realm> beside the executable)
 //! --no-save        keep edits in memory only (tests)
@@ -41,10 +47,11 @@
 //! Prints "nexus_server: listening on ADDR" once ready.
 
 use nexus_claims::OreTable;
+use nexus_combat::EnemyTable;
 use nexus_net::{NetServer, DEV_KEY};
 use nexus_server::{
-    builtin_collision, default_data_dir, CollisionWorld, RealmDef, RealmState, WorldgenDef,
-    DEFAULT_INTEREST_RADIUS,
+    builtin_collision, chest::ChestTable, default_data_dir, loot::LootTable, CollisionWorld,
+    RealmDef, RealmState, WorldgenDef, DEFAULT_INTEREST_RADIUS,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -195,10 +202,40 @@ fn run() -> Result<(), String> {
             println!("nexus_server: worldgen placed {n} ore deposit(s)");
         }
         if let Some(npcs) = &wg.npcs {
+            if !npcs.enemy_defs.is_empty() {
+                let n = npcs.enemy_defs.len();
+                realm = realm.with_enemies(
+                    EnemyTable::build(npcs.enemy_defs.clone())
+                        .map_err(|e| format!("--worldgen-file: enemy_defs: {e}"))?,
+                );
+                println!("nexus_server: worldgen installed {n} enemy definition(s)");
+            }
             let n = realm
                 .populate_npc_spawns(wg.seed, &npcs.bounds, &npcs.recipe)
                 .map_err(|e| format!("--worldgen-file: npc recipe: {e}"))?;
             println!("nexus_server: worldgen spawned {n} NPC(s)");
+        }
+        if !wg.loot_tables.is_empty() {
+            let n = wg.loot_tables.len();
+            realm = realm.with_loot_tables(
+                LootTable::build(
+                    wg.loot_tables
+                        .iter()
+                        .cloned()
+                        .map(|e| (e.id, e.entry))
+                        .collect(),
+                )
+                .map_err(|e| format!("--worldgen-file: loot_tables: {e}"))?,
+            );
+            println!("nexus_server: worldgen installed {n} loot table(s)");
+        }
+        if !wg.chests.is_empty() {
+            let n = wg.chests.len();
+            realm = realm.with_chests(
+                ChestTable::build(wg.chests.iter().cloned().map(|e| (e.id, e.chest)).collect())
+                    .map_err(|e| format!("--worldgen-file: chests: {e}"))?,
+            );
+            println!("nexus_server: worldgen placed {n} chest(s)");
         }
     }
     let mut realm = realm.with_bots(bots, centre);

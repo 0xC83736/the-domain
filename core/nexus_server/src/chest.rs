@@ -30,10 +30,11 @@
 //! three are real content/polish gaps, left for whoever authors real
 //! chest placements to revisit once they're felt.
 
+use serde::Deserialize;
 use std::collections::HashMap;
 
 /// One placed chest: where it is, and which loot table it rolls.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct ChestDef {
     pub pos: [f32; 3],
     pub loot_table_id: String,

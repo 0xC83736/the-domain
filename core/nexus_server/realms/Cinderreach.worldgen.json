@@ -1,0 +1,153 @@
+{
+  "seed": 7,
+  "npcs": {
+    "enemy_defs": [
+      {
+        "enemy_id": 201,
+        "archetype": "Grunt",
+        "tier": 1,
+        "max_health": 90.0,
+        "armor": {
+          "physical_resist_slash": 0.0,
+          "physical_resist_pierce": 0.0,
+          "physical_resist_blunt": 0.0,
+          "elemental_resist_fire": 0.4,
+          "elemental_resist_frost": -0.2,
+          "elemental_resist_shock": 0.0,
+          "elemental_resist_arcane": 0.0,
+          "elemental_resist_radiation": 0.0,
+          "env_protection_cold": 0.0,
+          "env_protection_heat": 0.5,
+          "env_protection_vacuum": 0.0,
+          "env_protection_toxin": 0.0,
+          "env_protection_radiation": 0.0,
+          "encumbrance": 0.0,
+          "mobility_mult": 1.1,
+          "stealth_mult": 1.0
+        },
+        "behavior": "Aggro",
+        "aggro_range_cm": 1200.0,
+        "flees_below_health": null,
+        "loot_table_id": "ember_rally_common",
+        "xp_award": 22,
+        "quest_kill_tags": ["cinder_wretch", "ember_rally"]
+      },
+      {
+        "enemy_id": 202,
+        "archetype": "Elite",
+        "tier": 2,
+        "max_health": 260.0,
+        "armor": {
+          "physical_resist_slash": 0.1,
+          "physical_resist_pierce": 0.05,
+          "physical_resist_blunt": 0.2,
+          "elemental_resist_fire": 0.6,
+          "elemental_resist_frost": -0.3,
+          "elemental_resist_shock": 0.0,
+          "elemental_resist_arcane": 0.0,
+          "elemental_resist_radiation": 0.0,
+          "env_protection_cold": 0.0,
+          "env_protection_heat": 0.7,
+          "env_protection_vacuum": 0.0,
+          "env_protection_toxin": 0.0,
+          "env_protection_radiation": 0.0,
+          "encumbrance": 0.3,
+          "mobility_mult": 0.85,
+          "stealth_mult": 1.0
+        },
+        "behavior": "Aggro",
+        "aggro_range_cm": 1600.0,
+        "flees_below_health": null,
+        "loot_table_id": "ember_rally_elite",
+        "xp_award": 65,
+        "quest_kill_tags": ["slag_warden", "ember_rally"]
+      }
+    ],
+    "bounds": { "min_xy": [-3000.0, -3000.0], "max_xy": [3000.0, 3000.0], "height": 500.0 },
+    "recipe": { "tier_weights": [[1, 0.7], [2, 0.3]], "grid_cell_size": 1000.0, "density": 0.3 }
+  },
+  "loot_tables": [
+    {
+      "id": "ember_rally_common",
+      "entry": {
+        "drop_chance": 0.6,
+        "item_instance_id": 60001,
+        "weights": [["Common", 60.0], ["Uncommon", 30.0], ["Rare", 10.0]],
+        "kind": {
+          "Weapon": {
+            "slot_type": "Barrel",
+            "candidates": [
+              {
+                "mod_id": 9101,
+                "slot_type": "Barrel",
+                "compatible_classes": ["RangedFirearm"],
+                "stat_deltas": [["Damage", { "Flat": 4.0 }]],
+                "tier": "Uncommon"
+              },
+              {
+                "mod_id": 9102,
+                "slot_type": "Barrel",
+                "compatible_classes": ["RangedFirearm"],
+                "stat_deltas": [["Damage", { "Flat": 8.0 }], ["Stability", { "Flat": 2.0 }]],
+                "tier": "Rare"
+              },
+              {
+                "mod_id": 9103,
+                "slot_type": "Barrel",
+                "compatible_classes": ["RangedFirearm"],
+                "stat_deltas": [["Range", { "Flat": 150.0 }]],
+                "tier": "Rare"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "ember_rally_elite",
+      "entry": {
+        "drop_chance": 0.9,
+        "item_instance_id": 60002,
+        "weights": [["Uncommon", 50.0], ["Rare", 50.0]],
+        "kind": {
+          "Armor": {
+            "slot_type": "Plating",
+            "candidates": [
+              {
+                "mod_id": 9201,
+                "slot_type": "Plating",
+                "compatible_weight_classes": ["Heavy"],
+                "stat_deltas": [["ElementalResistFire", { "Flat": 0.05 }]],
+                "tier": "Uncommon"
+              },
+              {
+                "mod_id": 9202,
+                "slot_type": "Plating",
+                "compatible_weight_classes": ["Heavy"],
+                "stat_deltas": [["PhysicalResistBlunt", { "Flat": 0.08 }]],
+                "tier": "Rare"
+              },
+              {
+                "mod_id": 9203,
+                "slot_type": "Plating",
+                "compatible_weight_classes": ["Heavy"],
+                "stat_deltas": [["Encumbrance", { "Flat": 0.1 }]],
+                "tier": "Rare"
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "chests": [
+    {
+      "id": "cinderreach_ember_chest_1",
+      "chest": { "pos": [300.0, 0.0, 0.0], "loot_table_id": "ember_rally_common" }
+    },
+    {
+      "id": "cinderreach_ember_chest_2",
+      "chest": { "pos": [-1500.0, 2000.0, 0.0], "loot_table_id": "ember_rally_elite" }
+    }
+  ]
+}
