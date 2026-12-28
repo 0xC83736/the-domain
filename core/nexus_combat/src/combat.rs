@@ -8,7 +8,7 @@ use crate::ledger::{CombatChain, CombatEvent};
 use crate::{EnemyId, NpcInstanceId};
 use nexus_equipment::ArmorStatBlock;
 use nexus_progression::ProgressionStore;
-use nexus_quests::{apply_xp_gain, QuestStore};
+use nexus_quests::{apply_xp_gain, QuestId, QuestStore};
 use nexus_world::grid::ChunkCoord;
 use std::collections::HashMap;
 
@@ -134,6 +134,13 @@ pub struct KillReceipt {
     /// which isn't a crate yet; this crate only carries the id through
     /// (design doc §5 step 1, see ADR-020).
     pub loot_table_id: String,
+    /// Every `(quest, objective_index)` pair this kill's
+    /// `report_kill_progress` calls actually touched for `attacker` —
+    /// lets a caller (namely `nexus_server`) fan the same progress out
+    /// to the attacker's party via `nexus_social::SocialStore::share_objective_progress`
+    /// without re-deriving which quest/objective the kill fed. Empty for
+    /// a kill that didn't advance anything.
+    pub quest_progress: Vec<(QuestId, usize)>,
 }
 
 /// Every spawned NPC, the validated enemy table, and this crate's own
@@ -288,8 +295,9 @@ impl CombatStore {
 
         let xp_outcome = apply_xp_gain(progression, quests.level_table(), attacker, def.xp_award);
 
+        let mut quest_progress: Vec<(QuestId, usize)> = Vec::new();
         for tag in &def.quest_kill_tags {
-            quests.report_kill_progress(attacker, tag, 1);
+            quest_progress.extend(quests.report_kill_progress(attacker, tag, 1));
         }
 
         self.chain.append(CombatEvent::kill(
@@ -306,6 +314,7 @@ impl CombatStore {
             xp_awarded: def.xp_award,
             levels_gained: xp_outcome.levels_gained,
             loot_table_id: def.loot_table_id,
+            quest_progress,
         })
     }
 }
@@ -530,7 +539,7 @@ mod tests {
         let npc = combat
             .spawn_npc(1, ChunkCoord::default(), [100.0, 0.0, 0.0])
             .unwrap();
-        combat
+        let receipt = combat
             .resolve_damage_event(
                 &mut quests,
                 &mut progression,
@@ -545,10 +554,41 @@ mod tests {
             )
             .unwrap();
 
+        // The kill receipt names exactly the (quest, objective_index) it
+        // touched — what nexus_server needs to fan the same progress out
+        // to the attacker's party, without re-walking the quest table.
+        assert_eq!(receipt.kill.unwrap().quest_progress, vec![(1, 0)]);
+
         quests
             .request_turn_in(&mut economy, &mut progression, 7, 1, 0)
             .unwrap();
         assert!(quests.is_completed(7, 1));
+    }
+
+    #[test]
+    fn a_kill_matching_no_quest_tag_reports_empty_quest_progress() {
+        let (mut combat, mut quests, _economy, mut progression) = harness(wolf(1, unarmored()));
+        let npc = combat
+            .spawn_npc(1, ChunkCoord::default(), [100.0, 0.0, 0.0])
+            .unwrap();
+        let receipt = combat
+            .resolve_damage_event(
+                &mut quests,
+                &mut progression,
+                7,
+                npc,
+                WeaponHit {
+                    damage: 999.0,
+                    range_cm: 500.0,
+                    damage_type: DamageType::Slash,
+                },
+                adjacent_hit(),
+            )
+            .unwrap();
+        // Player 7 has no active quests at all, so even though the wolf
+        // carries a "wolf" quest_kill_tag, there's nothing to advance —
+        // the kill still resolves, it just has nothing to fan out.
+        assert!(receipt.kill.unwrap().quest_progress.is_empty());
     }
 
     #[test]

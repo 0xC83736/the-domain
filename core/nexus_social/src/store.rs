@@ -380,9 +380,14 @@ impl SocialStore {
     // Quest-sharing extension (§4)
     // ---------------------------------------------------------------
 
-    /// Fans a progress report out to every party member, when and only
-    /// when the quest itself opts in via `party_shareable` — resolves
-    /// the quest doc's §7 open decision. A member who hasn't
+    /// Fans a progress report out to every *other* party member, when and
+    /// only when the quest itself opts in via `party_shareable` —
+    /// resolves the quest doc's §7 open decision. `reporter` is the
+    /// player whose kill/objective-completion already reported its own
+    /// progress directly (e.g. via `nexus_quests::QuestStore::report_kill_progress`)
+    /// before this call — sharing it again here would double-count their
+    /// progress against everyone else's single increment, so `reporter`
+    /// is skipped rather than reported to twice. A member who hasn't
     /// independently accepted the quest is silently skipped
     /// (`QuestError::NotActive`): sharing progress never implies
     /// acceptance, and nothing outside `QuestStore::report_objective_progress`
@@ -392,6 +397,7 @@ impl SocialStore {
         &self,
         quests: &mut QuestStore,
         party_id: PartyId,
+        reporter: PlayerId,
         quest: QuestId,
         objective_index: usize,
         delta: u32,
@@ -407,6 +413,9 @@ impl SocialStore {
             return Ok(());
         };
         for member in &party.members {
+            if *member == reporter {
+                continue;
+            }
             // `PlayerId` is `u64` in both crates (independently, same
             // as every other pair of leaf crates in this project) —
             // the explicit cast documents that this is the same
@@ -426,8 +435,10 @@ impl SocialStore {
 mod tests {
     use super::*;
     use crate::def::GuildRank;
+    use nexus_progression::{ProgressionStore, SkillTreeTable};
     use nexus_quests::{
-        ObjectiveDef, QuestDef, QuestGiverRef, QuestStore, QuestTable, RepeatRule, RewardBundle,
+        ObjectiveDef, QuestDef, QuestError, QuestGiverRef, QuestStore, QuestTable, RepeatRule,
+        RewardBundle,
     };
 
     fn ledger() -> Ledger {
@@ -644,7 +655,7 @@ mod tests {
         store.request_invite_to_party(party_id, 2).unwrap();
 
         store
-            .share_objective_progress(&mut quests, party_id, 1, 0, 1)
+            .share_objective_progress(&mut quests, party_id, 1, 1, 0, 1)
             .unwrap();
 
         assert!(!quests.is_completed(1, 1));
@@ -665,10 +676,63 @@ mod tests {
         store.request_invite_to_party(party_id, 2).unwrap();
 
         store
-            .share_objective_progress(&mut quests, party_id, 1, 0, 1)
+            .share_objective_progress(&mut quests, party_id, 1, 1, 0, 1)
             .unwrap();
         // Nothing to assert beyond "doesn't panic/error" — there's no
         // second player active to have gained progress anyway.
+    }
+
+    #[test]
+    fn sharing_progress_skips_the_reporter_to_avoid_double_counting() {
+        // The reporter's own progress was already applied directly (by
+        // whatever called report_kill_progress before this), so sharing
+        // must not increment it a second time — only the other member
+        // should move. shareable_quest()'s objective needs 3 wolf kills.
+        let table = QuestTable::build(vec![shareable_quest()]).unwrap();
+        let level_table = nexus_quests::LevelTable::new(10);
+        let mut quests = QuestStore::new(table, level_table);
+        let mut economy = Ledger::new();
+        let mut progression = ProgressionStore::new(SkillTreeTable::build(vec![]).unwrap());
+
+        quests.request_accept_quest(1, 1, 1, None, 1).unwrap();
+        quests.request_accept_quest(2, 1, 1, None, 1).unwrap();
+        // Simulate the reporter (player 1) having already killed two
+        // wolves directly, moving their own progress to 2/3.
+        quests.report_kill_progress(1, "wolf", 2);
+
+        let mut store = SocialStore::new();
+        let party_id = store.request_create_party(1).unwrap();
+        store.request_invite_to_party(party_id, 2).unwrap();
+
+        store
+            .share_objective_progress(&mut quests, party_id, 1, 1, 0, 1)
+            .unwrap();
+
+        // If the reporter had been shared to as well, player 1 would
+        // now be at 3/3 and able to turn in. They aren't — still at
+        // 2/3, since share_objective_progress skipped them.
+        assert_eq!(
+            quests
+                .request_turn_in(&mut economy, &mut progression, 1, 1, 1)
+                .unwrap_err(),
+            QuestError::ObjectivesIncomplete { quest: 1, index: 0 }
+        );
+        // Player 2 (not the reporter) picked up the shared +1, landing
+        // at 1/3 — also not yet complete, confirming they received
+        // exactly one increment, not zero.
+        assert_eq!(
+            quests
+                .request_turn_in(&mut economy, &mut progression, 2, 1, 1)
+                .unwrap_err(),
+            QuestError::ObjectivesIncomplete { quest: 1, index: 0 }
+        );
+        // One more direct kill brings the reporter to exactly 3/3 —
+        // proving they really were sitting at 2, not already at 3.
+        quests.report_kill_progress(1, "wolf", 1);
+        quests
+            .request_turn_in(&mut economy, &mut progression, 1, 1, 1)
+            .unwrap();
+        assert!(quests.is_completed(1, 1));
     }
 
     #[test]

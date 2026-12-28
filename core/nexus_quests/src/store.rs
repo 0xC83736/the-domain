@@ -116,10 +116,22 @@ impl QuestStore {
     /// saturating-at-target behavior too. A target tag matching no active
     /// objective (or no active quests at all) is a quiet no-op, not an
     /// error — most kills don't feed any quest.
-    pub fn report_kill_progress(&mut self, player: PlayerId, target_tag: &str, delta: u32) {
+    ///
+    /// Returns every `(quest, objective_index)` pair this call actually
+    /// touched for `player` — a kill doesn't otherwise expose which
+    /// quest/objective it fed, and a caller that wants to fan the same
+    /// progress out to a party (`nexus_social::SocialStore::share_objective_progress`)
+    /// needs exactly that pair to do it, rather than re-deriving it by
+    /// re-walking the quest table itself.
+    pub fn report_kill_progress(
+        &mut self,
+        player: PlayerId,
+        target_tag: &str,
+        delta: u32,
+    ) -> Vec<(QuestId, usize)> {
         let active_ids: Vec<QuestId> = match self.players.get(&player) {
             Some(state) => state.active.keys().copied().collect(),
-            None => return,
+            None => return Vec::new(),
         };
 
         let mut increments: Vec<(QuestId, usize, u32)> = Vec::new();
@@ -136,8 +148,9 @@ impl QuestStore {
         }
 
         if increments.is_empty() {
-            return;
+            return Vec::new();
         }
+        let mut touched = Vec::with_capacity(increments.len());
         if let Some(state) = self.players.get_mut(&player) {
             for (quest_id, index, cap) in increments {
                 if let Some(active) = state.active.get_mut(&quest_id) {
@@ -145,8 +158,10 @@ impl QuestStore {
                         *slot = (*slot + delta).min(cap);
                     }
                 }
+                touched.push((quest_id, index));
             }
         }
+        touched
     }
 
     pub fn is_flag_set(&self, player: PlayerId, flag: QuestId) -> bool {
@@ -502,6 +517,20 @@ mod tests {
             .request_turn_in(&mut economy, &mut progression, 1, 1, 0)
             .unwrap();
         assert!(quests.is_completed(1, 1));
+    }
+
+    #[test]
+    fn report_kill_progress_returns_the_touched_quest_and_objective() {
+        let (mut quests, _e, _p) = harness(vec![simple_quest(1, &[])]); // objective targets "wolf"
+        quests.request_accept_quest(1, 1, 1, None, 0).unwrap();
+
+        // A tag matching nothing active returns an empty list.
+        assert_eq!(quests.report_kill_progress(1, "boar", 1), Vec::new());
+
+        // A matching kill reports exactly the (quest, objective_index)
+        // it incremented — what a caller like nexus_social's quest-sharing
+        // fan-out needs to re-apply the same progress to party members.
+        assert_eq!(quests.report_kill_progress(1, "wolf", 1), vec![(1, 0)]);
     }
 
     #[test]
