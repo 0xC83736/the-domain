@@ -197,10 +197,13 @@ impl ClaimStore {
 
     /// "Outside an owned claim, digging/building is either disabled or
     /// yields are heavily reduced" (§4) — this is that gate. Unclaimed
-    /// ground is `false` here; the doc's own §11 open decision (whether
-    /// unclaimed ground near Concourse arrival is fully open, reduced-
-    /// yield, or locked) is a policy the *caller* applies on top of
-    /// this `false`, not something this crate decides.
+    /// ground (or ground claimed by someone else) is `false` here. §11's
+    /// open decision (decided 28 Dec 2026: reduced-yield, not locked or
+    /// fully open) is the caller's policy built on top of this `false` —
+    /// `nexus_server::RealmState::dig_yield_drop` never refuses a dig for
+    /// a `false` here, it just scores it at `UNCLAIMED_DIG_YIELD_FRACTION`
+    /// instead of full yield. This crate still only answers "is the
+    /// digger a member of this cell's owner," never the policy question.
     pub fn may_dig_or_build(&self, cell: CellId, player: PlayerId, social: &SocialStore) -> bool {
         self.claims
             .get(&cell)

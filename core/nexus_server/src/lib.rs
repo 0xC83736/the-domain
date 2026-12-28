@@ -36,21 +36,33 @@
 //!   nothing yet lets `ClaimCell` stake on a party's or guild's behalf
 //!   (mining doc §14) rather than the staking player's own; that's a
 //!   `ClaimCell` reshape this slice deliberately doesn't do.
-//! - Ore yield isn't exposed over the network: `EditTerrain`'s handler
-//!   doesn't call [`RealmState::compute_dig_yield`], and deliberately
-//!   so — `nexus_claims::may_dig_or_build` already returns `false` for
-//!   unclaimed ground by design, with its own doc comment naming the
-//!   mining doc's §11 open decision (default posture on unclaimed
-//!   ground) as a policy call for whoever wires this, not something to
-//!   settle as a side effect of plumbing. The deposit map itself can
-//!   now be populated for real: `nexus_server --worldgen-file` loads a
-//!   [`WorldgenDef`] and runs [`RealmState::populate_ore_deposits`]/
+//! - Ore yield is wired now: `EditTerrain`'s handler calls
+//!   [`RealmState::compute_dig_yield`] on every dig (never a build),
+//!   through the private `dig_yield_drop` helper. Mining doc §11's open
+//!   decision (default posture on unclaimed ground) is decided —
+//!   reduced-yield — so a dig never refuses for lack of a claim;
+//!   `nexus_claims::may_dig_or_build` instead decides whether a dig gets
+//!   full yield (claimed, and the digger is a member of the owner) or
+//!   [`UNCLAIMED_DIG_YIELD_FRACTION`] of it (unclaimed, or someone
+//!   else's claim). The tool tier is hardcoded to
+//!   [`DIG_YIELD_TOOL_TIER`] rather than trusted from the client — same
+//!   trust-boundary reasoning as `ResolveHit`'s weapon stats, just
+//!   resolved the conservative way here since this path pays out a
+//!   reward. Delivery reuses `Request::DropItem`'s existing mechanism
+//!   wholesale (`nexus_inventory::spawn_world_item` plus
+//!   `Notice::WorldItemDropped`) rather than inventing a second one — a
+//!   dig's ore lands as a public world-loot pickup at the dig site,
+//!   claimed the same way a dropped item already is
+//!   (`Request::PickupItem`). The deposit map itself can be populated
+//!   for real: `nexus_server --worldgen-file` loads a [`WorldgenDef`]
+//!   and runs [`RealmState::populate_ore_deposits`]/
 //!   [`RealmState::populate_npc_spawns`] at startup (PR #70's
 //!   realm-creation flow for PR #65/#66's population methods) — no
 //!   recipes exist yet for Regolith or Concourse specifically, that's
-//!   content to author, not an engineering gap. `PayClaimUpkeep` and
-//!   `ReleaseClaim` are wired, so upkeep and release are no longer part
-//!   of this gap.
+//!   content to author, not an engineering gap, so a launch realm's
+//!   deposit map is still empty in practice until that content exists.
+//!   `PayClaimUpkeep` and `ReleaseClaim` are wired, so upkeep and
+//!   release are no longer part of this gap either.
 //! - `PayClaimUpkeep`'s Shard cost ([`CLAIM_UPKEEP_COST_SHARDS`]) and
 //!   extension period ([`CLAIM_UPKEEP_PERIOD_EPOCHS`]) are both flat,
 //!   server-chosen placeholders, same spirit as `CLAIM_STAKE_COST_SHARDS`
@@ -139,7 +151,7 @@ use nexus_combat::{
 use nexus_economy::{EconomyError, Ledger};
 use nexus_inventory::{
     ContainerId, ContainerOwner, ContainerVisibility, DropSource, InventoryError, InventoryStore,
-    StackPolicy,
+    ItemInstanceId, StackPolicy,
 };
 use nexus_net::{
     look_hash, CellRef, ClaimGroup as WireClaimGroup, ClaimOutcome, ClaimOwner as WireClaimOwner,
@@ -232,6 +244,17 @@ impl ZoneDef {
     pub fn cell_centre(&self, cell: [i32; 3]) -> [f32; 3] {
         let c = |i: usize| self.origin_cm[i] + (cell[i] as f32 + 0.5) * self.cell_cm;
         [c(0), c(1), c(2)]
+    }
+
+    /// The claim cell a world position (cm) falls in — the other
+    /// direction of [`ZoneDef::cell_centre`]. `ClaimCell`/`ClaimCellFor`
+    /// never need this (the client already names a cell directly, from
+    /// the same holographic grid overlay this constant implies — mining
+    /// doc §4), but `EditTerrain` only ever carries a raw position, so
+    /// dig-yield wiring (mining doc §3/§11) needs the inverse mapping to
+    /// find out which cell, if any, a dig lands in.
+    pub fn cell_at(&self, world_pos: [f32; 3]) -> [i32; 3] {
+        std::array::from_fn(|i| ((world_pos[i] - self.origin_cm[i]) / self.cell_cm).floor() as i32)
     }
 }
 
@@ -343,6 +366,26 @@ pub const MAX_EDIT_RADIUS_CM: f32 = 600.0;
 pub const MAX_FRAME_S: f32 = 0.5;
 /// Fastest a player may edit terrain, edits per second.
 pub const MAX_EDITS_PER_S: f64 = 20.0;
+
+/// The tool tier `EditTerrain` assumes for every dig (mining doc §3's
+/// "hand tool" tier, the first and always-available one). There's no
+/// `EquipmentComponent` store yet (`nexus_equipment`, ADR-021) for the
+/// server to know which tool tier a player actually has equipped —
+/// same gap `ResolveHit`'s weapon-stats trust boundary has — so rather
+/// than trust a client-claimed tier for something that pays out a
+/// reward, every dig is scored at the baseline tier until real
+/// equipped-tool state exists to check instead.
+pub const DIG_YIELD_TOOL_TIER: usize = 0;
+
+/// Mining doc §11's "default posture on unclaimed ground" open
+/// decision — decided 28 Dec 2026: reduced-yield, not locked or fully
+/// open. A dig on ground the digger isn't a member of the claim's
+/// owner for (unclaimed, or someone else's claim) still succeeds and
+/// still yields ore, just at this flat fraction of a claimed dig's
+/// yield. A placeholder figure, not balance-tested — revisit once
+/// there's real ore-recipe content to playtest against (same caveat
+/// `CLAIM_STAKE_COST_SHARDS` and its siblings carry).
+pub const UNCLAIMED_DIG_YIELD_FRACTION: f32 = 0.25;
 
 /// A personal bag's slot count when [`RealmState::bag_of`] creates one
 /// lazily, on first use — a placeholder until a character-creation/
@@ -1306,16 +1349,58 @@ impl RealmState {
             .collect();
         to.sort_unstable();
         to.dedup();
-        (
-            Response::Ok,
-            vec![Outgoing {
-                to,
-                notice: Notice::TerrainEdited {
-                    index,
-                    edit: edit.clone(),
-                },
-            }],
-        )
+        let mut out = vec![Outgoing {
+            to,
+            notice: Notice::TerrainEdited {
+                index,
+                edit: edit.clone(),
+            },
+        }];
+        // Ore yield (mining doc §3/§11) — digs only, never a build.
+        if !edit.add {
+            if let Some(drop) = self.dig_yield_drop(zi, player, world) {
+                out.push(drop);
+            }
+        }
+        (Response::Ok, out)
+    }
+
+    /// `EditTerrain`'s dig-yield half (mining doc §3, §11): looks up
+    /// whether `world` falls in a registered ore deposit, scores the
+    /// yield at [`DIG_YIELD_TOOL_TIER`], applies §11's reduced-yield
+    /// policy, and — if anything's left to give — spawns it as a public
+    /// world-loot drop the same way [`Request::DropItem`] does, rather
+    /// than inventing a second item-delivery path. `None` either means
+    /// no deposit there, or a yield that rounded down to nothing.
+    fn dig_yield_drop(&mut self, zi: usize, player: PlayerId, world: [f32; 3]) -> Option<Outgoing> {
+        let c = self.zones[zi].def.cell_at(world);
+        let cell = CellId::new(c[0], c[1], c[2]);
+        let (ore_id, base_amount) = self.claims.compute_dig_yield(cell, DIG_YIELD_TOOL_TIER)?;
+        let full_yield = self.claims.may_dig_or_build(cell, player, &self.social);
+        let amount = if full_yield {
+            base_amount
+        } else {
+            ((base_amount as f32) * UNCLAIMED_DIG_YIELD_FRACTION).round() as u32
+        };
+        if amount == 0 {
+            return None;
+        }
+        let drop = self.inventory.spawn_world_item(
+            ore_id as ItemInstanceId,
+            amount,
+            DropSource::Mined,
+            None,
+        );
+        self.world_item_positions.insert(drop, world);
+        Some(Outgoing {
+            to: self.audience(ChunkCoord::from_world(world)),
+            notice: Notice::WorldItemDropped {
+                drop,
+                item_instance_id: ore_id as ItemInstanceId,
+                stack_count: amount,
+                pos: world,
+            },
+        })
     }
 
     fn sync_zone(&mut self, player: PlayerId, zone: &str) -> (Response, Vec<Outgoing>) {
@@ -2299,6 +2384,17 @@ mod tests {
         assert_eq!(def.zones.len(), 1);
         assert_eq!(def.zones[0].cell_centre([0, 0, 0]), [-2400.0, -2400.0, 0.0]);
         assert!(RealmDef::builtin("Nowhere").zones.is_empty());
+    }
+
+    #[test]
+    fn cell_at_is_cell_centre_s_inverse() {
+        let def = &RealmDef::builtin("Regolith").zones[0];
+        for cell in [[0, 0, 0], [2, 2, 0], [3, 0, 0]] {
+            assert_eq!(def.cell_at(def.cell_centre(cell)), cell);
+        }
+        // World origin (the zone's own test fixture position) falls in
+        // cell [2, 2, 0]: origin_cm is [-3200, -3200, -800], cell_cm 1600.
+        assert_eq!(def.cell_at([0.0, 0.0, 0.0]), [2, 2, 0]);
     }
 
     #[test]
@@ -3993,6 +4089,132 @@ mod tests {
             capstone_gated: false,
         }])
         .expect("one ore, no duplicates")
+    }
+
+    /// A dig centered on world origin, which `cell_at_is_cell_centre_s_inverse`
+    /// confirms falls in cell `[2, 2, 0]` of the Regolith dig site.
+    fn dig_at_world_origin() -> TerrainEdit {
+        TerrainEdit {
+            zone: "Regolith.DigSite".into(),
+            center: [3200.0, 3200.0, 800.0], // world origin, relative to zone origin_cm
+            radius: 150.0,
+            add: false,
+        }
+    }
+
+    /// The cell `dig_at_world_origin` lands in, as a wire `CellRef` (so
+    /// `claim()`'s normal staking path can be used, rather than reaching
+    /// into `ClaimStore` directly).
+    fn dig_cell() -> CellRef {
+        CellRef {
+            zone: "Regolith.DigSite".into(),
+            cell: [2, 2, 0],
+        }
+    }
+
+    /// Guarantees `dig_at_world_origin`'s spot has solid material to
+    /// remove — a freshly generated zone has no particular guarantee
+    /// of that at an arbitrary point — by building there first, then
+    /// advancing the clock past [`MAX_EDITS_PER_S`]'s cooldown so the
+    /// real dig the test cares about isn't itself refused as "too soon".
+    fn ensure_solid_at_dig_site(r: &mut RealmState, player: PlayerId) {
+        let build = TerrainEdit {
+            add: true,
+            ..dig_at_world_origin()
+        };
+        let (resp, _) = r.handle(player, &Request::EditTerrain(build));
+        assert_eq!(resp, Response::Ok, "setup build should always succeed");
+        r.tick(Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_dig_on_an_owned_claim_yields_the_full_amount() {
+        let mut r = realm().with_ore_table(one_ore_table());
+        r.claims.register_deposit(
+            CellId::new(2, 2, 0),
+            nexus_claims::OreDeposit {
+                ore_id: 7,
+                richness: 1.0,
+            },
+        );
+        fund(&mut r, 1, 1);
+        let (resp, _) = claim(&mut r, 1, dig_cell());
+        assert_eq!(resp, Response::ClaimCell(ClaimOutcome::Granted));
+        put(&mut r, 1, NEAR);
+        ensure_solid_at_dig_site(&mut r, 1);
+        let (ok, out) = r.handle(1, &Request::EditTerrain(dig_at_world_origin()));
+        assert_eq!(ok, Response::Ok);
+        assert_eq!(out.len(), 2, "terrain-edit notice plus a yield drop");
+        let Notice::WorldItemDropped {
+            item_instance_id,
+            stack_count,
+            ..
+        } = &out[1].notice
+        else {
+            panic!(
+                "expected a WorldItemDropped notice, got {:?}",
+                out[1].notice
+            );
+        };
+        assert_eq!(*item_instance_id, 7);
+        // Hand-tool tier (index 0) base yield is 10, full richness: no
+        // reduction, since the digger is a member of the cell's owner.
+        assert_eq!(*stack_count, 10);
+    }
+
+    #[test]
+    fn a_dig_on_unclaimed_ground_yields_a_quarter_the_amount() {
+        let mut r = realm().with_ore_table(one_ore_table());
+        r.claims.register_deposit(
+            CellId::new(2, 2, 0),
+            nexus_claims::OreDeposit {
+                ore_id: 7,
+                richness: 1.0,
+            },
+        );
+        put(&mut r, 1, NEAR);
+        ensure_solid_at_dig_site(&mut r, 1);
+        let (ok, out) = r.handle(1, &Request::EditTerrain(dig_at_world_origin()));
+        assert_eq!(ok, Response::Ok);
+        assert_eq!(out.len(), 2);
+        let Notice::WorldItemDropped { stack_count, .. } = &out[1].notice else {
+            panic!(
+                "expected a WorldItemDropped notice, got {:?}",
+                out[1].notice
+            );
+        };
+        // Mining doc §11, decided 28 Dec 2026: unclaimed ground never
+        // refuses a dig, it just yields UNCLAIMED_DIG_YIELD_FRACTION of
+        // the full amount — round(10 * 0.25) = 3, round-half-away-from-
+        // zero matching `compute_dig_yield`'s own rounding.
+        assert_eq!(*stack_count, 3);
+        // The dropped item is really pickupable through the existing
+        // chokepoint, not a one-off delivery path.
+        let drop = r.world_item_positions.keys().next().copied().unwrap();
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::PickupItem {
+                    drop,
+                    destination_slot: 0,
+                },
+            )
+            .0,
+            Response::ItemPickedUp {
+                item_instance_id: 7,
+                stack_count: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn a_dig_with_no_deposit_yields_nothing() {
+        let mut r = realm(); // no ore table, no deposits registered
+        put(&mut r, 1, NEAR);
+        ensure_solid_at_dig_site(&mut r, 1);
+        let (ok, out) = r.handle(1, &Request::EditTerrain(dig_at_world_origin()));
+        assert_eq!(ok, Response::Ok);
+        assert_eq!(out.len(), 1, "no deposit at this cell, no yield drop");
     }
 
     #[test]
