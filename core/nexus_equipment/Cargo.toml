@@ -11,12 +11,15 @@ repository.workspace = true
 bench = false
 
 # A leaf, content/mechanism crate: validated WeaponDef/ArmorDef/mod
-# tables plus pure stat-resolution functions. No chokepoint, no hash
-# chain here — there is no mutable per-player state to make
-# server-authoritative yet (no EquipmentComponent store, no
-# itemization/rarity-rolling system; see ADR-021 for what's deferred
-# and why). Depends on nothing but serde/thiserror, same as
-# nexus_economy's own leaf-crate reasoning.
+# tables, pure stat-resolution functions, and (src/itemization.rs) pure
+# rarity/affix-rolling functions over those same tables. No chokepoint,
+# no hash chain here — there is no mutable per-player state to make
+# server-authoritative yet (no EquipmentComponent store, no per-instance
+# rolled-item persistence, no crafting; see ADR-021 and
+# src/itemization.rs's module doc for what's deferred and why). Depends
+# on nothing but serde/thiserror, same as nexus_economy's own leaf-crate
+# reasoning — itemization rolling deliberately lives here rather than in
+# nexus_economy so neither crate has to depend on the other.
 [dependencies]
 serde.workspace     = true
 thiserror.workspace = true
