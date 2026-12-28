@@ -6,7 +6,7 @@
 
 use crate::def::{
     Container, ContainerOwner, ContainerVisibility, DropSource, InventoryError, ItemStackRef,
-    LootWindow, StackPolicy,
+    LootWindow, RolledItem, StackPolicy,
 };
 use crate::ledger::{InventoryChain, InventoryEvent, InventoryEventKind};
 use crate::{ContainerId, ItemInstanceId, PlayerId};
@@ -245,6 +245,23 @@ impl InventoryStore {
         _source: DropSource,
         loot_window: Option<LootWindow>,
     ) -> ContainerId {
+        self.spawn_rolled_world_item(item_instance_id, stack_count, _source, loot_window, None)
+    }
+
+    /// [`Self::spawn_world_item`]'s sibling for an item a caller already
+    /// rolled via `nexus_equipment::itemization` — same chokepoint,
+    /// same rules, with a [`RolledItem`] result riding along on the
+    /// stack instead of always being `None`. `spawn_world_item` itself
+    /// is just this with `rolled: None`, so every existing caller (and
+    /// every un-rolled drop — ore, quest items) is unaffected.
+    pub fn spawn_rolled_world_item(
+        &mut self,
+        item_instance_id: ItemInstanceId,
+        stack_count: u32,
+        _source: DropSource,
+        loot_window: Option<LootWindow>,
+        rolled: Option<RolledItem>,
+    ) -> ContainerId {
         let visibility = if loot_window.is_some() {
             ContainerVisibility::PartyShared
         } else {
@@ -260,6 +277,7 @@ impl InventoryStore {
             container.slots[0] = Some(ItemStackRef {
                 item_instance_id,
                 stack_count,
+                rolled,
             });
         }
         self.loot_windows.insert(container_id, loot_window);
@@ -315,6 +333,8 @@ impl InventoryStore {
             world.slots[0] = Some(item);
             return Err(InventoryError::SlotOccupied(destination_slot));
         }
+        let item_instance_id = item.item_instance_id;
+        let returned = item.clone();
         *dest_slot = Some(item);
 
         self.containers.remove(&world_container_id);
@@ -323,9 +343,9 @@ impl InventoryStore {
         self.chain.append(InventoryEventKind::PickedUp {
             container: destination_container,
             player: requester,
-            item_instance_id: item.item_instance_id,
+            item_instance_id,
         });
-        Ok(item)
+        Ok(returned)
     }
 
     /// Chokepoint: the mirror of pickup (design doc §4.4,
@@ -352,11 +372,12 @@ impl InventoryStore {
                 .ok_or(InventoryError::SlotEmpty(slot))?
         };
 
-        let world_container_id = self.spawn_world_item(
+        let world_container_id = self.spawn_rolled_world_item(
             item.item_instance_id,
             item.stack_count,
             DropSource::PlayerDiscard,
             None,
+            item.rolled,
         );
 
         self.chain.append(InventoryEventKind::Dropped {
