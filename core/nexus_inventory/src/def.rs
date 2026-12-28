@@ -82,6 +82,8 @@ pub enum DropSource {
     ChestOpen,
     PlayerDiscard,
     CraftingOverflow,
+    /// A mining-system dig yield (mining-building-system.md §3/§11).
+    Mined,
 }
 
 /// Who may pick up a fresh drop, and until when (design doc §4.2).
