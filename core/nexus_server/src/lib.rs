@@ -121,11 +121,12 @@
 //!   empty by default — same "content, not engineering" split as the
 //!   enemy/skill/quest/ore tables) and, on a hit, spawns a real rolled
 //!   item at the kill site via the existing `Notice::WorldItemDropped`
-//!   mechanism. A chest-open flow still doesn't exist as a real
-//!   interactable — `DropSource::ChestOpen` remains a drop-source tag
-//!   used by tests/tooling, not a network-reachable object — so this
-//!   closes the kill half of "kill or chest," not both; a real chest
-//!   entity/interact-request pair is its own, separate feature.
+//!   mechanism. A later pass closed the chest half too: `chest` module
+//!   gives a realm real placed chests (installed via
+//!   [`RealmState::with_chests`], empty by default — same discipline),
+//!   and `Request::OpenChest` resolves one against the same `loot`
+//!   content and `roll_loot_drop` a kill uses — `DropSource::ChestOpen`
+//!   is no longer just a drop-source tag used by tests/tooling.
 //!   [`RealmState::spawn_world_item`] is still a direct passthrough for
 //!   tests/tooling, not the roller.
 //! - The Shard wallet, claim store, skill-tree state, quest log, combat
@@ -150,10 +151,12 @@
 //!   crate) — the same reason [`RealmState::world_item_positions`]
 //!   exists beside `nexus_inventory`.
 
+pub mod chest;
 pub mod loot;
 pub mod movement;
 pub mod terrain;
 
+pub use chest::{ChestDef, ChestTable, ChestTableError};
 pub use loot::{LootItemKind, LootTable, LootTableEntry, LootTableError};
 pub use movement::MoveRules;
 pub use nexus_economy::Reason;
@@ -430,6 +433,12 @@ pub const DEFAULT_BANK_CAPACITY: u32 = 60;
 /// Farthest from a world-loot drop's tracked position a player may stand
 /// to pick it up — plausibility-checked, same spirit as [`EDIT_REACH_CM`].
 pub const PICKUP_RANGE_CM: f32 = 500.0;
+/// Farthest from a chest's placed position a player may stand to open
+/// it — a separate constant from [`PICKUP_RANGE_CM`] even though it
+/// shares the same value today, since opening a chest and picking up a
+/// drop are conceptually different reach checks that happen to agree by
+/// coincidence, not by one standing for the other.
+pub const OPEN_CHEST_REACH_CM: f32 = 500.0;
 /// The stacking rule `DepositToBank`/`WithdrawFromBank` apply to every
 /// item alike — a flat placeholder, same spirit as
 /// [`CLAIM_STAKE_COST_SHARDS`], until the economy doc's itemization/
@@ -523,6 +532,15 @@ pub struct RealmState {
     /// advances by 2 each time a kill resolves against a present loot
     /// table entry.
     loot_roll_seq: u64,
+    /// Where every placed chest is and what it rolls — empty by default,
+    /// same discipline as [`Self::loot_tables`] (see
+    /// [`RealmState::with_chests`]).
+    chests: ChestTable,
+    /// Which chests (by id) have already been opened — a chest opens
+    /// once, ever (see `chest`'s own module doc for why). Absent means
+    /// "never opened," same shape as [`Self::loot_round_robin`] starting
+    /// unconsulted rather than at an explicit zero/false entry.
+    chests_opened: HashSet<String>,
     /// Players who have reported a move.
     players: HashMap<PlayerId, Player>,
     radius: u32,
@@ -718,6 +736,8 @@ impl RealmState {
             loot_round_robin: HashMap::new(),
             loot_tables: LootTable::default(),
             loot_roll_seq: 0,
+            chests: ChestTable::default(),
+            chests_opened: HashSet::new(),
             players: HashMap::new(),
             radius: DEFAULT_INTEREST_RADIUS,
             clock: 0.0,
@@ -806,6 +826,17 @@ impl RealmState {
     /// realm has nothing to drop until this installs something.
     pub fn with_loot_tables(mut self, tables: LootTable) -> Self {
         self.loot_tables = tables;
+        self
+    }
+
+    /// Installs this realm's chest placements, replacing the empty one
+    /// [`RealmState::new`] starts with — where a chest is, and which
+    /// loot table ([`RealmState::with_loot_tables`]'s content) opening it
+    /// rolls. Same "content, not engineering" reasoning as
+    /// [`RealmState::with_loot_tables`] itself: a realm has no chests to
+    /// open until this installs some.
+    pub fn with_chests(mut self, chests: ChestTable) -> Self {
+        self.chests = chests;
         self
     }
 
@@ -961,9 +992,9 @@ impl RealmState {
 
     /// Puts an item on the ground at `pos`, publicly lootable
     /// immediately (no loot window). Not a network request — a real kill
-    /// drop goes through [`Self::roll_loot_drop`] now, which this method
-    /// predates; this one exists today for tests/tooling and for a
-    /// (still-unbuilt) chest-open flow to call once one exists.
+    /// or chest drop goes through [`Self::roll_loot_drop`] now, which
+    /// this method predates (a rolled item, not a flat one); this one
+    /// exists today for tests/tooling and for `DropItem`'s plain re-drop.
     pub fn spawn_world_item(
         &mut self,
         item_instance_id: nexus_inventory::ItemInstanceId,
@@ -986,14 +1017,20 @@ impl RealmState {
     /// way, carrying the roll on the dropped stack
     /// (`nexus_inventory::RolledItem`, via `spawn_rolled_world_item`).
     /// [`Self::roll_loot_drop`] is now the real caller for this, resolving
-    /// a kill's `loot_table_id` against [`loot::LootTable`] content to
-    /// decide *which* item, at what tier weights, to roll here — this
-    /// method itself stays the same shape `nexus_worldgen::population`
-    /// (PR #65) was before `nexus_server` had a real caller for it (PR
-    /// #66). `roll` bundles the roll's own inputs (`seed`/`weights`/
-    /// `slot_type`) into one
-    /// parameter rather than three, since this method and its armor
-    /// sibling already take four of their own.
+    /// a kill's or a chest's `loot_table_id` against [`loot::LootTable`]
+    /// content to decide *which* item, at what tier weights, to roll
+    /// here — this method itself stays the same shape
+    /// `nexus_worldgen::population` (PR #65) was before `nexus_server`
+    /// had a real caller for it (PR #66). `roll` bundles the roll's own
+    /// inputs (`seed`/`weights`/`slot_type`) into one parameter rather
+    /// than three, since this method and its armor sibling already take
+    /// several of their own. `source` is passed straight through to
+    /// `nexus_inventory::spawn_rolled_world_item` — a kill-drop and a
+    /// chest-drop carry different `DropSource` tags even though they
+    /// roll through this one method (this method used to hardcode
+    /// `DropSource::ChestOpen` for every caller, mislabeling every
+    /// kill-drop PR #74 produced; building the chest's own caller
+    /// surfaced it).
     pub fn spawn_rolled_weapon_item(
         &mut self,
         item_instance_id: ItemInstanceId,
@@ -1001,6 +1038,7 @@ impl RealmState {
         pos: [f32; 3],
         roll: ItemRollSpec,
         candidates: &[WeaponModDef],
+        source: DropSource,
     ) -> Result<ContainerId, ItemizationError> {
         let tier = roll_tier(roll.seed, roll.weights);
         let mods = roll_weapon_mods(roll.seed, tier, roll.slot_type, candidates)?;
@@ -1011,7 +1049,7 @@ impl RealmState {
         let drop = self.inventory.spawn_rolled_world_item(
             item_instance_id,
             stack_count,
-            DropSource::ChestOpen,
+            source,
             None,
             Some(rolled),
         );
@@ -1029,6 +1067,7 @@ impl RealmState {
         pos: [f32; 3],
         roll: ItemRollSpec,
         candidates: &[ArmorModDef],
+        source: DropSource,
     ) -> Result<ContainerId, ItemizationError> {
         let tier = roll_tier(roll.seed, roll.weights);
         let mods = roll_armor_mods(roll.seed, tier, roll.slot_type, candidates)?;
@@ -1039,7 +1078,7 @@ impl RealmState {
         let drop = self.inventory.spawn_rolled_world_item(
             item_instance_id,
             stack_count,
-            DropSource::ChestOpen,
+            source,
             None,
             Some(rolled),
         );
@@ -1059,8 +1098,16 @@ impl RealmState {
     /// nothing spawns) or the drop-chance coin flip missed. Two draws
     /// from [`Self::loot_roll_seq`] keep the chance roll and the item
     /// roll decorrelated, same reasoning as every other seeded roll in
-    /// this codebase using a distinct salt per sub-roll.
-    fn roll_loot_drop(&mut self, loot_table_id: &str, pos: [f32; 3]) -> Option<Outgoing> {
+    /// this codebase using a distinct salt per sub-roll. `source` names
+    /// what triggered the roll (a kill or a chest) and is carried
+    /// straight onto the dropped stack's `DropSource` tag, metadata only
+    /// — see [`Self::spawn_rolled_weapon_item`]'s doc comment.
+    fn roll_loot_drop(
+        &mut self,
+        loot_table_id: &str,
+        pos: [f32; 3],
+        source: DropSource,
+    ) -> Option<Outgoing> {
         let entry = self.loot_tables.get(loot_table_id)?.clone();
         let chance_seed = self.loot_roll_seq;
         let item_seed = self.loot_roll_seq.wrapping_add(1);
@@ -1078,7 +1125,14 @@ impl RealmState {
                     weights: &entry.weights,
                     slot_type: *slot_type,
                 };
-                self.spawn_rolled_weapon_item(entry.item_instance_id, 1, pos, roll, candidates)
+                self.spawn_rolled_weapon_item(
+                    entry.item_instance_id,
+                    1,
+                    pos,
+                    roll,
+                    candidates,
+                    source,
+                )
             }
             LootItemKind::Armor {
                 slot_type,
@@ -1089,7 +1143,14 @@ impl RealmState {
                     weights: &entry.weights,
                     slot_type: *slot_type,
                 };
-                self.spawn_rolled_armor_item(entry.item_instance_id, 1, pos, roll, candidates)
+                self.spawn_rolled_armor_item(
+                    entry.item_instance_id,
+                    1,
+                    pos,
+                    roll,
+                    candidates,
+                    source,
+                )
             }
         }
         .ok()?;
@@ -1899,9 +1960,11 @@ impl Realm for RealmState {
                         // loot tables installed drops nothing, same as
                         // before this existed.
                         if let Some(k) = &receipt.kill {
-                            if let Some(drop_notice) =
-                                self.roll_loot_drop(&k.loot_table_id, target_pos)
-                            {
+                            if let Some(drop_notice) = self.roll_loot_drop(
+                                &k.loot_table_id,
+                                target_pos,
+                                DropSource::NpcKill(player),
+                            ) {
                                 out.push(drop_notice);
                             }
                         }
@@ -2360,6 +2423,55 @@ impl Realm for RealmState {
                         Vec::new(),
                     ),
                 }
+            }
+            Request::OpenChest(chest_id) => {
+                let Some(player_pos) = self.players.get(&player).map(|p| p.sim.position) else {
+                    return (
+                        Response::Refused {
+                            reason: "the server doesn't know where you are yet".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let Some(chest) = self.chests.get(chest_id) else {
+                    return (
+                        Response::Refused {
+                            reason: format!("no such chest: {chest_id:?}"),
+                        },
+                        Vec::new(),
+                    );
+                };
+                if self.chests_opened.contains(chest_id) {
+                    return (
+                        Response::Refused {
+                            reason: "that chest has already been opened".into(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                if distance(player_pos, chest.pos) > OPEN_CHEST_REACH_CM {
+                    return (
+                        Response::Refused {
+                            reason: "too far from that chest to open it".into(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                let loot_table_id = chest.loot_table_id.clone();
+                let chest_pos = chest.pos;
+                self.chests_opened.insert(chest_id.clone());
+                let mut out = vec![Outgoing {
+                    to: self.audience(ChunkCoord::from_world(chest_pos)),
+                    notice: Notice::ChestOpened {
+                        chest_id: chest_id.clone(),
+                    },
+                }];
+                if let Some(drop_notice) =
+                    self.roll_loot_drop(&loot_table_id, chest_pos, DropSource::ChestOpen)
+                {
+                    out.push(drop_notice);
+                }
+                (Response::Ok, out)
             }
         }
     }
@@ -4357,6 +4469,7 @@ mod tests {
                     slot_type: ModSlotType::Barrel,
                 },
                 &candidates,
+                DropSource::ChestOpen,
             )
             .unwrap();
 
@@ -4405,6 +4518,7 @@ mod tests {
                     slot_type: ModSlotType::Plating,
                 },
                 &candidates,
+                DropSource::ChestOpen,
             )
             .unwrap();
         let container = r.inventory.container(drop).unwrap();
@@ -4429,6 +4543,7 @@ mod tests {
                     slot_type: ModSlotType::Barrel,
                 },
                 &candidates,
+                DropSource::ChestOpen,
             )
             .unwrap_err();
         assert!(matches!(err, ItemizationError::NotEnoughCandidates { .. }));
@@ -4589,6 +4704,136 @@ mod tests {
             },
         );
         assert_eq!(out.len(), 1);
+    }
+
+    /// A chest placed at `pos`, rolling the same `wolf_common` loot table
+    /// (and, via it, the same `kind`/candidates) as [`wolf_loot_table`] —
+    /// reusing that table's content rather than a second, parallel one,
+    /// since a chest and a kill roll through the identical
+    /// `roll_loot_drop`.
+    fn wolf_chest(chest_id: &str, pos: [f32; 3]) -> ChestTable {
+        ChestTable::build(vec![(
+            chest_id.to_string(),
+            ChestDef {
+                pos,
+                loot_table_id: "wolf_common".to_string(),
+            },
+        )])
+        .expect("one chest, no duplicates")
+    }
+
+    #[test]
+    fn opening_a_chest_in_reach_drops_a_rolled_item_and_cant_be_opened_twice() {
+        let mut r = realm()
+            .with_loot_tables(wolf_loot_table(1.0))
+            .with_chests(wolf_chest("regolith_crate_1", NEAR));
+        put(&mut r, 1, NEAR);
+
+        let (resp, out) = r.handle(1, &Request::OpenChest("regolith_crate_1".to_string()));
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(
+            out.len(),
+            2,
+            "expected a ChestOpened notice and a loot drop: {out:?}"
+        );
+        assert_eq!(
+            out[0].notice,
+            Notice::ChestOpened {
+                chest_id: "regolith_crate_1".to_string(),
+            }
+        );
+        let Notice::WorldItemDropped {
+            drop,
+            item_instance_id,
+            stack_count,
+            pos,
+        } = &out[1].notice
+        else {
+            panic!(
+                "expected a WorldItemDropped notice, got {:?}",
+                out[1].notice
+            );
+        };
+        assert_eq!(*item_instance_id, 9001);
+        assert_eq!(*stack_count, 1);
+        assert_eq!(*pos, NEAR);
+
+        // The drop is real and pickupable, with a rolled result attached —
+        // identical downstream behavior to a kill's drop.
+        let (resp, _) = r.handle(
+            1,
+            &Request::PickupItem {
+                drop: *drop,
+                destination_slot: 0,
+            },
+        );
+        assert_eq!(
+            resp,
+            Response::ItemPickedUp {
+                item_instance_id: 9001,
+                stack_count: 1,
+            }
+        );
+
+        // Opening the same chest again is refused — it only opens once.
+        let (resp, out) = r.handle(1, &Request::OpenChest("regolith_crate_1".to_string()));
+        assert_eq!(
+            resp,
+            Response::Refused {
+                reason: "that chest has already been opened".into(),
+            }
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn opening_an_unknown_chest_is_refused() {
+        let mut r = realm().with_chests(wolf_chest("regolith_crate_1", NEAR));
+        put(&mut r, 1, NEAR);
+        let (resp, out) = r.handle(1, &Request::OpenChest("no_such_chest".to_string()));
+        assert_eq!(
+            resp,
+            Response::Refused {
+                reason: "no such chest: \"no_such_chest\"".into(),
+            }
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn opening_a_chest_out_of_reach_is_refused() {
+        let mut r = realm()
+            .with_loot_tables(wolf_loot_table(1.0))
+            .with_chests(wolf_chest("regolith_crate_1", FAR));
+        put(&mut r, 1, NEAR);
+        let (resp, out) = r.handle(1, &Request::OpenChest("regolith_crate_1".to_string()));
+        assert_eq!(
+            resp,
+            Response::Refused {
+                reason: "too far from that chest to open it".into(),
+            }
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn opening_a_chest_with_no_matching_loot_table_drops_nothing_but_still_opens() {
+        // The chest's own `loot_table_id` ("wolf_common") doesn't resolve
+        // to anything if no loot table is installed — same regression
+        // `a_lethal_hit_with_no_matching_loot_table_drops_nothing` guards
+        // for kills: the chest still opens (it's real, placed content),
+        // it just has nothing to award yet.
+        let mut r = realm().with_chests(wolf_chest("regolith_crate_1", NEAR));
+        put(&mut r, 1, NEAR);
+        let (resp, out) = r.handle(1, &Request::OpenChest("regolith_crate_1".to_string()));
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(out.len(), 1, "only the ChestOpened notice: {out:?}");
+        assert_eq!(
+            out[0].notice,
+            Notice::ChestOpened {
+                chest_id: "regolith_crate_1".to_string(),
+            }
+        );
     }
 
     /// A dig centered on world origin, which `cell_at_is_cell_centre_s_inverse`
