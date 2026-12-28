@@ -24,7 +24,7 @@ const FLinearColor HudText(0.9f, 0.94f, 1.f, 0.9f);
 const FLinearColor HudShadow(0.f, 0.f, 0.f, 0.7f);
 constexpr float CellW = 112.f;
 constexpr float CellH = 92.f;
-constexpr FVector2D NodeSize(92.f, 56.f);
+const FVector2D NodeSize(92.f, 56.f);
 
 TSharedRef<SWidget> HudLabel(TFunction<FText()> Text, int32 Size, ETextJustify::Type Justify = ETextJustify::Left)
 {
