@@ -23,6 +23,43 @@ struct NEXUSCORE_API FNexusHUDHint
 };
 
 /**
+ * One of the four generic ability slots on the five-slot hotbar — the
+ * fifth slot is always the terrain tool (GetHotbarText/IsToolEquipped),
+ * since that one already has real gameplay behind it.
+ */
+USTRUCT(BlueprintType)
+struct NEXUSCORE_API FNexusAbilitySlot
+{
+    GENERATED_BODY()
+
+    /** Named for its key hint, the same way Hints reads a label from Controls. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
+    TObjectPtr<UInputAction> Action;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
+    FText DisplayName;
+
+    /** Dashed and dim until unlocked — matches the skill tree's gate convention. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
+    bool bUnlocked = false;
+
+    /** 0: ready. 1: just used; the ring drains from full to empty as it recovers. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD", meta = (ClampMin = "0", ClampMax = "1"))
+    float CooldownRemaining01 = 0.f;
+};
+
+/** A nearby player's dot on the minimap, relative to this player. */
+USTRUCT(BlueprintType)
+struct NEXUSCORE_API FNexusMinimapBlip
+{
+    GENERATED_BODY()
+
+    /** Metres east (+X) and north (+Y) of this player — not screen pixels. */
+    UPROPERTY(BlueprintReadOnly, Category = "HUD")
+    FVector2D OffsetMetres = FVector2D::ZeroVector;
+};
+
+/**
  * UNexusHUDComponent
  *
  * The player's heads-up display. Put it on the player's pawn; only a locally
@@ -33,7 +70,13 @@ struct NEXUSCORE_API FNexusHUDHint
  *  - where you are in the top-left corner ("Regolith · Dig Site");
  *  - the brush size and dig/build keys while aiming at ground you can edit;
  *  - a hotbar slot at the bottom for the terrain tool, lit while it is
- *    equipped, with the key that equips it;
+ *    equipped, with the key that equips it, alongside four generic
+ *    ability slots (AbilitySlots) completing the five-slot hotbar;
+ *  - a health bar in the bottom-left corner (Health01);
+ *  - an objective line under the location readout (ObjectiveText),
+ *    with an optional progress bar (ObjectiveProgress01);
+ *  - a minimap in the top-right corner: a north-up ring with this
+ *    player's heading and nearby players' blips (GetMinimapBlips);
  *  - key hints in the bottom-right corner (Hints).
  *
  * Key names come from Controls, the player's mapping context, so they match
@@ -72,6 +115,30 @@ public:
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
     FLinearColor ForbiddenColor = FLinearColor(1.f, 0.25f, 0.2f);
+
+    /** Slots 2-5 of the hotbar, left to right next to the terrain tool's slot. Up to four are drawn; the rest are ignored. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
+    TArray<FNexusAbilitySlot> AbilitySlots;
+
+    /** 0..1. Draws as the bottom-left health bar. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD", meta = (ClampMin = "0", ClampMax = "1"))
+    float Health01 = 1.f;
+
+    /** Shown under the location readout; empty hides the whole objective tracker. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
+    FText ObjectiveText;
+
+    /** 0..1 draws a thin progress bar under ObjectiveText; negative hides it (text-only objective). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD", meta = (ClampMin = "-1", ClampMax = "1"))
+    float ObjectiveProgress01 = -1.f;
+
+    /** How far the minimap's ring reaches, in metres, at MinimapRangeMetres from centre to edge. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
+    float MinimapRangeMetres = 40.f;
+
+    /** Every ANexusRemotePlayer within MinimapRangeMetres, as an offset from this player. */
+    UFUNCTION(BlueprintPure, Category = "HUD")
+    TArray<FNexusMinimapBlip> GetMinimapBlips() const;
 
     UFUNCTION(BlueprintPure, Category = "HUD")
     bool IsHUDVisible() const;
