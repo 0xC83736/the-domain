@@ -348,9 +348,23 @@ impl RealmDef {
 /// (PR #65/#66 built the population methods themselves; nothing beyond
 /// test fixtures called them until now). Both sections are optional and
 /// independent — a file with neither, or no `--worldgen-file` at all,
-/// generates nothing, exactly as before. Authoring real ore/NPC recipes
-/// for Regolith or Concourse is a separate, deliberately untaken content
-/// step: this only gives content a place to be loaded from.
+/// generates nothing, exactly as before. Real content now exists for
+/// Regolith (`realms/Regolith.worldgen.json` — ore, PR #77) and
+/// Cinderreach (`realms/Cinderreach.worldgen.json` — enemies/loot/chests,
+/// PR #78). **Concourse's own `realms/Concourse.worldgen.json` ships too,
+/// but deliberately empty (seed only, no `ore`/`npcs`/`loot_tables`/
+/// `chests`)** — not an unauthored gap, a content decision: Concourse is
+/// the social hub, not a mining or combat realm (mining is Regolith's
+/// signature per `mining-building-system.md`, hostile NPCs are
+/// Cinderreach's per `combat-npc-encounter-system.md`), and its own design
+/// doc (`concourse-planet-scale-and-portal-modelling.md` §2.1) names the
+/// Stage layer as the only one with "gameplay collision, claim logic, or
+/// NPCs" without ever describing a hostile one — every NPC it actually
+/// specifies there is the hero-portal *asset*, not a worldgen-spawned
+/// entity. A future Concourse vendor/quest-giver would be a hand-placed
+/// `NamedNpc` (`worldgen-realm-content-pipeline.md` §4), not an
+/// `EnemyDef`/`SpawnTableRecipe` entry — outside this struct's scope
+/// entirely, same as it is for every other flagship realm.
 #[derive(Clone, Debug, Deserialize, PartialEq, Default)]
 pub struct WorldgenDef {
     /// Seed for both sections — ore and NPC placement already use
@@ -5364,6 +5378,27 @@ mod tests {
         assert_eq!(def, WorldgenDef::default());
         assert!(def.ore.is_none());
         assert!(def.npcs.is_none());
+    }
+
+    #[test]
+    fn concourses_shipped_worldgen_file_parses_as_a_deliberate_no_op() {
+        // Unlike Regolith's/Cinderreach's own shipped files, Concourse's
+        // is deliberately empty beyond its seed — the social hub has no
+        // ore to place and no hostile NPCs to spawn (this module's own
+        // `WorldgenDef` doc comment explains why in full). This test
+        // exists so a future edit can't silently slip real ore/npc/loot/
+        // chest content into that file without a test noticing the
+        // deliberate choice it would be overturning.
+        let text = include_str!("../realms/Concourse.worldgen.json");
+        let wg = WorldgenDef::from_json(text).expect("ships as valid JSON");
+        assert_eq!(
+            wg.seed, 1337,
+            "matches Concourse.CreatorPlot's own zone seed"
+        );
+        assert!(wg.ore.is_none());
+        assert!(wg.npcs.is_none());
+        assert!(wg.loot_tables.is_empty());
+        assert!(wg.chests.is_empty());
     }
 
     #[test]
