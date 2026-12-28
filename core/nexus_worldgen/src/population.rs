@@ -143,10 +143,24 @@ pub fn generate_ore_deposits(
     }
     let mut out = Vec::new();
     for z in bounds.min[2]..=bounds.max[2] {
+        // Tracks which `[x, y]` cells this z-layer has already placed a
+        // deposit for, so a later recipe can't silently steal a cell an
+        // earlier one already claimed — see `OreVeinRecipe::noise_cutoff`'s
+        // doc comment: "an earlier recipe in the list takes priority over
+        // a later one where both would otherwise claim the same cell."
+        // Without this, every clearing recipe pushed a placement for the
+        // same cell, and the caller's deposit map (a plain `HashMap`
+        // keyed by cell) kept whichever placement it inserted *last* —
+        // i.e. the *last* recipe in the list, backwards from the
+        // documented contract.
+        let mut claimed = std::collections::HashSet::new();
         for (i, recipe) in recipes.iter().enumerate() {
             let layer_seed = salted_seed(seed, (i as u64) << 32 | z as u32 as u64);
             for y in bounds.min[1]..=bounds.max[1] {
                 for x in bounds.min[0]..=bounds.max[0] {
+                    if claimed.contains(&[x, y]) {
+                        continue;
+                    }
                     let n = fbm(
                         layer_seed,
                         x as f32 / recipe.scale,
@@ -164,6 +178,7 @@ pub fn generate_ore_deposits(
                         ore_id: recipe.ore_id,
                         richness: lo + (hi - lo) * t,
                     });
+                    claimed.insert([x, y]);
                 }
             }
         }
@@ -369,6 +384,49 @@ mod tests {
             .map(|d| d.cell)
             .collect();
         assert!(gold_cells.difference(&both_iron_cells).next().is_some());
+    }
+
+    #[test]
+    fn no_two_placements_share_a_cell_in_the_same_z_layer() {
+        // Regression: `generate_ore_deposits` used to emit one placement
+        // per *recipe* that cleared a cell's cutoff, with no per-cell
+        // dedup at all — so a broad, common recipe and a narrow, rare
+        // one could both place at the same cell. The caller's deposit
+        // map (`ClaimStore::register_deposit`, a plain `HashMap::insert`)
+        // then kept whichever placement came *last* in the returned
+        // list, which is the *last* recipe, the opposite of what
+        // `OreVeinRecipe::noise_cutoff`'s doc comment promises ("an
+        // earlier recipe in the list takes priority"). Assert the
+        // invariant directly: the returned placements are already
+        // one-per-cell, so any caller just inserting them in order gets
+        // the documented priority for free.
+        let rare = OreVeinRecipe {
+            ore_id: 9,
+            scale: 6.0,
+            octaves: 3,
+            noise_cutoff: 0.2,
+            richness_range: (0.5, 2.0),
+        };
+        let common = OreVeinRecipe {
+            // Deliberately clears on almost every cell, so without the
+            // fix it would steal cells `rare` already claimed.
+            noise_cutoff: -0.9,
+            ..iron_recipe()
+        };
+        let placements =
+            generate_ore_deposits(7, &bounds(), &[rare.clone(), common.clone()]).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for p in &placements {
+            assert!(
+                seen.insert(p.cell),
+                "cell {:?} was placed more than once",
+                p.cell
+            );
+        }
+        // And the earlier (rare) recipe must have actually kept at least
+        // one of its cells rather than losing all of them to the common
+        // recipe that follows it in the list.
+        assert!(placements.iter().any(|p| p.ore_id == rare.ore_id));
     }
 
     #[test]

@@ -18,7 +18,12 @@
 //!                  `nexus_server::WorldgenDef`) to run once at startup via
 //!                  `RealmState::populate_ore_deposits`/`populate_npc_spawns`;
 //!                  with none given, a realm starts with no generated ore
-//!                  deposits or NPCs, same as before this flag existed
+//!                  deposits or NPCs, same as before this flag existed.
+//!                  The `ore` section's `ore_defs` (if any) are installed
+//!                  via `RealmState::with_ore_table` before any deposits
+//!                  are placed, so a dig against a placed deposit actually
+//!                  resolves to a real item instead of silently yielding
+//!                  nothing
 //! --data-dir DIR   where sandbox edits are saved (default
 //!                  realm-data/<realm> beside the executable)
 //! --no-save        keep edits in memory only (tests)
@@ -35,6 +40,7 @@
 //!
 //! Prints "nexus_server: listening on ADDR" once ready.
 
+use nexus_claims::OreTable;
 use nexus_net::{NetServer, DEV_KEY};
 use nexus_server::{
     builtin_collision, default_data_dir, CollisionWorld, RealmDef, RealmState, WorldgenDef,
@@ -175,6 +181,14 @@ fn run() -> Result<(), String> {
     }
     if let Some(wg) = &worldgen {
         if let Some(ore) = &wg.ore {
+            if !ore.ore_defs.is_empty() {
+                let n = ore.ore_defs.len();
+                realm = realm.with_ore_table(
+                    OreTable::build(ore.ore_defs.clone())
+                        .map_err(|e| format!("--worldgen-file: ore_defs: {e}"))?,
+                );
+                println!("nexus_server: worldgen installed {n} ore definition(s)");
+            }
             let n = realm
                 .populate_ore_deposits(wg.seed, &ore.bounds, &ore.recipes)
                 .map_err(|e| format!("--worldgen-file: ore recipes: {e}"))?;

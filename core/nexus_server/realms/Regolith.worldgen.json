@@ -1,0 +1,49 @@
+{
+  "seed": 99,
+  "ore": {
+    "ore_defs": [
+      {
+        "ore_id": 3,
+        "name": "Helium-3",
+        "yield_per_tier": [2],
+        "capstone_gated": false
+      },
+      {
+        "ore_id": 2,
+        "name": "Iron-Nickel Ore",
+        "yield_per_tier": [3],
+        "capstone_gated": false
+      },
+      {
+        "ore_id": 1,
+        "name": "Regolith Silica",
+        "yield_per_tier": [4],
+        "capstone_gated": false
+      }
+    ],
+    "bounds": { "min": [0, 0, 0], "max": [3, 3, 0] },
+    "recipes": [
+      {
+        "ore_id": 3,
+        "scale": 3.0,
+        "octaves": 2,
+        "noise_cutoff": 0.6,
+        "richness_range": [0.6, 1.0]
+      },
+      {
+        "ore_id": 2,
+        "scale": 4.0,
+        "octaves": 2,
+        "noise_cutoff": 0.25,
+        "richness_range": [0.4, 0.9]
+      },
+      {
+        "ore_id": 1,
+        "scale": 5.0,
+        "octaves": 2,
+        "noise_cutoff": -0.6,
+        "richness_range": [0.5, 1.0]
+      }
+    ]
+  }
+}
