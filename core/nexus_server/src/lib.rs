@@ -16,7 +16,8 @@
 //! `nexus_quests` (`UnlockNode`, `AcceptQuest` and `TurnInQuest`),
 //! `nexus_combat` (`ResolveHit`, settling damage, armor mitigation and kill
 //! rewards through `nexus_combat::CombatStore`), `nexus_inventory`
-//! (`MoveItem`, `PickupItem`, `DropItem` through `nexus_inventory::InventoryStore`),
+//! (`MoveItem`, `PickupItem`, `DropItem`, and now `DepositToBank`/
+//! `WithdrawFromBank` through `nexus_inventory::InventoryStore`),
 //! `nexus_social`'s party half (`CreateParty`, `InviteToParty`,
 //! `LeaveParty` through `nexus_social::SocialStore`), and now
 //! `nexus_claims`'s upkeep and release chokepoints too (`PayClaimUpkeep`,
@@ -70,14 +71,17 @@
 //!   NPC visibly despawns for everyone, not just its killer; a
 //!   non-lethal hit is not — NPC health isn't synced to observers at all
 //!   yet (no snapshot entry for NPCs, unlike players).
-//! - Each player's personal bag is created lazily, on first use, at a
-//!   flat default capacity ([`DEFAULT_BAG_CAPACITY`]) — there's no
-//!   character-creation/starting-kit flow yet to size or seed it from.
-//!   Only a bag is wired; `nexus_inventory`'s bank container, its
-//!   `request_transfer_item` chokepoint (bag↔bank moves) and its
-//!   `request_expand_container` chokepoint (needs a Shard cost decided
-//!   first, same as claim staking) aren't exposed over the network yet.
-//!   `PickupItem` checks the sender's own (server-known) position
+//! - Each player's personal bag and bank are both created lazily, on
+//!   first use, at flat default capacities ([`DEFAULT_BAG_CAPACITY`],
+//!   [`DEFAULT_BANK_CAPACITY`]) — there's no character-creation/
+//!   starting-kit flow yet to size or seed either from. Bag↔bank moves
+//!   are wired (`DepositToBank`/`WithdrawFromBank`, over
+//!   `nexus_inventory::request_transfer_item`), under one flat,
+//!   every-item-stacks-the-same [`DEFAULT_STACK_POLICY`] placeholder
+//!   pending the economy doc's itemization/rarity catalog (§4).
+//!   `nexus_inventory`'s `request_expand_container` chokepoint (needs a
+//!   Shard cost decided first, same as claim staking) still isn't
+//!   exposed over the network. `PickupItem` checks the sender's own (server-known) position
 //!   against the drop's tracked position — [`PICKUP_RANGE_CM`] — but
 //!   nothing yet checks that a drop's loot window admits this player
 //!   (every drop this crate creates has none, so every drop is public
@@ -123,6 +127,7 @@ use nexus_combat::{
 use nexus_economy::{EconomyError, Ledger};
 use nexus_inventory::{
     ContainerId, ContainerOwner, ContainerVisibility, DropSource, InventoryError, InventoryStore,
+    StackPolicy,
 };
 use nexus_net::{
     look_hash, CellRef, ClaimGroup as WireClaimGroup, ClaimOutcome, ClaimOwner as WireClaimOwner,
@@ -287,9 +292,25 @@ pub const MAX_EDITS_PER_S: f64 = 20.0;
 /// lazily, on first use — a placeholder until a character-creation/
 /// starting-kit flow exists to size and seed it instead.
 pub const DEFAULT_BAG_CAPACITY: u32 = 30;
+/// A personal bank's slot count when [`RealmState::bank_of`] creates one
+/// lazily, on first use — same placeholder reasoning as
+/// [`DEFAULT_BAG_CAPACITY`], and deliberately roomier than a bag since a
+/// bank is meant for longer-term storage.
+pub const DEFAULT_BANK_CAPACITY: u32 = 60;
 /// Farthest from a world-loot drop's tracked position a player may stand
 /// to pick it up — plausibility-checked, same spirit as [`EDIT_REACH_CM`].
 pub const PICKUP_RANGE_CM: f32 = 500.0;
+/// The stacking rule `DepositToBank`/`WithdrawFromBank` apply to every
+/// item alike — a flat placeholder, same spirit as
+/// [`CLAIM_STAKE_COST_SHARDS`], until the economy doc's itemization/
+/// rarity catalog (§4) exists to say which items actually stack and how
+/// high. Every item is treated as stackable up to this count rather than
+/// not stacking at all, since a bag/bank with one slot per ore chunk
+/// would make mining (mining doc §5) unusable.
+pub const DEFAULT_STACK_POLICY: StackPolicy = StackPolicy {
+    stackable: true,
+    max_stack_size: 99,
+};
 
 /// A player the realm has seen move.
 #[derive(Clone, Copy, Debug)]
@@ -330,13 +351,15 @@ pub struct RealmState {
     /// (ADR-020) — empty enemy table by default, see this module's doc
     /// comment.
     combat: CombatStore,
-    /// Every container (bags, world-loot drops) and the chokepoints that
-    /// mutate them (ADR-023) — no bank containers wired yet, see this
-    /// module's doc comment.
+    /// Every container (bags, banks, world-loot drops) and the
+    /// chokepoints that mutate them (ADR-023).
     inventory: InventoryStore,
     /// Each player's personal bag, created lazily on first use (see
     /// [`RealmState::bag_of`]).
     bags: HashMap<PlayerId, ContainerId>,
+    /// Each player's personal bank, created lazily on first use (see
+    /// [`RealmState::bank_of`]).
+    banks: HashMap<PlayerId, ContainerId>,
     /// Where each live world-loot drop is, so `PickupItem` can check
     /// reach and a despawn notice can reach the right audience —
     /// `nexus_inventory` itself tracks no position for a container (see
@@ -528,6 +551,7 @@ impl RealmState {
             ),
             inventory: InventoryStore::new(),
             bags: HashMap::new(),
+            banks: HashMap::new(),
             world_item_positions: HashMap::new(),
             social: SocialStore::new(),
             player_parties: HashMap::new(),
@@ -723,6 +747,20 @@ impl RealmState {
             self.inventory.create_container(
                 ContainerOwner::Player(player),
                 DEFAULT_BAG_CAPACITY,
+                ContainerVisibility::Private,
+            )
+        })
+    }
+
+    /// This player's personal bank, creating one at [`DEFAULT_BANK_CAPACITY`]
+    /// the first time it's needed — same lazy-creation shape as
+    /// [`RealmState::bag_of`], for the same reason (no character-creation
+    /// flow yet to size or seed it from).
+    fn bank_of(&mut self, player: PlayerId) -> ContainerId {
+        *self.banks.entry(player).or_insert_with(|| {
+            self.inventory.create_container(
+                ContainerOwner::Bank(player),
+                DEFAULT_BANK_CAPACITY,
                 ContainerVisibility::Private,
             )
         })
@@ -1669,6 +1707,44 @@ impl Realm for RealmState {
                             .unwrap_or_default();
                         (Response::ItemDropped { drop }, out)
                     }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::DepositToBank { from_slot, to_slot } => {
+                let bag = self.bag_of(player);
+                let bank = self.bank_of(player);
+                match self.inventory.request_transfer_item(
+                    bag,
+                    *from_slot,
+                    bank,
+                    *to_slot,
+                    DEFAULT_STACK_POLICY,
+                ) {
+                    Ok(()) => (Response::Ok, Vec::new()),
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::WithdrawFromBank { from_slot, to_slot } => {
+                let bank = self.bank_of(player);
+                let bag = self.bag_of(player);
+                match self.inventory.request_transfer_item(
+                    bank,
+                    *from_slot,
+                    bag,
+                    *to_slot,
+                    DEFAULT_STACK_POLICY,
+                ) {
+                    Ok(()) => (Response::Ok, Vec::new()),
                     Err(e) => (
                         Response::Refused {
                             reason: e.to_string(),
@@ -2929,6 +3005,157 @@ mod tests {
             Response::Refused {
                 reason: InventoryError::SlotOccupied(0).to_string()
             }
+        );
+    }
+
+    #[test]
+    fn depositing_to_bank_then_withdrawing_round_trips_an_item_and_lazily_creates_the_bank() {
+        let mut r = realm();
+        put(&mut r, 1, NEAR);
+        let drop = r.spawn_world_item(555, 1, NEAR);
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::PickupItem {
+                    drop,
+                    destination_slot: 0
+                }
+            )
+            .0,
+            Response::ItemPickedUp {
+                item_instance_id: 555,
+                stack_count: 1,
+            }
+        );
+
+        // The bank doesn't exist until something needs it, same as the
+        // bag — depositing from an empty bag slot is just refused.
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::DepositToBank {
+                    from_slot: 9,
+                    to_slot: 0
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: InventoryError::SlotEmpty(9).to_string()
+            }
+        );
+
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::DepositToBank {
+                    from_slot: 0,
+                    to_slot: 0
+                }
+            )
+            .0,
+            Response::Ok
+        );
+        // Gone from the bag now that it's in the bank.
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::MoveItem {
+                    from_slot: 0,
+                    to_slot: 1
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: InventoryError::SlotEmpty(0).to_string()
+            }
+        );
+
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::WithdrawFromBank {
+                    from_slot: 0,
+                    to_slot: 2
+                }
+            )
+            .0,
+            Response::Ok
+        );
+        // Back in the bag, so an ordinary bag-internal move on it works.
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::MoveItem {
+                    from_slot: 2,
+                    to_slot: 3
+                }
+            )
+            .0,
+            Response::Ok
+        );
+    }
+
+    #[test]
+    fn depositing_onto_an_occupied_non_stacking_bank_slot_is_refused_without_losing_the_item() {
+        let mut r = realm();
+        put(&mut r, 1, NEAR);
+        let drop_a = r.spawn_world_item(1, 1, NEAR);
+        r.handle(
+            1,
+            &Request::PickupItem {
+                drop: drop_a,
+                destination_slot: 0,
+            },
+        );
+        let drop_b = r.spawn_world_item(2, 1, NEAR);
+        r.handle(
+            1,
+            &Request::PickupItem {
+                drop: drop_b,
+                destination_slot: 1,
+            },
+        );
+        // Different item_instance_id, so DEFAULT_STACK_POLICY's merge
+        // branch doesn't apply — and since the policy is stackable, a
+        // mismatched occupant is `StackNotCompatible`, not plain
+        // `SlotOccupied` (that's only what a non-stackable policy would
+        // report, see `request_transfer_item`'s own doc comment).
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::DepositToBank {
+                    from_slot: 0,
+                    to_slot: 5
+                }
+            )
+            .0,
+            Response::Ok
+        );
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::DepositToBank {
+                    from_slot: 1,
+                    to_slot: 5
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: InventoryError::StackNotCompatible.to_string()
+            }
+        );
+        // The refused deposit must have left item 2 right where it was —
+        // in the bag, not lost.
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::MoveItem {
+                    from_slot: 1,
+                    to_slot: 9
+                }
+            )
+            .0,
+            Response::Ok
         );
     }
 

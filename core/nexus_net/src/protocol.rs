@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 14;
+pub const PROTOCOL_VERSION: u64 = 15;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -190,9 +190,9 @@ pub enum Request {
     },
     /// Reorders two slots within the sender's own bag (`nexus_inventory`,
     /// ADR-023). Refused if `from_slot` is empty or `to_slot` is already
-    /// occupied — merging onto an occupied slot is `TransferItem`'s job
-    /// (not yet exposed here, see this crate's module doc comment), not
-    /// a move's.
+    /// occupied — merging a stack onto an occupied slot is
+    /// `DepositToBank`/`WithdrawFromBank`'s job, not a same-container
+    /// move's.
     MoveItem { from_slot: u16, to_slot: u16 },
     /// Claims a world-loot drop into a slot in the sender's own bag.
     /// Refused if `drop` isn't a known drop, is too far from the
@@ -207,6 +207,18 @@ pub enum Request {
     /// [`Response::ItemDropped`] and announced to nearby players as
     /// [`Notice::WorldItemDropped`]. Refused if `slot` is empty.
     DropItem { slot: u16 },
+    /// Moves the item in the sender's own bag slot `from_slot` into their
+    /// own bank slot `to_slot` (`nexus_inventory::request_transfer_item`,
+    /// ADR-023) — the bag↔bank half `MoveItem`'s own doc comment named as
+    /// not yet exposed. Answered as [`Response::Ok`]. Refused if
+    /// `from_slot` is empty, or `to_slot` is occupied by a stack that
+    /// doesn't merge with it (same refusal shape as `MoveItem`). Creates
+    /// the sender's bank, at a flat placeholder capacity, the first time
+    /// either this or `WithdrawFromBank` is used.
+    DepositToBank { from_slot: u16, to_slot: u16 },
+    /// The reverse of [`Request::DepositToBank`]: bank slot `from_slot`
+    /// into bag slot `to_slot`.
+    WithdrawFromBank { from_slot: u16, to_slot: u16 },
     /// Creates a new party with the sender as its sole member and
     /// leader (`nexus_social`, ADR-024), answered as
     /// [`Response::PartyCreated`]. Refused if the sender is already in
@@ -830,6 +842,24 @@ mod tests {
         let m = ClientMessage::Request {
             id: 11,
             request: Request::DropItem { slot: 3 },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 12,
+            request: Request::DepositToBank {
+                from_slot: 2,
+                to_slot: 0,
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 13,
+            request: Request::WithdrawFromBank {
+                from_slot: 0,
+                to_slot: 4,
+            },
         };
         assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
 
