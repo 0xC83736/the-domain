@@ -112,6 +112,24 @@ pub const NEXUS_NET_CLAIM_GRANTED: u32 = 0;
 pub const NEXUS_NET_CLAIM_ALREADY_YOURS: u32 = 1;
 pub const NEXUS_NET_CLAIM_CLAIMED_BY_OTHER: u32 = 2;
 
+/// A [`ClaimOwner`] kind, carried wherever an owner's id needs
+/// disambiguating: `cell[0]` on a CLAIM_RESULT event, `code` on a
+/// CELL_CLAIMED notice (each otherwise unused by that event kind).
+pub const NEXUS_NET_CLAIM_OWNER_PLAYER: u32 = 0;
+pub const NEXUS_NET_CLAIM_OWNER_PARTY: u32 = 1;
+pub const NEXUS_NET_CLAIM_OWNER_GUILD: u32 = 2;
+
+/// Flattens a [`ClaimOwner`] to the (kind, id) pair the FFI event
+/// fields carry — a `NEXUS_NET_CLAIM_OWNER_*` value and the player,
+/// party or guild id it names.
+fn claim_owner_kind_and_id(owner: ClaimOwner) -> (u32, u64) {
+    match owner {
+        ClaimOwner::Player(id) => (NEXUS_NET_CLAIM_OWNER_PLAYER, id),
+        ClaimOwner::Party(id) => (NEXUS_NET_CLAIM_OWNER_PARTY, id),
+        ClaimOwner::Guild(id) => (NEXUS_NET_CLAIM_OWNER_GUILD, id),
+    }
+}
+
 pub const NEXUS_NET_TEXT_BYTES: usize = 96;
 
 /// One event, flattened for C. Which fields mean something depends on kind.
@@ -125,12 +143,17 @@ pub struct NexusNetEvent {
     /// gained (0 if none). HIT_RESOLVED: 1 if the hit was lethal, else 0.
     /// ITEM_PICKED_UP and WORLD_ITEM_DROPPED: the stack count.
     /// GUILD_RANK_CHANGED: the new rank, a NEXUS_NET_GUILD_RANK_* value.
+    /// CELL_CLAIMED: the owner's kind, a NEXUS_NET_CLAIM_OWNER_* value
+    /// (CLAIM_RESULT carries this in `cell[0]` instead, since `cell`
+    /// there is otherwise unused).
     pub code: u32,
     /// CELL_CLAIMED: the cell. HIT_RESOLVED (lethal only): `[0]` the
     /// enemy id. NPC_KILLED: `[0]` the enemy id. WORLD_ITEM_DROPPED:
     /// `[0]` the item instance id. PARTY_JOINED and PARTY_LEFT: `[0]`
     /// the player who joined/left. GUILD_MEMBER_JOINED, GUILD_MEMBER_LEFT
-    /// and GUILD_RANK_CHANGED: `[0]` the player affected.
+    /// and GUILD_RANK_CHANGED: `[0]` the player affected. CLAIM_RESULT
+    /// (CLAIMED_BY_OTHER only): `[0]` the owner's kind, a
+    /// NEXUS_NET_CLAIM_OWNER_* value.
     pub cell: [i32; 3],
     /// CORRECTED: where the character should be (world cm). TERRAIN_EDITED:
     /// the edit's centre. HIT_RESOLVED (lethal only): `[0]` the XP
@@ -145,7 +168,9 @@ pub struct NexusNetEvent {
     /// the air. HIT_RESOLVED: `[0]` the target's remaining health.
     pub vel: [f32; 3],
     /// CONNECTED: this player. CLAIM_RESULT and CELL_CLAIMED: the cell's
-    /// owner. BALANCE: the Shard amount, not a player id. QUEST_TURNED_IN:
+    /// owner's id — a player, party or guild id depending on `code`
+    /// (CLAIM_RESULT) or `cell[0]` (CELL_CLAIMED), a NEXUS_NET_CLAIM_OWNER_*
+    /// value. BALANCE: the Shard amount, not a player id. QUEST_TURNED_IN:
     /// the Shards awarded (0 if none), not a player id. NPC_KILLED: the
     /// NPC instance id, not a player id. ITEM_PICKED_UP: the item
     /// instance id, not a player id. ITEM_DROPPED, WORLD_ITEM_DROPPED
@@ -239,17 +264,19 @@ impl NexusNetEvent {
                 id,
                 response: Response::ClaimCell(outcome),
             } => {
-                let (code, owner) = match *outcome {
-                    ClaimOutcome::Granted => (NEXUS_NET_CLAIM_GRANTED, 0),
-                    ClaimOutcome::AlreadyYours => (NEXUS_NET_CLAIM_ALREADY_YOURS, 0),
+                let (code, owner_kind, owner_id) = match *outcome {
+                    ClaimOutcome::Granted => (NEXUS_NET_CLAIM_GRANTED, 0, 0),
+                    ClaimOutcome::AlreadyYours => (NEXUS_NET_CLAIM_ALREADY_YOURS, 0, 0),
                     ClaimOutcome::ClaimedByOther { owner } => {
-                        (NEXUS_NET_CLAIM_CLAIMED_BY_OTHER, owner)
+                        let (kind, id) = claim_owner_kind_and_id(owner);
+                        (NEXUS_NET_CLAIM_CLAIMED_BY_OTHER, kind, id)
                     }
                 };
                 Self {
                     request_id: *id,
                     code,
-                    player: owner,
+                    cell: [owner_kind as i32, 0, 0],
+                    player: owner_id,
                     ..Self::new(NEXUS_NET_EVENT_CLAIM_RESULT)
                 }
             }
@@ -294,12 +321,16 @@ impl NexusNetEvent {
             ClientEvent::Notice(
                 Notice::Look { .. } | Notice::TerrainEdited { .. } | Notice::ZoneEdits { .. },
             ) => unreachable!("handled by from_event"),
-            ClientEvent::Notice(Notice::CellClaimed { cell, owner }) => Self {
-                cell: cell.cell,
-                player: *owner,
-                ..Self::new(NEXUS_NET_EVENT_CELL_CLAIMED)
+            ClientEvent::Notice(Notice::CellClaimed { cell, owner }) => {
+                let (kind, id) = claim_owner_kind_and_id(*owner);
+                Self {
+                    cell: cell.cell,
+                    code: kind,
+                    player: id,
+                    ..Self::new(NEXUS_NET_EVENT_CELL_CLAIMED)
+                }
+                .with_text(&cell.zone)
             }
-            .with_text(&cell.zone),
             ClientEvent::Response {
                 id,
                 response:
@@ -553,6 +584,48 @@ pub unsafe extern "C" fn nexus_net_encode_claim_cell(
             zone: zone.to_owned(),
             cell: [x, y, z],
         })),
+        out,
+        cap,
+    )
+}
+
+/// Encodes a ClaimCellFor request for [`nexus_net_send_request`]: stakes
+/// the cell for a party or guild instead of the sender. `group_kind`
+/// is a NEXUS_NET_CLAIM_OWNER_PARTY or NEXUS_NET_CLAIM_OWNER_GUILD
+/// value (NEXUS_NET_CLAIM_OWNER_PLAYER is invalid here — use
+/// [`nexus_net_encode_claim_cell`] to stake for yourself). Returns its
+/// length, or 0 if `zone` is bad, `group_kind` is invalid, or `out` is
+/// too small.
+///
+/// # Safety
+/// `zone` must be a NUL-terminated string; `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_claim_cell_for(
+    zone: *const c_char,
+    x: i32,
+    y: i32,
+    z: i32,
+    group_kind: u32,
+    group_id: u64,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let Some(zone) = str_arg(zone) else {
+        return 0;
+    };
+    let group = match group_kind {
+        NEXUS_NET_CLAIM_OWNER_PARTY => ClaimGroup::Party(group_id),
+        NEXUS_NET_CLAIM_OWNER_GUILD => ClaimGroup::Guild(group_id),
+        _ => return 0,
+    };
+    write_out(
+        &encode(&Request::ClaimCellFor {
+            cell: CellRef {
+                zone: zone.to_owned(),
+                cell: [x, y, z],
+            },
+            group,
+        }),
         out,
         cap,
     )
@@ -1429,6 +1502,112 @@ mod tests {
         assert_eq!(left.kind, NEXUS_NET_EVENT_PARTY_LEFT);
         assert_eq!(left.player, 7);
         assert_eq!(left.cell[0], 2);
+    }
+
+    #[test]
+    fn claim_cell_for_encodes_and_a_bad_group_kind_is_refused() {
+        let mut out = [0u8; 256];
+        let zone = c"Regolith.DigSite";
+
+        let n = unsafe {
+            nexus_net_encode_claim_cell_for(
+                zone.as_ptr(),
+                1,
+                2,
+                3,
+                NEXUS_NET_CLAIM_OWNER_PARTY,
+                7,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::ClaimCellFor {
+                cell: CellRef {
+                    zone: "Regolith.DigSite".into(),
+                    cell: [1, 2, 3],
+                },
+                group: ClaimGroup::Party(7),
+            })
+        );
+
+        let n = unsafe {
+            nexus_net_encode_claim_cell_for(
+                zone.as_ptr(),
+                1,
+                2,
+                3,
+                NEXUS_NET_CLAIM_OWNER_GUILD,
+                8,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::ClaimCellFor {
+                cell: CellRef {
+                    zone: "Regolith.DigSite".into(),
+                    cell: [1, 2, 3],
+                },
+                group: ClaimGroup::Guild(8),
+            })
+        );
+
+        // NEXUS_NET_CLAIM_OWNER_PLAYER (0) and anything else are invalid
+        // here — staking for yourself is plain ClaimCell.
+        let n = unsafe {
+            nexus_net_encode_claim_cell_for(
+                zone.as_ptr(),
+                1,
+                2,
+                3,
+                NEXUS_NET_CLAIM_OWNER_PLAYER,
+                1,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn claim_result_and_cell_claimed_carry_the_owner_kind_and_id() {
+        for (owner, kind) in [
+            (ClaimOwner::Player(1), NEXUS_NET_CLAIM_OWNER_PLAYER),
+            (ClaimOwner::Party(7), NEXUS_NET_CLAIM_OWNER_PARTY),
+            (ClaimOwner::Guild(8), NEXUS_NET_CLAIM_OWNER_GUILD),
+        ] {
+            let result = NexusNetEvent::from_single(&ClientEvent::Response {
+                id: 30,
+                response: Response::ClaimCell(ClaimOutcome::ClaimedByOther { owner }),
+            });
+            assert_eq!(result.kind, NEXUS_NET_EVENT_CLAIM_RESULT);
+            assert_eq!(result.code, NEXUS_NET_CLAIM_CLAIMED_BY_OTHER);
+            assert_eq!(result.cell[0], kind as i32);
+            assert_eq!(result.player, owner_id(owner));
+
+            let claimed = NexusNetEvent::from_single(&ClientEvent::Notice(Notice::CellClaimed {
+                cell: CellRef {
+                    zone: "Regolith.DigSite".into(),
+                    cell: [1, 2, 3],
+                },
+                owner,
+            }));
+            assert_eq!(claimed.kind, NEXUS_NET_EVENT_CELL_CLAIMED);
+            assert_eq!(claimed.cell, [1, 2, 3]);
+            assert_eq!(claimed.code, kind);
+            assert_eq!(claimed.player, owner_id(owner));
+        }
+
+        fn owner_id(owner: ClaimOwner) -> u64 {
+            match owner {
+                ClaimOwner::Player(id) | ClaimOwner::Party(id) | ClaimOwner::Guild(id) => id,
+            }
+        }
     }
 
     #[test]

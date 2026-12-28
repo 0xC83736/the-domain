@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 12;
+pub const PROTOCOL_VERSION: u64 = 13;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -113,10 +113,17 @@ pub struct CellRef {
 /// What a client asks the realm server to do.
 #[derive(Encode, Decode, Clone, Debug, PartialEq)]
 pub enum Request {
-    /// Stake a claim on a cell. Costs Shards (`nexus_economy`,
+    /// Stake a claim on a cell for yourself. Costs Shards (`nexus_economy`,
     /// `nexus_claims` ADR-025); refused as [`Response::Refused`] if the
     /// player can't afford it.
     ClaimCell(CellRef),
+    /// Stake a claim on a cell for a party or guild instead of
+    /// yourself — same cost and refusal conditions as [`Request::ClaimCell`],
+    /// paid from the sender's own wallet either way (`nexus_claims`
+    /// keeps "owner" and "payer" separate on purpose: a claim can be
+    /// shared, but Shard cost is always an individual spend). Refused
+    /// if the sender isn't a member of the named party or guild.
+    ClaimCellFor { cell: CellRef, group: ClaimGroup },
     /// Sets how this player looks to others: an avatar appearance block,
     /// at most [`MAX_LOOK_BYTES`]. The server doesn't read it; the game
     /// encodes and decodes it (ADR-011).
@@ -352,12 +359,34 @@ pub struct KillOutcome {
 #[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimOutcome {
     Granted,
-    /// The player already holds this cell.
+    /// This exact owner — the player themselves, or the party/guild a
+    /// `ClaimCellFor` named — already holds this cell.
     AlreadyYours,
     /// Somebody else holds it.
     ClaimedByOther {
-        owner: PlayerId,
+        owner: ClaimOwner,
     },
+}
+
+/// Who holds a claim cell (`nexus_social::GroupRef`, mirrored here
+/// rather than depending on that crate from the wire layer — same
+/// reasoning as [`GuildRank`]). Unlike [`ClaimGroup`], this can name a
+/// lone player: an individual `ClaimCell` stake is still the common
+/// case, and the response/notice need to report it either way.
+#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimOwner {
+    Player(PlayerId),
+    Party(PartyId),
+    Guild(GuildId),
+}
+
+/// Who to stake a claim for, from [`Request::ClaimCellFor`] — like
+/// [`ClaimOwner`] minus `Player`: staking for yourself is plain
+/// `Request::ClaimCell`, which needs no owner argument at all.
+#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimGroup {
+    Party(PartyId),
+    Guild(GuildId),
 }
 
 /// Something that changed in the realm, pushed to the clients that need it.
@@ -365,7 +394,7 @@ pub enum ClaimOutcome {
 pub enum Notice {
     CellClaimed {
         cell: CellRef,
-        owner: PlayerId,
+        owner: ClaimOwner,
     },
     /// The appearance block a snapshot's `look` hash names. Sent to each
     /// player once per hash, before or with the first snapshot that uses it.
@@ -580,7 +609,9 @@ mod tests {
         assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
         let r = ServerMessage::Response {
             id: 7,
-            response: Response::ClaimCell(ClaimOutcome::ClaimedByOther { owner: 9 }),
+            response: Response::ClaimCell(ClaimOutcome::ClaimedByOther {
+                owner: ClaimOwner::Player(9),
+            }),
         };
         assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
         let s = ServerMessage::Snapshot {
@@ -932,6 +963,50 @@ mod tests {
             rank: GuildRank::Officer,
         });
         assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+    }
+
+    #[test]
+    fn claim_cell_for_and_group_owned_claims_round_trip() {
+        let cell = CellRef {
+            zone: "Regolith.DigSite".into(),
+            cell: [4, 5, 6],
+        };
+
+        let m = ClientMessage::Request {
+            id: 21,
+            request: Request::ClaimCellFor {
+                cell: cell.clone(),
+                group: ClaimGroup::Party(7),
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 22,
+            request: Request::ClaimCellFor {
+                cell: cell.clone(),
+                group: ClaimGroup::Guild(8),
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        for owner in [
+            ClaimOwner::Player(1),
+            ClaimOwner::Party(7),
+            ClaimOwner::Guild(8),
+        ] {
+            let r = ServerMessage::Response {
+                id: 23,
+                response: Response::ClaimCell(ClaimOutcome::ClaimedByOther { owner }),
+            };
+            assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+
+            let n = ServerMessage::Notice(Notice::CellClaimed {
+                cell: cell.clone(),
+                owner,
+            });
+            assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+        }
     }
 
     #[test]
