@@ -115,6 +115,18 @@
 //!   (`nexus_combat::KillReceipt::loot_table_id` is carried through but
 //!   not resolved into real items anywhere yet). [`RealmState::spawn_world_item`]
 //!   is a direct passthrough for tests/tooling, not that roller.
+//!   What *is* built now (PR #73): `nexus_inventory::ItemStackRef` can
+//!   carry a rolled result (`RolledItem`), and
+//!   [`RealmState::spawn_rolled_weapon_item`]/[`RealmState::spawn_rolled_armor_item`]
+//!   actually call `nexus_equipment::itemization::roll_tier`/
+//!   `roll_weapon_mods`/`roll_armor_mods` and attach the result to the
+//!   spawned stack — real, tested machinery with no network caller yet,
+//!   the same "selection algorithm, then wiring into a real creation
+//!   flow" split `nexus_worldgen::population` (PR #65) and its own PR
+//!   #66 wiring used. What still has to exist first is the loot-table
+//!   roller itself (which enemy/chest rolls which tier weights over
+//!   which mod catalog) — content/design, not this crate's job to
+//!   invent.
 //! - The Shard wallet, claim store, skill-tree state, quest log, combat
 //!   store, inventory store and social store are all in-memory only,
 //!   same as the claims they replace were — persisting them alongside
@@ -149,9 +161,24 @@ use nexus_combat::{
     CombatError, CombatStore, EnemyId, EnemyTable, HitContext, NpcInstanceId, WeaponHit,
 };
 use nexus_economy::{EconomyError, Ledger};
+use nexus_equipment::{
+    itemization::{roll_armor_mods, roll_tier, roll_weapon_mods, ItemizationError, TierWeights},
+    ArmorModDef, ModSlotType, WeaponModDef,
+};
+
+/// The roll-specific inputs to [`RealmState::spawn_rolled_weapon_item`]/
+/// [`RealmState::spawn_rolled_armor_item`], bundled into one parameter
+/// so neither method's argument count grows with how many knobs a roll
+/// needs (`seed`, `weights`, `slot_type` today).
+#[derive(Clone, Copy)]
+pub struct ItemRollSpec<'a> {
+    pub seed: u64,
+    pub weights: &'a TierWeights,
+    pub slot_type: ModSlotType,
+}
 use nexus_inventory::{
     ContainerId, ContainerOwner, ContainerVisibility, DropSource, InventoryError, InventoryStore,
-    ItemInstanceId, StackPolicy,
+    ItemInstanceId, ItemRarityTier, RolledItem, StackPolicy,
 };
 use nexus_net::{
     look_hash, CellRef, ClaimGroup as WireClaimGroup, ClaimOutcome, ClaimOwner as WireClaimOwner,
@@ -553,6 +580,26 @@ fn cell_id_of(cell: &CellRef) -> CellId {
     CellId::new(cell.cell[0], cell.cell[1], cell.cell[2])
 }
 
+/// `nexus_equipment::ItemRarityTier` (what `itemization::roll_tier`
+/// returns) as `nexus_inventory`'s own mirrored
+/// [`ItemRarityTier`] (what [`RolledItem`] stores) — same
+/// mirrored-enum reasoning as [`claim_owner_of`], just between two
+/// gameplay crates instead of a gameplay crate and the wire: this crate
+/// is the only one that depends on both `nexus_equipment` and
+/// `nexus_inventory`, so it's the one that translates between their two
+/// same-shaped enums rather than either crate depending on the other.
+fn to_inventory_rarity_tier(tier: nexus_equipment::ItemRarityTier) -> ItemRarityTier {
+    use nexus_equipment::ItemRarityTier as Eq;
+    match tier {
+        Eq::Common => ItemRarityTier::Common,
+        Eq::Uncommon => ItemRarityTier::Uncommon,
+        Eq::Rare => ItemRarityTier::Rare,
+        Eq::Epic => ItemRarityTier::Epic,
+        Eq::Legendary => ItemRarityTier::Legendary,
+        Eq::Relic => ItemRarityTier::Relic,
+    }
+}
+
 /// `nexus_social::GroupRef` as the wire's [`WireClaimOwner`] — same
 /// mirrored-enum reasoning as [`damage_type_of`] below, just in the
 /// other direction (gameplay type to wire type, since a response or
@@ -903,6 +950,75 @@ impl RealmState {
         );
         self.world_item_positions.insert(drop, pos);
         drop
+    }
+
+    /// [`Self::spawn_world_item`]'s itemized sibling: rolls a rarity
+    /// tier and that tier's weapon-mod affixes via
+    /// `nexus_equipment::itemization`, then spawns the result the same
+    /// way, carrying the roll on the dropped stack
+    /// (`nexus_inventory::RolledItem`, via `spawn_rolled_world_item`).
+    /// Same caveat as `spawn_world_item` itself: nothing yet calls this
+    /// from a real kill or chest, since no loot-table roller exists to
+    /// decide *which* item, at what tier weights, should drop in the
+    /// first place (`economy-system.md` §4's content, not engineering —
+    /// same distinction this crate draws for the empty skill-tree/
+    /// quest/enemy tables). It's real, tested machinery today, exactly
+    /// the shape `nexus_worldgen::population` (PR #65) was before
+    /// `nexus_server` had a real caller for it (PR #66). `roll` bundles
+    /// the roll's own inputs (`seed`/`weights`/`slot_type`) into one
+    /// parameter rather than three, since this method and its armor
+    /// sibling already take four of their own.
+    pub fn spawn_rolled_weapon_item(
+        &mut self,
+        item_instance_id: ItemInstanceId,
+        stack_count: u32,
+        pos: [f32; 3],
+        roll: ItemRollSpec,
+        candidates: &[WeaponModDef],
+    ) -> Result<ContainerId, ItemizationError> {
+        let tier = roll_tier(roll.seed, roll.weights);
+        let mods = roll_weapon_mods(roll.seed, tier, roll.slot_type, candidates)?;
+        let rolled = RolledItem {
+            tier: to_inventory_rarity_tier(tier),
+            mod_ids: mods.iter().map(|m| m.mod_id).collect(),
+        };
+        let drop = self.inventory.spawn_rolled_world_item(
+            item_instance_id,
+            stack_count,
+            DropSource::ChestOpen,
+            None,
+            Some(rolled),
+        );
+        self.world_item_positions.insert(drop, pos);
+        Ok(drop)
+    }
+
+    /// [`Self::spawn_rolled_weapon_item`]'s armor-mod sibling — identical
+    /// contract, `roll_armor_mods`/`ArmorModDef` in place of the weapon
+    /// side.
+    pub fn spawn_rolled_armor_item(
+        &mut self,
+        item_instance_id: ItemInstanceId,
+        stack_count: u32,
+        pos: [f32; 3],
+        roll: ItemRollSpec,
+        candidates: &[ArmorModDef],
+    ) -> Result<ContainerId, ItemizationError> {
+        let tier = roll_tier(roll.seed, roll.weights);
+        let mods = roll_armor_mods(roll.seed, tier, roll.slot_type, candidates)?;
+        let rolled = RolledItem {
+            tier: to_inventory_rarity_tier(tier),
+            mod_ids: mods.iter().map(|m| m.mod_id).collect(),
+        };
+        let drop = self.inventory.spawn_rolled_world_item(
+            item_instance_id,
+            stack_count,
+            DropSource::ChestOpen,
+            None,
+            Some(rolled),
+        );
+        self.world_item_positions.insert(drop, pos);
+        Ok(drop)
     }
 
     /// Loads the zones' saved edit logs from `dir`, and saves them there
@@ -1829,7 +1945,7 @@ impl Realm for RealmState {
                 let dropped_item = self
                     .inventory
                     .container(bag)
-                    .and_then(|c| c.slot(*slot).copied().flatten());
+                    .and_then(|c| c.slot(*slot).cloned().flatten());
                 match self.inventory.request_drop_item(bag, *slot) {
                     Ok(drop) => {
                         self.world_item_positions.insert(drop, player_pos);
@@ -4089,6 +4205,136 @@ mod tests {
             capstone_gated: false,
         }])
         .expect("one ore, no duplicates")
+    }
+
+    fn rare_only_weights() -> TierWeights {
+        TierWeights::new(vec![(nexus_equipment::ItemRarityTier::Rare, 1.0)]).unwrap()
+    }
+
+    fn barrel_mod(mod_id: u32, tier: nexus_equipment::ItemRarityTier) -> WeaponModDef {
+        WeaponModDef {
+            mod_id,
+            slot_type: ModSlotType::Barrel,
+            compatible_classes: vec![nexus_equipment::WeaponClass::RangedFirearm],
+            stat_deltas: vec![(
+                nexus_equipment::WeaponStatField::Range,
+                nexus_equipment::Modifier::Flat(100.0),
+            )],
+            tier,
+        }
+    }
+
+    fn plating_mod(mod_id: u32, tier: nexus_equipment::ItemRarityTier) -> ArmorModDef {
+        ArmorModDef {
+            mod_id,
+            slot_type: ModSlotType::Plating,
+            compatible_weight_classes: vec![nexus_equipment::ArmorWeightClass::Heavy],
+            stat_deltas: vec![(
+                nexus_equipment::ArmorStatField::PhysicalResistBlunt,
+                nexus_equipment::Modifier::Flat(0.05),
+            )],
+            tier,
+        }
+    }
+
+    #[test]
+    fn spawning_a_rolled_weapon_item_attaches_tier_and_mods_and_survives_pickup() {
+        use nexus_equipment::ItemRarityTier as EqTier;
+        let mut r = realm();
+        put(&mut r, 1, NEAR);
+        let bag = r.bag_of(1);
+
+        let candidates = vec![
+            barrel_mod(1, EqTier::Rare),
+            barrel_mod(2, EqTier::Rare),
+            barrel_mod(3, EqTier::Rare),
+        ];
+        let drop = r
+            .spawn_rolled_weapon_item(
+                9001,
+                1,
+                NEAR,
+                ItemRollSpec {
+                    seed: 42,
+                    weights: &rare_only_weights(),
+                    slot_type: ModSlotType::Barrel,
+                },
+                &candidates,
+            )
+            .unwrap();
+
+        let (resp, _) = r.handle(
+            1,
+            &Request::PickupItem {
+                drop,
+                destination_slot: 0,
+            },
+        );
+        assert_eq!(
+            resp,
+            Response::ItemPickedUp {
+                item_instance_id: 9001,
+                stack_count: 1,
+            }
+        );
+        let rolled = r
+            .inventory
+            .container(bag)
+            .unwrap()
+            .slot(0)
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .rolled
+            .clone()
+            .expect("a weapon rolled via spawn_rolled_weapon_item must carry its roll");
+        assert_eq!(rolled.tier, ItemRarityTier::Rare); // Rare = 2 affixes
+        assert_eq!(rolled.mod_ids.len(), 2);
+    }
+
+    #[test]
+    fn spawning_a_rolled_armor_item_attaches_tier_and_mods() {
+        use nexus_equipment::ItemRarityTier as EqTier;
+        let mut r = realm();
+        let candidates = vec![plating_mod(10, EqTier::Rare), plating_mod(11, EqTier::Rare)];
+        let drop = r
+            .spawn_rolled_armor_item(
+                9002,
+                1,
+                NEAR,
+                ItemRollSpec {
+                    seed: 7,
+                    weights: &rare_only_weights(),
+                    slot_type: ModSlotType::Plating,
+                },
+                &candidates,
+            )
+            .unwrap();
+        let container = r.inventory.container(drop).unwrap();
+        let rolled = container.slot(0).unwrap().as_ref().unwrap().rolled.clone();
+        assert_eq!(rolled.unwrap().tier, ItemRarityTier::Rare);
+    }
+
+    #[test]
+    fn spawning_a_rolled_item_refuses_an_undersized_mod_pool() {
+        use nexus_equipment::ItemRarityTier as EqTier;
+        let mut r = realm();
+        // Rare needs 2 distinct candidates; only one is supplied.
+        let candidates = vec![barrel_mod(1, EqTier::Rare)];
+        let err = r
+            .spawn_rolled_weapon_item(
+                9003,
+                1,
+                NEAR,
+                ItemRollSpec {
+                    seed: 1,
+                    weights: &rare_only_weights(),
+                    slot_type: ModSlotType::Barrel,
+                },
+                &candidates,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ItemizationError::NotEnoughCandidates { .. }));
     }
 
     /// A dig centered on world origin, which `cell_at_is_cell_centre_s_inverse`

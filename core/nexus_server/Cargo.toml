@@ -27,5 +27,6 @@ nexus_quests      = { path = "../nexus_quests" }
 nexus_combat      = { path = "../nexus_combat" }
 nexus_inventory   = { path = "../nexus_inventory" }
 nexus_worldgen    = { path = "../nexus_worldgen" }
+nexus_equipment   = { path = "../nexus_equipment" }
 serde.workspace      = true
 serde_json.workspace = true

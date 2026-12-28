@@ -18,14 +18,22 @@
 //! up), `request_split_stack` (needs real item-instance minting, which
 //! nothing in the repo does yet), replication/AOI, and the Shard-sink
 //! payment behind `request_expand_container`.
+//!
+//! **An `ItemStackRef` can carry a rolled result** ([`def::RolledItem`])
+//! since this crate still owns no itemization system of its own — a
+//! caller rolls a tier and mods via `nexus_equipment::itemization` and
+//! hands the result to [`store::InventoryStore::spawn_rolled_world_item`],
+//! the sibling of `spawn_world_item` that attaches it. `rolled` rides
+//! along through pickup, transfer and re-drop like any other field on
+//! the stack; this crate never reads or branches on it.
 
 mod def;
 mod ledger;
 mod store;
 
 pub use def::{
-    Container, ContainerOwner, ContainerVisibility, DropSource, InventoryError, ItemStackRef,
-    LootWindow, StackPolicy,
+    Container, ContainerOwner, ContainerVisibility, DropSource, InventoryError, ItemRarityTier,
+    ItemStackRef, LootWindow, RolledItem, StackPolicy,
 };
 pub use ledger::{InventoryChain, InventoryEvent, InventoryEventKind};
 pub use store::InventoryStore;
@@ -69,6 +77,7 @@ mod tests {
                 .unwrap()
                 .slot(5)
                 .unwrap()
+                .as_ref()
                 .unwrap()
                 .item_instance_id,
             555
@@ -91,6 +100,7 @@ mod tests {
                 .unwrap()
                 .slot(0)
                 .unwrap()
+                .as_ref()
                 .unwrap()
                 .item_instance_id,
             1
@@ -131,6 +141,7 @@ mod tests {
                 .unwrap()
                 .slot(0)
                 .unwrap()
+                .as_ref()
                 .unwrap()
                 .item_instance_id,
             9
@@ -147,7 +158,10 @@ mod tests {
         assert!(store.container(bag).unwrap().slot(0).unwrap().is_none());
         let dropped = store.container(dropped_at).unwrap();
         assert_eq!(dropped.visibility, ContainerVisibility::Public);
-        assert_eq!(dropped.slot(0).unwrap().unwrap().item_instance_id, 3);
+        assert_eq!(
+            dropped.slot(0).unwrap().as_ref().unwrap().item_instance_id,
+            3
+        );
     }
 
     #[test]
@@ -159,7 +173,15 @@ mod tests {
         store.request_expand_container(bag, 30).unwrap();
         let container = store.container(bag).unwrap();
         assert_eq!(container.capacity(), 60);
-        assert_eq!(container.slot(0).unwrap().unwrap().item_instance_id, 3);
+        assert_eq!(
+            container
+                .slot(0)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .item_instance_id,
+            3
+        );
     }
 
     #[test]
@@ -192,6 +214,7 @@ mod tests {
                 .unwrap()
                 .slot(0)
                 .unwrap()
+                .as_ref()
                 .unwrap()
                 .item_instance_id,
             3
@@ -226,6 +249,7 @@ mod tests {
                 .unwrap()
                 .slot(0)
                 .unwrap()
+                .as_ref()
                 .unwrap()
                 .stack_count,
             15
@@ -260,6 +284,7 @@ mod tests {
                 .unwrap()
                 .slot(0)
                 .unwrap()
+                .as_ref()
                 .unwrap()
                 .stack_count,
             90
@@ -280,5 +305,82 @@ mod tests {
         // spawn, pickup, move, expand, drop's own internal re-spawn, drop
         assert_eq!(store.history().len(), 6);
         assert_eq!(store.verify_chain(), Ok(()));
+    }
+
+    #[test]
+    fn an_item_spawned_without_a_roll_has_none_and_one_spawned_with_a_roll_carries_it() {
+        let (mut store, _bag) = store_with_bag();
+        let plain = store.spawn_world_item(1, 1, DropSource::ChestOpen, None);
+        assert_eq!(
+            store
+                .container(plain)
+                .unwrap()
+                .slot(0)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .rolled,
+            None
+        );
+
+        let rolled = RolledItem {
+            tier: ItemRarityTier::Epic,
+            mod_ids: vec![11, 22, 33],
+        };
+        let world =
+            store.spawn_rolled_world_item(2, 1, DropSource::ChestOpen, None, Some(rolled.clone()));
+        assert_eq!(
+            store
+                .container(world)
+                .unwrap()
+                .slot(0)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .rolled,
+            Some(rolled)
+        );
+    }
+
+    #[test]
+    fn picking_up_and_re_dropping_a_rolled_item_carries_its_roll_through_both_hops() {
+        let (mut store, bag) = store_with_bag();
+        let rolled = RolledItem {
+            tier: ItemRarityTier::Legendary,
+            mod_ids: vec![7, 8, 9, 10],
+        };
+        let world =
+            store.spawn_rolled_world_item(42, 1, DropSource::ChestOpen, None, Some(rolled.clone()));
+
+        let picked = store.request_pickup_item(world, 7, bag, 0, 0).unwrap();
+        assert_eq!(picked.rolled, Some(rolled.clone()));
+        assert_eq!(
+            store
+                .container(bag)
+                .unwrap()
+                .slot(0)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .rolled,
+            Some(rolled.clone())
+        );
+
+        // Discarding it back onto the ground must not silently drop the
+        // roll — a real bug this field's own existence would otherwise
+        // introduce, since `request_drop_item` only had instance id and
+        // count to work with before this pass.
+        let dropped_at = store.request_drop_item(bag, 0).unwrap();
+        assert_eq!(
+            store
+                .container(dropped_at)
+                .unwrap()
+                .slot(0)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .rolled,
+            Some(rolled)
+        );
     }
 }

@@ -25,11 +25,51 @@ pub enum ContainerVisibility {
 /// One occupied slot. `stack_count` is `1` for anything non-stackable
 /// (design doc §2.1) — this crate takes the caller's word for what's
 /// stackable (see [`StackPolicy`]) rather than owning an `ItemDef`
-/// catalog of its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// catalog of its own. `rolled` is `None` for anything that was never
+/// rolled (ore, quest items, anything spawned before a caller had a
+/// result to attach) and `Some` for an item a caller rolled via
+/// `nexus_equipment::itemization` before spawning it — see `rolled`'s
+/// own doc comment for why this crate stores the roll's *result*
+/// rather than depending on that crate to produce one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ItemStackRef {
     pub item_instance_id: ItemInstanceId,
     pub stack_count: u32,
+    pub rolled: Option<RolledItem>,
+}
+
+/// This crate's own mirror of `nexus_equipment::ItemRarityTier` — same
+/// six variants, same order. `nexus_inventory` deliberately depends on
+/// nothing but `serde`/`bincode`/`sha2`/`thiserror` (see this crate's
+/// own `Cargo.toml` comment): an item is an opaque `ItemInstanceId`
+/// here, and taking a dependency on `nexus_equipment` just to name the
+/// tier a particular instance rolled at would break that boundary for
+/// one field. Mirroring the shape instead is the same choice this
+/// codebase already made for `nexus_net::ClaimOwner` next to
+/// `nexus_social::GroupRef`, and `nexus_claims::CellId` next to
+/// `nexus_world::ChunkCoord` — a caller that actually owns both crates
+/// (`nexus_server`) translates between the two at the boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ItemRarityTier {
+    Common,
+    Uncommon,
+    Rare,
+    Epic,
+    Legendary,
+    Relic,
+}
+
+/// A caller-rolled result, attached to the instance it was rolled for.
+/// `mod_ids` are opaque — this crate has no `WeaponModDef`/`ArmorModDef`
+/// catalog to look them up in, the same "take the caller's word for it"
+/// discipline [`StackPolicy`] already uses for stackability. Carrying
+/// zero mod ids is valid (a `Common`-tier roll has no affixes, per
+/// `nexus_equipment::itemization::affix_count_for_tier`) and distinct
+/// from `rolled: None` (never rolled at all, e.g. raw ore).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RolledItem {
+    pub tier: ItemRarityTier,
+    pub mod_ids: Vec<u32>,
 }
 
 /// A caller-supplied answer to "is this item stackable, and to what

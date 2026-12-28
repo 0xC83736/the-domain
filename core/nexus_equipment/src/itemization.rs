@@ -19,16 +19,17 @@
 //! dependency (this crate still depends on nothing but
 //! `serde`/`thiserror`).
 //!
-//! **What this doesn't do:** decide which real item drops, at what
-//! rate, or attach a rolled result to a specific item instance —
-//! `nexus_inventory::ItemStackRef` only carries a count, with no field
-//! yet for "which mods are rolled onto this instance." Giving it one is
-//! its own follow-on slice once a caller (a loot-drop or crafting
-//! chokepoint) actually needs to persist a rolled item, not something
-//! to retrofit as a side effect of this one — the same "selection
-//! algorithm first, wiring into a real creation flow second" split
-//! `nexus_worldgen::population` (PR #65) and its `nexus_server` wiring
-//! (PR #66) already used.
+//! **What this doesn't do:** decide which real item drops, or at what
+//! rate. `nexus_inventory::ItemStackRef` can carry a rolled result now
+//! (`RolledItem`, PR #73) and `nexus_server`'s `spawn_rolled_weapon_item`/
+//! `spawn_rolled_armor_item` call through to this module and attach the
+//! result — but nothing yet calls *those* from a kill or a chest, since
+//! no loot-table roller exists to decide which enemy/chest rolls at
+//! what tier weights over which mod catalog in the first place. That's
+//! content/design, left for its own pass once it's decided, the same
+//! "selection algorithm first, wiring into a real creation flow second"
+//! split `nexus_worldgen::population` (PR #65) and its `nexus_server`
+//! wiring (PR #66) already used.
 //!
 //! **Relics are structurally excluded**, not just a tier that happens
 //! to never get picked: `economy-system.md` §4 is explicit that a Relic
