@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 16;
+pub const PROTOCOL_VERSION: u64 = 17;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -58,6 +58,21 @@ pub enum DamageType {
     /// Ignores armor entirely — resolves to zero resist whatever the
     /// target wears.
     True,
+}
+
+/// A player's armor slot (`nexus_equipment::ArmorSlot`), mirrored here
+/// rather than depending on that crate from the wire layer — same
+/// reasoning as [`DamageType`].
+#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArmorSlot {
+    Head,
+    Chest,
+    Shoulders,
+    Arms,
+    Hands,
+    Legs,
+    Feet,
+    Back,
 }
 
 /// A container id (`nexus_inventory::ContainerId`), likewise kept local
@@ -174,14 +189,16 @@ pub enum Request {
     /// target's position likewise comes from the server's own NPC
     /// instance, not this request.
     ///
-    /// `damage`/`range_cm`/`damage_type` describe the weapon's hit,
-    /// taken from the client as-is: there is no `EquipmentComponent`
-    /// store yet (`nexus_equipment`, ADR-021) for the server to resolve
-    /// a player's actually-equipped weapon stats itself, so this is a
-    /// trust-the-client placeholder, same as `HitContext`'s own doc
-    /// comment already flags for hit validation in general. Replacing it
-    /// with the server's own resolved weapon stats is a data-source swap
-    /// once that store exists, not a reshape of this request.
+    /// `damage`/`range_cm`/`damage_type` describe the weapon's hit, same
+    /// shape since ADR-020. Now that an `EquipmentComponent` store
+    /// exists (`nexus_equipment`, ADR-026), the data-source swap this
+    /// doc comment named as a follow-up has happened for a player with
+    /// something equipped: the server resolves its own weapon stats
+    /// through [`Request::EquipWeapon`]'s store and ignores these three
+    /// fields entirely. They're kept only for a player who has never
+    /// equipped anything, where they're still the ADR-020
+    /// trust-the-client placeholder — there's nothing server-side yet
+    /// to check them against (no accepted "unarmed" stat block either).
     ResolveHit {
         target: NpcInstanceId,
         damage: f32,
@@ -294,6 +311,42 @@ pub enum Request {
     /// timer exists), or the sender is too far from its placed
     /// position to reach it.
     OpenChest(String),
+    /// Equips whatever is in the sender's own bag slot `bag_slot` into
+    /// their one weapon slot (`nexus_equipment`/`nexus_inventory`,
+    /// ADR-026), vacating that bag slot. Whatever was equipped there
+    /// before is handed back into the now-empty `bag_slot` — not lost —
+    /// since equipping and unequipping never destroys an item, only
+    /// moves it between a bag slot and an equip slot (inventory doc §3).
+    /// Once something is equipped, `ResolveHit`'s own doc comment
+    /// explains how it changes that request's behavior. Answered as
+    /// [`Response::Ok`]. Refused if `bag_slot` is empty, or its item
+    /// isn't a known weapon in the realm's installed item catalog.
+    EquipWeapon { bag_slot: u16 },
+    /// The reverse of [`Request::EquipWeapon`]: clears the sender's
+    /// weapon slot and hands it back into their own bag slot
+    /// `destination_slot`. Answered as [`Response::Ok`]. Refused if
+    /// nothing was equipped, or `destination_slot` is already occupied
+    /// (the weapon stays equipped either way — same "refuse without
+    /// losing anything" shape `MoveItem`'s own occupied-destination
+    /// refusal already has).
+    UnequipWeapon { destination_slot: u16 },
+    /// [`Request::EquipWeapon`]'s armor sibling: equips whatever is in
+    /// bag slot `bag_slot` into whichever armor slot its own catalog
+    /// entry names (`nexus_equipment`, ADR-026) — the caller never picks
+    /// the slot, same as a mod's own `slot_type` deciding its own
+    /// socket. Whatever was equipped in that slot before is handed back
+    /// into `bag_slot`, same swap `EquipWeapon` makes. Answered as
+    /// [`Response::Ok`]. Refused if `bag_slot` is empty, or its item
+    /// isn't a known armor piece in the realm's installed item catalog.
+    EquipArmor { bag_slot: u16 },
+    /// [`Request::UnequipWeapon`]'s armor sibling: clears armor slot
+    /// `slot` and hands it back into bag slot `destination_slot`.
+    /// Answered as [`Response::Ok`]. Refused if that slot was already
+    /// empty, or `destination_slot` is already occupied.
+    UnequipArmor {
+        slot: ArmorSlot,
+        destination_slot: u16,
+    },
 }
 
 /// One sphere edit to a sandbox zone, named by its persistence id
@@ -922,6 +975,38 @@ mod tests {
             chest_id: "regolith_crate_1".to_string(),
         });
         assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+    }
+
+    #[test]
+    fn equipment_requests_round_trip() {
+        let m = ClientMessage::Request {
+            id: 15,
+            request: Request::EquipWeapon { bag_slot: 2 },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 16,
+            request: Request::UnequipWeapon {
+                destination_slot: 4,
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 17,
+            request: Request::EquipArmor { bag_slot: 1 },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 18,
+            request: Request::UnequipArmor {
+                slot: ArmorSlot::Chest,
+                destination_slot: 5,
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
     }
 
     #[test]

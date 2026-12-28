@@ -16,9 +16,16 @@
 //! here: there's still no per-instance rolled-item state to be
 //! authoritative over (see [`itemization`]'s module doc for exactly
 //! what that would still need).
+//!
+//! **The per-player equipped-gear store** (`EquipmentComponent`) this
+//! module doc's own opening paragraph named as deferred — "there is no
+//! mutable authoritative state yet for a chokepoint to guard" — now
+//! exists: see [`equipment`] (ADR-026) for what it covers and what it
+//! deliberately still leaves out.
 
 mod armor;
 mod common;
+pub mod equipment;
 pub mod itemization;
 mod weapon;
 
@@ -27,6 +34,7 @@ pub use armor::{
     ArmorTable, ArmorTableError, ArmorWeightClass, EquipError as ArmorEquipError,
 };
 pub use common::{ItemRarityTier, ModSlot, ModSlotType, Modifier};
+pub use equipment::{EquipmentError, EquipmentStore, EquippedLoadout};
 pub use weapon::{
     resolve_weapon_stats, DamageType, EquipError as WeaponEquipError, WeaponClass, WeaponDef,
     WeaponModDef, WeaponStatBlock, WeaponStatField, WeaponTable, WeaponTableError,
