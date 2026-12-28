@@ -7,19 +7,133 @@
 //! about each change and sees whom (area of interest, ADR-009). The ECS
 //! world and the persistence tier move in behind the same `Realm` interface
 //! later.
+//!
+//! Seven gameplay-system chokepoint crates are wired into a live server so
+//! far: `nexus_economy`/`nexus_claims` (`ClaimCell` spends real Shards
+//! through `nexus_economy::Ledger` and records real ownership through
+//! `nexus_claims::ClaimStore`, rather than the free, zone-unaware
+//! `HashMap<CellRef, PlayerId>` this crate used before), `nexus_progression`/
+//! `nexus_quests` (`UnlockNode`, `AcceptQuest` and `TurnInQuest`),
+//! `nexus_combat` (`ResolveHit`, settling damage, armor mitigation and kill
+//! rewards through `nexus_combat::CombatStore`), `nexus_inventory`
+//! (`MoveItem`, `PickupItem`, `DropItem` through `nexus_inventory::InventoryStore`),
+//! `nexus_social`'s party half (`CreateParty`, `InviteToParty`,
+//! `LeaveParty` through `nexus_social::SocialStore`), and now
+//! `nexus_claims`'s upkeep and release chokepoints too (`PayClaimUpkeep`,
+//! `ReleaseClaim`). The guild half of `nexus_social`, and ore yield
+//! (`nexus_claims`'s own remaining piece, which is waiting on a
+//! not-yet-built `nexus_worldgen` chokepoint) are still not wired here;
+//! this is still a narrow, incremental slice, not the whole job.
+//! Known limits of what's wired so far, to revisit as the next chokepoint
+//! gets wired in:
+//! - One realm, one `ClaimStore`: `CellId` has no zone field, so two
+//!   zones in the same realm with overlapping cell coordinates would
+//!   collide. Every launch realm currently defines exactly one sandbox
+//!   zone, so this is safe today but not a real invariant.
+//! - Claim ownership is always `GroupRef::Player` here — a party now
+//!   exists to own one (`nexus_social`'s party half is wired), but
+//!   nothing yet lets `ClaimCell` stake on a party's or guild's behalf
+//!   (mining doc §14) rather than the staking player's own; that's a
+//!   `ClaimCell` reshape this slice deliberately doesn't do.
+//! - Ore yield isn't exposed over the network: it's waiting on a
+//!   not-yet-built `nexus_worldgen` chokepoint to populate
+//!   `ClaimStore`'s deposit map for real (`register_deposit` is a
+//!   stand-in any caller can use, but nothing calls it at realm-gen
+//!   time yet). `PayClaimUpkeep` and `ReleaseClaim` are wired, so
+//!   upkeep and release are no longer part of this gap.
+//! - `PayClaimUpkeep`'s Shard cost ([`CLAIM_UPKEEP_COST_SHARDS`]) and
+//!   extension period ([`CLAIM_UPKEEP_PERIOD_EPOCHS`]) are both flat,
+//!   server-chosen placeholders, same spirit as `CLAIM_STAKE_COST_SHARDS`
+//!   — `nexus_claims` itself doesn't gate who may pay a claim's upkeep
+//!   on being its owner, so any player can.
+//! - `nexus_progression`'s skill tree, `nexus_quests`' quest table and
+//!   `nexus_combat`'s enemy table are all empty by default
+//!   ([`RealmState::new`]): the design docs' actual trees, quests and
+//!   NPCs are content to author, not this crate's job to invent, so a
+//!   realm has nothing to unlock, accept or fight until
+//!   [`RealmState::with_skill_tree`]/[`RealmState::with_quests`]/
+//!   [`RealmState::with_enemies`] installs some, and nothing spawns an
+//!   `NpcInstance` at runtime yet either — [`RealmState::spawn_npc`] is a
+//!   direct passthrough for tests/tooling, not a worldgen-driven spawn
+//!   loop. `request_respec_node` and party-shared quest objective
+//!   progress (needs `nexus_social`) aren't exposed over the network
+//!   either, only unlock/accept/turn-in.
+//! - `ResolveHit` trusts the client for the hit's damage/range/damage
+//!   type: there is no `EquipmentComponent` store yet (`nexus_equipment`,
+//!   ADR-021 — a leaf crate with no chokepoint of its own to wire, since
+//!   there's no per-player equipped-gear state for one to guard) for the
+//!   server to resolve a player's actually-equipped weapon stats itself.
+//!   Only the target's position (read from the server's own `NpcInstance`)
+//!   and the attacker's position (read from the realm's own last-accepted
+//!   move, same as `EditTerrain`) are server-authoritative here.
+//! - A kill is broadcast to nearby players ([`Notice::NpcKilled`]) so the
+//!   NPC visibly despawns for everyone, not just its killer; a
+//!   non-lethal hit is not — NPC health isn't synced to observers at all
+//!   yet (no snapshot entry for NPCs, unlike players).
+//! - Each player's personal bag is created lazily, on first use, at a
+//!   flat default capacity ([`DEFAULT_BAG_CAPACITY`]) — there's no
+//!   character-creation/starting-kit flow yet to size or seed it from.
+//!   Only a bag is wired; `nexus_inventory`'s bank container, its
+//!   `request_transfer_item` chokepoint (bag↔bank moves) and its
+//!   `request_expand_container` chokepoint (needs a Shard cost decided
+//!   first, same as claim staking) aren't exposed over the network yet.
+//!   `PickupItem` checks the sender's own (server-known) position
+//!   against the drop's tracked position — [`PICKUP_RANGE_CM`] — but
+//!   nothing yet checks that a drop's loot window admits this player
+//!   (every drop this crate creates has none, so every drop is public
+//!   immediately); nothing yet calls `nexus_inventory::spawn_world_item`
+//!   from a kill or a chest, either — no loot-table roller exists to
+//!   decide what a kill or chest should actually contain
+//!   (`nexus_combat::KillReceipt::loot_table_id` is carried through but
+//!   not resolved into real items anywhere yet). [`RealmState::spawn_world_item`]
+//!   is a direct passthrough for tests/tooling, not that roller.
+//! - The Shard wallet, claim store, skill-tree state, quest log, combat
+//!   store, inventory store and social store are all in-memory only,
+//!   same as the claims they replace were — persisting them alongside
+//!   the zone edit logs `save()` already handles is a follow-up.
+//! - Only the party half of `nexus_social` is wired: `CreateParty`,
+//!   `InviteToParty` and `LeaveParty`. The guild half (`request_create_guild`
+//!   and its own invite/kick/rank-change chokepoints) isn't exposed over
+//!   the network yet — it needs a charter-cost decision first, the same
+//!   kind of gap `nexus_inventory`'s `request_expand_container` has.
+//!   Neither is the quest-sharing extension (`SocialStore::share_objective_progress`,
+//!   which needs hooking into `AcceptQuest`/`TurnInQuest`/`ResolveHit`'s
+//!   quest-progress calls to actually fan progress out to a party) or
+//!   `loot_attribution_target` (which `ResolveHit`'s kill payout doesn't
+//!   consult yet — every kill still credits only the player who landed
+//!   the hit). Party/guild claim ownership (mining doc §14) still isn't
+//!   wired either, for the same reason this module's claims section
+//!   above already names. [`RealmState::player_parties`] exists only
+//!   because `nexus_social::SocialStore` has no public "this player's
+//!   current party" lookup of its own (`party_of` is private to that
+//!   crate) — the same reason [`RealmState::world_item_positions`]
+//!   exists beside `nexus_inventory`.
 
 pub mod movement;
 pub mod terrain;
 
 pub use movement::MoveRules;
+pub use nexus_economy::Reason;
 pub use nexus_physics::{CollisionWorld, MoveParams};
 
+use nexus_claims::{CellId, ClaimError, ClaimStore, OreTable, DEFAULT_UPKEEP_GRACE_EPOCHS};
+use nexus_combat::{
+    CombatError, CombatStore, EnemyId, EnemyTable, HitContext, NpcInstanceId, WeaponHit,
+};
+use nexus_economy::{EconomyError, Ledger};
+use nexus_inventory::{
+    ContainerId, ContainerOwner, ContainerVisibility, DropSource, InventoryError, InventoryStore,
+};
 use nexus_net::{
-    look_hash, CellRef, ClaimOutcome, MoveReport, MoveState, Notice, Outgoing, PlayerId,
-    PlayerSnapshot, Realm, Request, Response, TerrainEdit, MAX_LOOK_BYTES, MOVE_AIRBORNE,
-    ZONE_EDITS_PER_NOTICE,
+    look_hash, CellRef, ClaimGroup as WireClaimGroup, ClaimOutcome, ClaimOwner as WireClaimOwner,
+    DamageType as WireDamageType, GuildRank as WireGuildRank, KillOutcome, MoveReport, MoveState,
+    Notice, Outgoing, PlayerId, PlayerSnapshot, Realm, Request, Response, TerrainEdit,
+    MAX_LOOK_BYTES, MOVE_AIRBORNE, ZONE_EDITS_PER_NOTICE,
 };
 use nexus_physics::{CharacterState, MoveInput, MoveMode};
+use nexus_progression::{ProgressionStore, SkillTreeTable};
+use nexus_quests::{LevelTable, QuestEventKind, QuestStore, QuestTable};
+use nexus_social::{GroupRef, GuildRank, PartyId, SocialStore};
 use nexus_world::{ChunkCoord, ChunkRange};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -27,6 +141,42 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use terrain::ZoneState;
+
+/// Shards a claim stake costs. A placeholder tuning value — the mining
+/// doc's §4 names Shards-for-claims and a Standing-gated discount as the
+/// design, not a number; this is picked to be "a little more than a
+/// single quest reward" until the economy's faucets are wired in and can
+/// be balanced against it for real.
+pub const CLAIM_STAKE_COST_SHARDS: u64 = 50;
+
+/// Real-time seconds one claim epoch spans, for upkeep/grace-period
+/// purposes. A placeholder (one real day) until the project settles on
+/// a real in-game calendar; `RealmState::now_epoch` is the one place
+/// this constant is read, so changing the definition of an epoch later
+/// only touches this.
+pub const CLAIM_EPOCH_SECONDS: f64 = 24.0 * 60.0 * 60.0;
+
+/// Shards one `PayClaimUpkeep` costs. A placeholder tuning value, same
+/// spirit as [`CLAIM_STAKE_COST_SHARDS`]: a flat "property tax" figure
+/// cheaper than the initial stake, until the economy's faucets are
+/// wired in and can be balanced against it for real.
+pub const CLAIM_UPKEEP_COST_SHARDS: u64 = 10;
+
+/// Epochs one `PayClaimUpkeep` extends a claim's paid-through epoch by,
+/// from whichever is later: now, or the claim's current paid-through
+/// epoch (so paying early never shortens what's already banked). A
+/// placeholder tuning value — the design doc names upkeep as a recurring
+/// sink (§4) without a cadence, so this is picked to comfortably outlast
+/// [`DEFAULT_UPKEEP_GRACE_EPOCHS`], not a doc-confirmed number.
+pub const CLAIM_UPKEEP_PERIOD_EPOCHS: u64 = 30;
+
+/// Shards a guild charter costs (`CreateGuild`). A placeholder tuning
+/// value, same spirit as [`CLAIM_STAKE_COST_SHARDS`]: a flat figure a
+/// bit steeper than a claim stake, since a guild is a standing
+/// commitment several players share rather than one player's plot —
+/// `party-guild-social-system.md` §3 names a charter cost without a
+/// number, so this isn't a doc-confirmed figure either.
+pub const GUILD_CHARTER_COST_SHARDS: u64 = 200;
 
 /// A sandbox zone as the server sees it: where its claim cells are, and
 /// how to build its terrain.
@@ -133,6 +283,14 @@ pub const MAX_FRAME_S: f32 = 0.5;
 /// Fastest a player may edit terrain, edits per second.
 pub const MAX_EDITS_PER_S: f64 = 20.0;
 
+/// A personal bag's slot count when [`RealmState::bag_of`] creates one
+/// lazily, on first use — a placeholder until a character-creation/
+/// starting-kit flow exists to size and seed it instead.
+pub const DEFAULT_BAG_CAPACITY: u32 = 30;
+/// Farthest from a world-loot drop's tracked position a player may stand
+/// to pick it up — plausibility-checked, same spirit as [`EDIT_REACH_CM`].
+pub const PICKUP_RANGE_CM: f32 = 500.0;
+
 /// A player the realm has seen move.
 #[derive(Clone, Copy, Debug)]
 struct Player {
@@ -154,7 +312,46 @@ struct Player {
 /// A realm's claims, terrain, and where its players are.
 pub struct RealmState {
     def: RealmDef,
-    claims: HashMap<CellRef, PlayerId>,
+    /// Real claim ownership and the staking/upkeep/release chokepoints
+    /// (ADR-025) — see this module's doc comment for what isn't wired
+    /// here yet (upkeep, release, ore yield, party/guild ownership).
+    claims: ClaimStore,
+    /// Every player's Shard wallet and the hash-chained ledger behind it
+    /// (ADR-017). Shared by every chokepoint this realm wires in that
+    /// touches Shards, `ClaimStore::request_claim_cell` first among them.
+    economy: Ledger,
+    /// Skill trees and every player's unlocked nodes/skill points
+    /// (ADR-018) — empty tree by default, see this module's doc comment.
+    progression: ProgressionStore,
+    /// Quests, XP/leveling and every player's quest log (ADR-019) —
+    /// empty quest table by default, see this module's doc comment.
+    quests: QuestStore,
+    /// The enemy table, every spawned NPC, and damage/kill resolution
+    /// (ADR-020) — empty enemy table by default, see this module's doc
+    /// comment.
+    combat: CombatStore,
+    /// Every container (bags, world-loot drops) and the chokepoints that
+    /// mutate them (ADR-023) — no bank containers wired yet, see this
+    /// module's doc comment.
+    inventory: InventoryStore,
+    /// Each player's personal bag, created lazily on first use (see
+    /// [`RealmState::bag_of`]).
+    bags: HashMap<PlayerId, ContainerId>,
+    /// Where each live world-loot drop is, so `PickupItem` can check
+    /// reach and a despawn notice can reach the right audience —
+    /// `nexus_inventory` itself tracks no position for a container (see
+    /// this module's doc comment).
+    world_item_positions: HashMap<ContainerId, [f32; 3]>,
+    /// Parties and guilds and the chokepoints that mutate them
+    /// (ADR-024) — only the party half is wired here, see this module's
+    /// doc comment.
+    social: SocialStore,
+    /// Each player's current party, if any — `nexus_social` itself has
+    /// no public lookup for "this player's current party" (its own
+    /// `party_of` is private to that crate), so this mirrors it here,
+    /// the same reason [`RealmState::world_item_positions`] exists
+    /// beside `nexus_inventory`.
+    player_parties: HashMap<PlayerId, PartyId>,
     /// Players who have reported a move.
     players: HashMap<PlayerId, Player>,
     radius: u32,
@@ -219,6 +416,57 @@ fn zone_chunk_key(zone: usize, chunk: [i32; 3]) -> u64 {
     ((zone as u64) << 32) | ((chunk[0] as u64) << 16) | ((chunk[1] as u64) << 8) | chunk[2] as u64
 }
 
+/// A `nexus_net::CellRef`'s coordinates as the `nexus_claims` crate's
+/// own key type. Drops the zone name — see this module's doc comment on
+/// the one-`ClaimStore`-per-realm assumption that makes that safe today.
+fn cell_id_of(cell: &CellRef) -> CellId {
+    CellId::new(cell.cell[0], cell.cell[1], cell.cell[2])
+}
+
+/// `nexus_social::GroupRef` as the wire's [`WireClaimOwner`] — same
+/// mirrored-enum reasoning as [`damage_type_of`] below, just in the
+/// other direction (gameplay type to wire type, since a response or
+/// notice is what needs to report an owner).
+fn claim_owner_of(owner: GroupRef) -> WireClaimOwner {
+    match owner {
+        GroupRef::Player(id) => WireClaimOwner::Player(id),
+        GroupRef::Party(id) => WireClaimOwner::Party(id),
+        GroupRef::Guild(id) => WireClaimOwner::Guild(id),
+    }
+}
+
+/// The wire's [`WireClaimGroup`] (from `ClaimCellFor`) as a
+/// `nexus_social::GroupRef` — always `Party` or `Guild`, never
+/// `Player`: staking for yourself is plain `ClaimCell`, which builds
+/// its own `GroupRef::Player` directly rather than through this.
+fn group_ref_of(group: &WireClaimGroup) -> GroupRef {
+    match *group {
+        WireClaimGroup::Party(id) => GroupRef::Party(id),
+        WireClaimGroup::Guild(id) => GroupRef::Guild(id),
+    }
+}
+
+/// The wire's [`WireDamageType`] as `nexus_combat`'s own (re-exported
+/// from `nexus_equipment`) — kept as two separate enums rather than one
+/// shared type so the wire layer never depends on a gameplay crate (see
+/// this module's doc comment's reasoning for `NodeId`/`QuestId` staying
+/// plain integers; a damage type needs its variants, not just an id, so
+/// it's a mirrored enum instead of a mirrored alias).
+fn damage_type_of(d: WireDamageType) -> nexus_combat::DamageType {
+    use nexus_combat::DamageType as D;
+    match d {
+        WireDamageType::Slash => D::Slash,
+        WireDamageType::Pierce => D::Pierce,
+        WireDamageType::Blunt => D::Blunt,
+        WireDamageType::Fire => D::Fire,
+        WireDamageType::Frost => D::Frost,
+        WireDamageType::Shock => D::Shock,
+        WireDamageType::Arcane => D::Arcane,
+        WireDamageType::Radiation => D::Radiation,
+        WireDamageType::True => D::True,
+    }
+}
+
 impl RealmState {
     pub fn new(def: RealmDef) -> Self {
         let zones = def
@@ -234,7 +482,26 @@ impl RealmState {
             .collect();
         Self {
             def,
-            claims: HashMap::new(),
+            claims: ClaimStore::new(OreTable::default()),
+            economy: Ledger::new(),
+            // Empty by default: no skill tree or quest content is
+            // authored yet (see this module's doc comment). An empty
+            // `Vec` always validates, so these never fail.
+            progression: ProgressionStore::new(
+                SkillTreeTable::build(Vec::new()).expect("an empty skill tree always validates"),
+            ),
+            quests: QuestStore::new(
+                QuestTable::build(Vec::new()).expect("an empty quest table always validates"),
+                LevelTable::new(1),
+            ),
+            combat: CombatStore::new(
+                EnemyTable::build(Vec::new()).expect("an empty enemy table always validates"),
+            ),
+            inventory: InventoryStore::new(),
+            bags: HashMap::new(),
+            world_item_positions: HashMap::new(),
+            social: SocialStore::new(),
+            player_parties: HashMap::new(),
             players: HashMap::new(),
             radius: DEFAULT_INTEREST_RADIUS,
             clock: 0.0,
@@ -273,6 +540,83 @@ impl RealmState {
             self.remesh(i, all);
         }
         self
+    }
+
+    /// Installs this realm's skill tree, replacing the empty one
+    /// [`RealmState::new`] starts with. Any player state already recorded
+    /// against the old tree (unlocks, skill points) is kept as-is —
+    /// installing a tree mid-flight is a test/tooling convenience, not a
+    /// live content-reload story (that's a separate follow-up).
+    pub fn with_skill_tree(mut self, tree: SkillTreeTable) -> Self {
+        self.progression = ProgressionStore::new(tree);
+        self
+    }
+
+    /// Installs this realm's quest table and level curve, replacing the
+    /// empty ones [`RealmState::new`] starts with. Same caveat as
+    /// [`RealmState::with_skill_tree`] about player state already
+    /// recorded.
+    pub fn with_quests(mut self, quests: QuestTable, levels: LevelTable) -> Self {
+        self.quests = QuestStore::new(quests, levels);
+        self
+    }
+
+    /// Installs this realm's enemy table, replacing the empty one
+    /// [`RealmState::new`] starts with. Any NPC already spawned against
+    /// the old table is kept as-is — same caveat as
+    /// [`RealmState::with_skill_tree`].
+    pub fn with_enemies(mut self, enemies: EnemyTable) -> Self {
+        self.combat = CombatStore::new(enemies);
+        self
+    }
+
+    /// Spawns an NPC from this realm's enemy table. Not a network
+    /// request — spawning is a worldgen/server-tick concern (design doc
+    /// §4), not something a client asks for, and no such loop calls this
+    /// yet (see this module's doc comment); it exists today for
+    /// tests/tooling and as the hook a real spawn system will call once
+    /// one exists.
+    pub fn spawn_npc(
+        &mut self,
+        enemy_id: EnemyId,
+        chunk: ChunkCoord,
+        pos: [f32; 3],
+    ) -> Result<NpcInstanceId, CombatError> {
+        self.combat.spawn_npc(enemy_id, chunk, pos)
+    }
+
+    /// This player's personal bag, creating one at [`DEFAULT_BAG_CAPACITY`]
+    /// the first time it's needed (see this module's doc comment on why
+    /// there's no earlier, sized/seeded creation point yet).
+    fn bag_of(&mut self, player: PlayerId) -> ContainerId {
+        *self.bags.entry(player).or_insert_with(|| {
+            self.inventory.create_container(
+                ContainerOwner::Player(player),
+                DEFAULT_BAG_CAPACITY,
+                ContainerVisibility::Private,
+            )
+        })
+    }
+
+    /// Puts an item on the ground at `pos`, publicly lootable
+    /// immediately (no loot window). Not a network request — nothing yet
+    /// decides *what* a kill or a chest should drop (see this module's
+    /// doc comment); it exists today for tests/tooling and as the hook a
+    /// real loot-table roller will call once one exists.
+    pub fn spawn_world_item(
+        &mut self,
+        item_instance_id: nexus_inventory::ItemInstanceId,
+        stack_count: u32,
+        pos: [f32; 3],
+    ) -> ContainerId {
+        let drop = self.inventory.spawn_world_item(
+            item_instance_id,
+            stack_count,
+            DropSource::ChestOpen,
+            None,
+        );
+        self.world_item_positions.insert(drop, pos);
+        drop
     }
 
     /// Loads the zones' saved edit logs from `dir`, and saves them there
@@ -440,12 +784,123 @@ impl RealmState {
         &self.def
     }
 
+    /// The cell's owner, if it's an individual player — `None` for an
+    /// unclaimed cell, and also (for now — see this module's doc
+    /// comment) for a party/guild-owned one, since those aren't
+    /// resolvable to one player id without `nexus_social` wired in.
     pub fn owner(&self, cell: &CellRef) -> Option<PlayerId> {
-        self.claims.get(cell).copied()
+        match self.claims.claim(cell_id_of(cell)).map(|c| c.owner)? {
+            GroupRef::Player(p) => Some(p),
+            GroupRef::Party(_) | GroupRef::Guild(_) => None,
+        }
     }
 
     pub fn claim_count(&self) -> usize {
         self.claims.len()
+    }
+
+    /// This realm's claim epoch, derived from its clock — see
+    /// `CLAIM_EPOCH_SECONDS`.
+    fn now_epoch(&self) -> u64 {
+        (self.clock / CLAIM_EPOCH_SECONDS) as u64
+    }
+
+    /// Stakes `cell` for `owner` — an individual player (`ClaimCell`) or
+    /// a party/guild (`ClaimCellFor`, once the caller has confirmed
+    /// `player` is a member). Shard cost is always paid from `player`'s
+    /// own wallet (`nexus_claims::request_claim_cell`'s owner/payer
+    /// split), whoever `owner` names. "Already yours" means this exact
+    /// `owner` already holds it — not just that `player` belongs to the
+    /// group that does — which keeps the semantics the same whether
+    /// `owner` is a player, a party or a guild.
+    fn try_claim_cell(
+        &mut self,
+        player: PlayerId,
+        cell: &CellRef,
+        owner: GroupRef,
+    ) -> (Response, Vec<Outgoing>) {
+        let Some(zone) = self.def.zones.iter().find(|z| z.id == cell.zone) else {
+            let reason = format!("{} has no sandbox zone {}", self.def.realm, cell.zone);
+            return (Response::Refused { reason }, Vec::new());
+        };
+        if !zone.contains(cell.cell) {
+            let reason = format!("{} has no cell {:?}", cell.zone, cell.cell);
+            return (Response::Refused { reason }, Vec::new());
+        }
+        let cell_id = cell_id_of(cell);
+        let now_epoch = self.now_epoch();
+        if let Some(existing) = self.claims.claim(cell_id) {
+            let active =
+                now_epoch <= existing.upkeep_paid_through_epoch + DEFAULT_UPKEEP_GRACE_EPOCHS;
+            if active {
+                return if existing.owner == owner {
+                    (Response::ClaimCell(ClaimOutcome::AlreadyYours), Vec::new())
+                } else {
+                    (
+                        Response::ClaimCell(ClaimOutcome::ClaimedByOther {
+                            owner: claim_owner_of(existing.owner),
+                        }),
+                        Vec::new(),
+                    )
+                };
+            }
+            // Past its grace period: fall through to request_claim_cell,
+            // which records the lapse itself and lets this request
+            // restake it.
+        }
+        match self.claims.request_claim_cell(
+            &mut self.economy,
+            cell_id,
+            owner,
+            player,
+            CLAIM_STAKE_COST_SHARDS,
+            now_epoch,
+        ) {
+            Ok(()) => {
+                let at = self.chunk_of(cell).unwrap_or_default();
+                let notice = Notice::CellClaimed {
+                    cell: cell.clone(),
+                    owner: claim_owner_of(owner),
+                };
+                (
+                    Response::ClaimCell(ClaimOutcome::Granted),
+                    vec![Outgoing {
+                        to: self.audience(at),
+                        notice,
+                    }],
+                )
+            }
+            Err(ClaimError::Economy(EconomyError::InsufficientBalance { have, need })) => (
+                Response::Refused {
+                    reason: format!("claiming costs {need} Shards; you have {have}"),
+                },
+                Vec::new(),
+            ),
+            Err(e) => (
+                Response::Refused {
+                    reason: e.to_string(),
+                },
+                Vec::new(),
+            ),
+        }
+    }
+
+    /// Credits `player`'s wallet. The entry point a quest reward, vendor
+    /// sellback or other faucet will call once those systems are wired
+    /// in here too — nothing else is permitted to credit a wallet
+    /// directly (ADR-017's `Ledger::apply` is the one chokepoint).
+    pub fn credit_shards(
+        &mut self,
+        player: PlayerId,
+        amount: u64,
+        reason: Reason,
+    ) -> Result<(), EconomyError> {
+        self.economy.apply(None, Some(player), amount, reason)?;
+        Ok(())
+    }
+
+    pub fn shard_balance(&self, player: PlayerId) -> u64 {
+        self.economy.balance(player)
     }
 
     /// The look hash `player` has set, if any.
@@ -533,18 +988,23 @@ impl RealmState {
             return Vec::new();
         }
         let radius = self.radius;
+        // One zone per realm today (see this module's doc comment), so
+        // the single zone's id is every claim's zone.
+        let zone_id = self.def.zones.first().map(|z| z.id.clone());
         let mut entered: Vec<Outgoing> = self
             .claims
             .iter()
-            .filter_map(|(cell, owner)| {
-                let at = self.chunk_of(cell)?;
+            .filter_map(|(cell_id, claim)| {
+                let owner = claim_owner_of(claim.owner);
+                let cell = CellRef {
+                    zone: zone_id.clone()?,
+                    cell: [cell_id.x, cell_id.y, cell_id.z],
+                };
+                let at = self.chunk_of(&cell)?;
                 let was_near = before.is_some_and(|b| b.within(at, radius));
                 (now.within(at, radius) && !was_near).then(|| Outgoing {
                     to: vec![player],
-                    notice: Notice::CellClaimed {
-                        cell: cell.clone(),
-                        owner: *owner,
-                    },
+                    notice: Notice::CellClaimed { cell, owner },
                 })
             })
             .collect();
@@ -711,38 +1171,551 @@ impl Realm for RealmState {
             }
             Request::EditTerrain(edit) => self.edit_terrain(player, edit),
             Request::SyncZone(zone) => self.sync_zone(player, zone),
-            Request::ClaimCell(cell) => {
-                let Some(zone) = self.def.zones.iter().find(|z| z.id == cell.zone) else {
+            Request::ClaimCell(cell) => self.try_claim_cell(player, cell, GroupRef::Player(player)),
+            Request::ClaimCellFor { cell, group } => {
+                let owner = group_ref_of(group);
+                if !self.social.is_member_of(owner, player) {
+                    let reason = match group {
+                        WireClaimGroup::Party(id) => format!("you're not a member of party {id}"),
+                        WireClaimGroup::Guild(id) => format!("you're not a member of guild {id}"),
+                    };
+                    return (Response::Refused { reason }, Vec::new());
+                }
+                self.try_claim_cell(player, cell, owner)
+            }
+            Request::PayClaimUpkeep(cell) => {
+                let Some(_zone) = self.def.zones.iter().find(|z| z.id == cell.zone) else {
                     let reason = format!("{} has no sandbox zone {}", self.def.realm, cell.zone);
                     return (Response::Refused { reason }, Vec::new());
                 };
-                if !zone.contains(cell.cell) {
-                    let reason = format!("{} has no cell {:?}", cell.zone, cell.cell);
-                    return (Response::Refused { reason }, Vec::new());
-                }
-                match self.claims.get(cell) {
-                    Some(&owner) if owner == player => {
-                        (Response::ClaimCell(ClaimOutcome::AlreadyYours), Vec::new())
+                let cell_id = cell_id_of(cell);
+                let now_epoch = self.now_epoch();
+                let extend_to_epoch = now_epoch + CLAIM_UPKEEP_PERIOD_EPOCHS;
+                match self.claims.request_pay_upkeep(
+                    &mut self.economy,
+                    cell_id,
+                    player,
+                    CLAIM_UPKEEP_COST_SHARDS,
+                    extend_to_epoch,
+                ) {
+                    Ok(()) => {
+                        let paid_through_epoch = self
+                            .claims
+                            .claim(cell_id)
+                            .map(|c| c.upkeep_paid_through_epoch)
+                            .unwrap_or(extend_to_epoch);
+                        (Response::UpkeepPaid { paid_through_epoch }, Vec::new())
                     }
-                    Some(&owner) => (
-                        Response::ClaimCell(ClaimOutcome::ClaimedByOther { owner }),
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
                         Vec::new(),
                     ),
-                    None => {
-                        self.claims.insert(cell.clone(), player);
+                }
+            }
+            Request::ReleaseClaim(cell) => {
+                let Some(_zone) = self.def.zones.iter().find(|z| z.id == cell.zone) else {
+                    let reason = format!("{} has no sandbox zone {}", self.def.realm, cell.zone);
+                    return (Response::Refused { reason }, Vec::new());
+                };
+                let cell_id = cell_id_of(cell);
+                match self
+                    .claims
+                    .request_release_claim(cell_id, player, &self.social)
+                {
+                    Ok(()) => {
                         let at = self.chunk_of(cell).unwrap_or_default();
-                        let notice = Notice::CellClaimed {
-                            cell: cell.clone(),
-                            owner: player,
-                        };
                         (
-                            Response::ClaimCell(ClaimOutcome::Granted),
+                            Response::Ok,
                             vec![Outgoing {
                                 to: self.audience(at),
-                                notice,
+                                notice: Notice::ClaimReleased { cell: cell.clone() },
                             }],
                         )
                     }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::GetBalance => (Response::Balance(self.economy.balance(player)), Vec::new()),
+            Request::UnlockNode(node) => {
+                match self
+                    .progression
+                    .request_unlock_node(&mut self.economy, player, *node)
+                {
+                    Ok(()) => (Response::Ok, Vec::new()),
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::AcceptQuest(quest) => {
+                // One realm per server, so this realm's own id is the
+                // only `current_realm` a quest's `realm_scope` can match.
+                let level = self.progression.progression(player).level;
+                let epoch = self.now_epoch();
+                match self.quests.request_accept_quest(
+                    player,
+                    *quest,
+                    level,
+                    Some(self.def.realm.as_str()),
+                    epoch,
+                ) {
+                    Ok(()) => (Response::Ok, Vec::new()),
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::TurnInQuest(quest) => {
+                let epoch = self.now_epoch();
+                match self.quests.request_turn_in(
+                    &mut self.economy,
+                    &mut self.progression,
+                    player,
+                    *quest,
+                    epoch,
+                ) {
+                    Ok(event) => {
+                        let QuestEventKind::TurnedIn {
+                            xp,
+                            shards,
+                            levels_gained,
+                        } = event.payload.kind
+                        else {
+                            unreachable!("request_turn_in's own event is always TurnedIn")
+                        };
+                        (
+                            Response::QuestTurnedIn {
+                                xp,
+                                shards,
+                                levels_gained,
+                            },
+                            Vec::new(),
+                        )
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::ResolveHit {
+                target,
+                damage,
+                range_cm,
+                damage_type,
+            } => {
+                let Some(attacker_pos) = self.players.get(&player).map(|p| p.sim.position) else {
+                    return (
+                        Response::Refused {
+                            reason: "the server doesn't know where you are yet".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let Some(target_pos) = self.combat.instance(*target).map(|n| n.pos) else {
+                    return (
+                        Response::Refused {
+                            reason: CombatError::NpcNotFound(*target).to_string(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let hit = HitContext {
+                    attacker_pos,
+                    target_pos,
+                };
+                let weapon = WeaponHit {
+                    damage: *damage,
+                    range_cm: *range_cm,
+                    damage_type: damage_type_of(*damage_type),
+                };
+                match self.combat.resolve_damage_event(
+                    &mut self.quests,
+                    &mut self.progression,
+                    player,
+                    *target,
+                    weapon,
+                    hit,
+                ) {
+                    Ok(receipt) => {
+                        let out = if let Some(k) = &receipt.kill {
+                            vec![Outgoing {
+                                to: self.audience(ChunkCoord::from_world(target_pos)),
+                                notice: Notice::NpcKilled {
+                                    instance: *target,
+                                    enemy_id: k.enemy_id,
+                                },
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        let kill = receipt.kill.map(|k| KillOutcome {
+                            enemy_id: k.enemy_id,
+                            xp_awarded: k.xp_awarded,
+                            levels_gained: k.levels_gained,
+                            loot_table_id: k.loot_table_id,
+                        });
+                        (
+                            Response::HitResolved {
+                                damage_dealt: receipt.damage_dealt,
+                                target_health_remaining: receipt.target_health_remaining,
+                                kill,
+                            },
+                            out,
+                        )
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::MoveItem { from_slot, to_slot } => {
+                let bag = self.bag_of(player);
+                match self.inventory.request_move_item(bag, *from_slot, *to_slot) {
+                    Ok(()) => (Response::Ok, Vec::new()),
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::PickupItem {
+                drop,
+                destination_slot,
+            } => {
+                let Some(player_pos) = self.players.get(&player).map(|p| p.sim.position) else {
+                    return (
+                        Response::Refused {
+                            reason: "the server doesn't know where you are yet".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let Some(&drop_pos) = self.world_item_positions.get(drop) else {
+                    return (
+                        Response::Refused {
+                            reason: InventoryError::ContainerNotFound(*drop).to_string(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                if distance(player_pos, drop_pos) > PICKUP_RANGE_CM {
+                    return (
+                        Response::Refused {
+                            reason: "too far from that drop to pick it up".into(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                let bag = self.bag_of(player);
+                let epoch = self.now_epoch();
+                match self.inventory.request_pickup_item(
+                    *drop,
+                    player,
+                    bag,
+                    *destination_slot,
+                    epoch,
+                ) {
+                    Ok(item) => {
+                        self.world_item_positions.remove(drop);
+                        (
+                            Response::ItemPickedUp {
+                                item_instance_id: item.item_instance_id,
+                                stack_count: item.stack_count,
+                            },
+                            vec![Outgoing {
+                                to: self.audience(ChunkCoord::from_world(drop_pos)),
+                                notice: Notice::WorldItemRemoved { drop: *drop },
+                            }],
+                        )
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::DropItem { slot } => {
+                let Some(player_pos) = self.players.get(&player).map(|p| p.sim.position) else {
+                    return (
+                        Response::Refused {
+                            reason: "the server doesn't know where you are yet".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let bag = self.bag_of(player);
+                // Read the item before dropping it: request_drop_item
+                // vacates the slot and we need its contents for the
+                // notice, not just the new container id it returns.
+                let dropped_item = self
+                    .inventory
+                    .container(bag)
+                    .and_then(|c| c.slot(*slot).copied().flatten());
+                match self.inventory.request_drop_item(bag, *slot) {
+                    Ok(drop) => {
+                        self.world_item_positions.insert(drop, player_pos);
+                        let out = dropped_item
+                            .map(|item| {
+                                vec![Outgoing {
+                                    to: self.audience(ChunkCoord::from_world(player_pos)),
+                                    notice: Notice::WorldItemDropped {
+                                        drop,
+                                        item_instance_id: item.item_instance_id,
+                                        stack_count: item.stack_count,
+                                        pos: player_pos,
+                                    },
+                                }]
+                            })
+                            .unwrap_or_default();
+                        (Response::ItemDropped { drop }, out)
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::CreateParty => match self.social.request_create_party(player) {
+                Ok(party) => {
+                    self.player_parties.insert(player, party);
+                    (Response::PartyCreated { party }, Vec::new())
+                }
+                Err(e) => (
+                    Response::Refused {
+                        reason: e.to_string(),
+                    },
+                    Vec::new(),
+                ),
+            },
+            Request::InviteToParty { target } => {
+                let Some(&party) = self.player_parties.get(&player) else {
+                    return (
+                        Response::Refused {
+                            reason: "you're not in a party".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                match self.social.request_invite_to_party(party, *target) {
+                    Ok(()) => {
+                        self.player_parties.insert(*target, party);
+                        let to = self
+                            .social
+                            .party(party)
+                            .map(|p| p.members.clone())
+                            .unwrap_or_default();
+                        (
+                            Response::Ok,
+                            vec![Outgoing {
+                                to,
+                                notice: Notice::PartyJoined {
+                                    party,
+                                    player: *target,
+                                },
+                            }],
+                        )
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::LeaveParty => {
+                let Some(&party) = self.player_parties.get(&player) else {
+                    return (
+                        Response::Refused {
+                            reason: "you're not in a party".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                // Capture the full roster before leaving: a disbanding
+                // leave (membership drops to one) removes the party from
+                // the store entirely, so there'd be nothing left to
+                // query afterward.
+                let before_members = self
+                    .social
+                    .party(party)
+                    .map(|p| p.members.clone())
+                    .unwrap_or_default();
+                match self.social.request_leave_party(party, player) {
+                    Ok(()) => {
+                        self.player_parties.remove(&player);
+                        let still_exists = self.social.party(party).is_some();
+                        let to: Vec<PlayerId> = before_members
+                            .into_iter()
+                            .filter(|m| *m != player && still_exists)
+                            .collect();
+                        if !still_exists {
+                            // Disbanded: nobody is in this party anymore
+                            // (see this module's doc comment for why
+                            // only this leave arm has to clean up more
+                            // than its own entry).
+                            self.player_parties.retain(|_, p| *p != party);
+                        }
+                        let out = if to.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![Outgoing {
+                                to,
+                                notice: Notice::PartyLeft { party, player },
+                            }]
+                        };
+                        (Response::Ok, out)
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::CreateGuild { name } => {
+                let now_epoch = self.now_epoch();
+                match self.social.request_create_guild(
+                    &mut self.economy,
+                    player,
+                    name.clone(),
+                    GUILD_CHARTER_COST_SHARDS,
+                    now_epoch,
+                ) {
+                    Ok(guild) => (Response::GuildCreated { guild }, Vec::new()),
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::InviteToGuild { guild, target } => {
+                match self.social.request_guild_invite(*guild, player, *target) {
+                    Ok(()) => {
+                        let to = self
+                            .social
+                            .guild(*guild)
+                            .map(|g| g.members.iter().map(|(p, _)| *p).collect())
+                            .unwrap_or_default();
+                        (
+                            Response::Ok,
+                            vec![Outgoing {
+                                to,
+                                notice: Notice::GuildMemberJoined {
+                                    guild: *guild,
+                                    player: *target,
+                                },
+                            }],
+                        )
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::KickFromGuild { guild, target } => {
+                // Capture the roster before kicking so the kicked player
+                // (who isn't a member anymore afterward, and didn't send
+                // this request themselves) still hears about it, same
+                // reasoning LeaveParty's before_members capture uses.
+                let before_members: Vec<PlayerId> = self
+                    .social
+                    .guild(*guild)
+                    .map(|g| g.members.iter().map(|(p, _)| *p).collect())
+                    .unwrap_or_default();
+                match self.social.request_guild_kick(*guild, player, *target) {
+                    Ok(()) => (
+                        Response::Ok,
+                        vec![Outgoing {
+                            to: before_members,
+                            notice: Notice::GuildMemberLeft {
+                                guild: *guild,
+                                player: *target,
+                            },
+                        }],
+                    ),
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::ChangeGuildRank {
+                guild,
+                target,
+                new_rank,
+            } => {
+                let new_rank = match new_rank {
+                    WireGuildRank::Member => GuildRank::Member,
+                    WireGuildRank::Officer => GuildRank::Officer,
+                    WireGuildRank::Leader => GuildRank::Leader,
+                };
+                match self
+                    .social
+                    .request_guild_rank_change(*guild, player, *target, new_rank)
+                {
+                    Ok(()) => {
+                        let to = self
+                            .social
+                            .guild(*guild)
+                            .map(|g| g.members.iter().map(|(p, _)| *p).collect())
+                            .unwrap_or_default();
+                        let wire_rank = match new_rank {
+                            GuildRank::Member => WireGuildRank::Member,
+                            GuildRank::Officer => WireGuildRank::Officer,
+                            GuildRank::Leader => WireGuildRank::Leader,
+                        };
+                        (
+                            Response::Ok,
+                            vec![Outgoing {
+                                to,
+                                notice: Notice::GuildRankChanged {
+                                    guild: *guild,
+                                    player: *target,
+                                    rank: wire_rank,
+                                },
+                            }],
+                        )
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
                 }
             }
         }
@@ -921,6 +1894,7 @@ pub fn default_data_dir(realm: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nexus_social::SocialError;
 
     fn realm() -> RealmState {
         RealmState::new(RealmDef::builtin("Regolith")).with_interest_radius(2)
@@ -935,6 +1909,14 @@ mod tests {
 
     fn claim(r: &mut RealmState, p: PlayerId, c: CellRef) -> (Response, Vec<Outgoing>) {
         r.handle(p, &Request::ClaimCell(c))
+    }
+
+    /// Credits `p` enough Shards for `stakes` claim attempts — test setup
+    /// standing in for the quest-reward/vendor-sellback faucets that
+    /// don't exist yet.
+    fn fund(r: &mut RealmState, p: PlayerId, stakes: u64) {
+        r.credit_shards(p, CLAIM_STAKE_COST_SHARDS * stakes, Reason::QuestReward)
+            .unwrap();
     }
 
     const NEAR: [f32; 3] = [0.0, 0.0, 0.0];
@@ -977,6 +1959,8 @@ mod tests {
     #[test]
     fn first_claim_wins() {
         let mut r = realm();
+        fund(&mut r, 1, 1);
+        fund(&mut r, 2, 1);
         assert_eq!(
             claim(&mut r, 1, cell(2)).0,
             Response::ClaimCell(ClaimOutcome::Granted)
@@ -987,13 +1971,496 @@ mod tests {
         );
         assert_eq!(
             claim(&mut r, 2, cell(2)).0,
-            Response::ClaimCell(ClaimOutcome::ClaimedByOther { owner: 1 })
+            Response::ClaimCell(ClaimOutcome::ClaimedByOther {
+                owner: WireClaimOwner::Player(1)
+            })
         );
         assert_eq!(
             claim(&mut r, 2, cell(3)).0,
             Response::ClaimCell(ClaimOutcome::Granted)
         );
         assert_eq!(r.claim_count(), 2);
+        // The second attempt on an already-owned cell (AlreadyYours) and
+        // the refused attempt on someone else's cell never charged.
+        assert_eq!(r.shard_balance(1), 0);
+        assert_eq!(r.shard_balance(2), 0);
+    }
+
+    #[test]
+    fn claiming_without_enough_shards_is_refused_and_nothing_is_staked() {
+        let mut r = realm();
+        assert_eq!(
+            claim(&mut r, 1, cell(2)).0,
+            Response::Refused {
+                reason: format!("claiming costs {CLAIM_STAKE_COST_SHARDS} Shards; you have 0")
+            }
+        );
+        assert_eq!(r.claim_count(), 0);
+        assert!(r.owner(&cell(2)).is_none());
+    }
+
+    #[test]
+    fn get_balance_reflects_credits_and_claim_spending() {
+        let mut r = realm();
+        assert_eq!(r.handle(1, &Request::GetBalance).0, Response::Balance(0));
+        fund(&mut r, 1, 1);
+        assert_eq!(
+            r.handle(1, &Request::GetBalance).0,
+            Response::Balance(CLAIM_STAKE_COST_SHARDS)
+        );
+        claim(&mut r, 1, cell(2));
+        assert_eq!(r.handle(1, &Request::GetBalance).0, Response::Balance(0));
+    }
+
+    /// A one-node tree, free of a level or Shard gate, for progression
+    /// tests that don't care about those checks (covered already by
+    /// `nexus_progression`'s own unit tests).
+    fn one_free_node() -> SkillTreeTable {
+        use nexus_progression::{NodeEffect, SkillNodeDef};
+        SkillTreeTable::build(vec![SkillNodeDef {
+            node_id: 1,
+            tree_id: "Combat".to_string(),
+            tier: 0,
+            prerequisites: vec![],
+            min_level: None,
+            skill_point_cost: 0,
+            shard_cost: None,
+            effect: NodeEffect::PassiveTrait {
+                trait_id: "iron_grip".to_string(),
+            },
+        }])
+        .unwrap()
+    }
+
+    #[test]
+    fn unlocking_a_free_node_succeeds_and_a_second_attempt_is_refused() {
+        let mut r = realm().with_skill_tree(one_free_node());
+        assert_eq!(r.handle(1, &Request::UnlockNode(1)).0, Response::Ok);
+        assert!(matches!(
+            r.handle(1, &Request::UnlockNode(1)).0,
+            Response::Refused { .. }
+        ));
+        assert!(matches!(
+            r.handle(1, &Request::UnlockNode(999)).0,
+            Response::Refused { .. }
+        ));
+    }
+
+    /// A single quest with a `KillCount` objective and a Shard+XP reward —
+    /// enough to drive accept/turn-in through the server without needing
+    /// real content (quest/skill-tree data is a content-authoring job,
+    /// not this crate's — see this module's doc comment).
+    fn one_quest() -> QuestTable {
+        use nexus_quests::{ObjectiveDef, QuestDef, QuestGiverRef, RepeatRule, RewardBundle};
+        QuestTable::build(vec![QuestDef {
+            quest_id: 1,
+            giver: QuestGiverRef::Board("concourse_board".to_string()),
+            realm_scope: None,
+            prerequisites: vec![],
+            min_level: None,
+            objectives: vec![ObjectiveDef::KillCount {
+                target: "wolf".to_string(),
+                count: 1,
+            }],
+            rewards: RewardBundle {
+                xp: 500,
+                shards: Some(15),
+                items: vec![],
+                bonus_skill_points: 0,
+                sets_flags: vec![],
+            },
+            repeatable: RepeatRule::Once,
+            party_shareable: false,
+        }])
+        .unwrap()
+    }
+
+    #[test]
+    fn accepting_a_quest_then_turning_it_in_before_objectives_are_met_is_refused() {
+        let mut r = realm().with_quests(one_quest(), LevelTable::new(1).with_threshold(1_000));
+        assert_eq!(r.handle(1, &Request::AcceptQuest(1)).0, Response::Ok);
+        assert!(matches!(
+            r.handle(1, &Request::TurnInQuest(1)).0,
+            Response::Refused { .. }
+        ));
+        // Re-accepting while already active is refused too.
+        assert!(matches!(
+            r.handle(1, &Request::AcceptQuest(1)).0,
+            Response::Refused { .. }
+        ));
+    }
+
+    #[test]
+    fn a_zero_target_quest_turns_in_right_after_accept() {
+        // This quest's objective needs a real kill-resolution join point
+        // (`nexus_quests::QuestStore::report_kill_progress`, combat doc
+        // §5) that nothing in `nexus_server` calls yet — combat isn't
+        // wired in this pass. A `KillCount` with `count: 0` is already
+        // satisfied the moment it's accepted (0 progress >= a 0 target),
+        // so that's what this test turns in, to exercise the reward
+        // settlement (XP, Shards, level-up) through the server's own
+        // request/response path without needing progress reporting.
+        use nexus_quests::{ObjectiveDef, QuestDef, QuestGiverRef, RepeatRule, RewardBundle};
+        let table = QuestTable::build(vec![QuestDef {
+            quest_id: 2,
+            giver: QuestGiverRef::Board("concourse_board".to_string()),
+            realm_scope: None,
+            prerequisites: vec![],
+            min_level: None,
+            objectives: vec![ObjectiveDef::KillCount {
+                target: "none".to_string(),
+                count: 0,
+            }],
+            rewards: RewardBundle {
+                xp: 500,
+                shards: Some(15),
+                items: vec![],
+                bonus_skill_points: 0,
+                sets_flags: vec![],
+            },
+            repeatable: RepeatRule::Once,
+            party_shareable: false,
+        }])
+        .unwrap();
+        let mut r = realm().with_quests(table, LevelTable::new(1).with_threshold(200));
+
+        assert_eq!(r.handle(7, &Request::AcceptQuest(2)).0, Response::Ok);
+        assert_eq!(
+            r.handle(7, &Request::TurnInQuest(2)).0,
+            Response::QuestTurnedIn {
+                xp: 500,
+                shards: Some(15),
+                levels_gained: 1, // 500 xp crosses the 200 threshold
+            }
+        );
+        assert_eq!(r.shard_balance(7), 15);
+    }
+
+    fn unarmored() -> nexus_combat::ArmorStatBlock {
+        nexus_combat::ArmorStatBlock {
+            physical_resist_slash: 0.0,
+            physical_resist_pierce: 0.0,
+            physical_resist_blunt: 0.0,
+            elemental_resist_fire: 0.0,
+            elemental_resist_frost: 0.0,
+            elemental_resist_shock: 0.0,
+            elemental_resist_arcane: 0.0,
+            elemental_resist_radiation: 0.0,
+            env_protection_cold: 0.0,
+            env_protection_heat: 0.0,
+            env_protection_vacuum: 0.0,
+            env_protection_toxin: 0.0,
+            env_protection_radiation: 0.0,
+            encumbrance: 0.0,
+            mobility_mult: 1.0,
+            stealth_mult: 1.0,
+        }
+    }
+
+    /// A single unarmored grunt, 50 health, for combat tests that don't
+    /// care about armor mitigation (covered already by `nexus_combat`'s
+    /// own unit tests).
+    fn one_enemy() -> EnemyTable {
+        EnemyTable::build(vec![nexus_combat::EnemyDef {
+            enemy_id: 1,
+            archetype: nexus_combat::EnemyArchetype::Grunt,
+            tier: 1,
+            max_health: 50.0,
+            armor: unarmored(),
+            behavior: nexus_combat::BehaviorTier::Aggro,
+            aggro_range_cm: 1_000.0,
+            flees_below_health: None,
+            loot_table_id: "wolf_common".to_string(),
+            xp_award: 25,
+            quest_kill_tags: Vec::new(),
+        }])
+        .expect("one enemy, no duplicates")
+    }
+
+    /// 1000cm from `NEAR` on the x axis — far enough that a short-range
+    /// weapon misses, close enough that a longer one lands.
+    const MID_RANGE: [f32; 3] = [1_000.0, 0.0, 0.0];
+
+    #[test]
+    fn a_hit_in_range_damages_the_target_and_an_out_of_range_hit_is_refused() {
+        let mut r = realm().with_enemies(one_enemy());
+        put(&mut r, 1, NEAR);
+        let target = r
+            .spawn_npc(1, ChunkCoord::from_world(MID_RANGE), MID_RANGE)
+            .expect("enemy 1 exists");
+
+        // Out of range: the attacker is at NEAR, the target 1000cm away,
+        // but a 500cm weapon can't reach that far — the server computed
+        // the distance itself from its own known positions, rather than
+        // trusting a client-supplied one.
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::ResolveHit {
+                    target,
+                    damage: 10.0,
+                    range_cm: 500.0,
+                    damage_type: WireDamageType::Slash,
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: CombatError::HitOutOfRange.to_string()
+            }
+        );
+
+        let (resp, out) = r.handle(
+            1,
+            &Request::ResolveHit {
+                target,
+                damage: 20.0,
+                range_cm: 1_500.0,
+                damage_type: WireDamageType::Slash,
+            },
+        );
+        assert_eq!(
+            resp,
+            Response::HitResolved {
+                damage_dealt: 20.0,
+                target_health_remaining: 30.0,
+                kill: None,
+            }
+        );
+        // Not lethal: no despawn notice goes out.
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_lethal_hit_pays_out_xp_and_notifies_nearby_players() {
+        let mut r = realm().with_enemies(one_enemy());
+        put(&mut r, 1, NEAR);
+        put(&mut r, 2, NEAR); // near enough to hear the kill
+        let target = r
+            .spawn_npc(1, ChunkCoord::from_world(NEAR), NEAR)
+            .expect("enemy 1 exists");
+
+        let (resp, out) = r.handle(
+            1,
+            &Request::ResolveHit {
+                target,
+                damage: 999.0,
+                range_cm: 500.0,
+                damage_type: WireDamageType::Slash,
+            },
+        );
+        assert_eq!(
+            resp,
+            Response::HitResolved {
+                damage_dealt: 999.0,
+                target_health_remaining: 0.0,
+                kill: Some(KillOutcome {
+                    enemy_id: 1,
+                    xp_awarded: 25,
+                    levels_gained: 0,
+                    loot_table_id: "wolf_common".to_string(),
+                }),
+            }
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, vec![1, 2]);
+        assert_eq!(
+            out[0].notice,
+            Notice::NpcKilled {
+                instance: target,
+                enemy_id: 1,
+            }
+        );
+
+        // Already dead: a second hit finds no such instance.
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::ResolveHit {
+                    target,
+                    damage: 10.0,
+                    range_cm: 500.0,
+                    damage_type: WireDamageType::Slash,
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: CombatError::NpcNotFound(target).to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn resolving_a_hit_against_an_unknown_target_is_refused() {
+        let mut r = realm().with_enemies(one_enemy());
+        put(&mut r, 1, NEAR);
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::ResolveHit {
+                    target: 999,
+                    damage: 10.0,
+                    range_cm: 500.0,
+                    damage_type: WireDamageType::Slash,
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: CombatError::NpcNotFound(999).to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn moving_an_item_within_a_lazily_created_bag_succeeds_and_an_occupied_slot_is_refused() {
+        let mut r = realm();
+        put(&mut r, 1, NEAR);
+        // The bag doesn't exist until something needs it; an empty-slot
+        // move is just refused like any other empty-slot move.
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::MoveItem {
+                    from_slot: 0,
+                    to_slot: 1
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: InventoryError::SlotEmpty(0).to_string()
+            }
+        );
+
+        let drop = r.spawn_world_item(555, 1, NEAR);
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::PickupItem {
+                    drop,
+                    destination_slot: 0
+                }
+            )
+            .0,
+            Response::ItemPickedUp {
+                item_instance_id: 555,
+                stack_count: 1,
+            }
+        );
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::MoveItem {
+                    from_slot: 0,
+                    to_slot: 5
+                }
+            )
+            .0,
+            Response::Ok
+        );
+
+        // Put a second item in slot 0, then refuse moving slot 5's item
+        // onto it.
+        let drop2 = r.spawn_world_item(556, 1, NEAR);
+        r.handle(
+            1,
+            &Request::PickupItem {
+                drop: drop2,
+                destination_slot: 0,
+            },
+        );
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::MoveItem {
+                    from_slot: 5,
+                    to_slot: 0
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: InventoryError::SlotOccupied(0).to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn picking_up_a_drop_out_of_reach_is_refused_and_an_unknown_drop_is_refused() {
+        let mut r = realm();
+        put(&mut r, 1, NEAR);
+        let far_drop = r.spawn_world_item(1, 1, FAR);
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::PickupItem {
+                    drop: far_drop,
+                    destination_slot: 0
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: "too far from that drop to pick it up".into()
+            }
+        );
+
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::PickupItem {
+                    drop: 999,
+                    destination_slot: 0
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: InventoryError::ContainerNotFound(999).to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn dropping_an_item_spawns_a_world_drop_and_notifies_nearby_players() {
+        let mut r = realm();
+        put(&mut r, 1, NEAR);
+        put(&mut r, 2, NEAR); // near enough to hear the drop
+        let world = r.spawn_world_item(3, 1, NEAR);
+        r.handle(
+            1,
+            &Request::PickupItem {
+                drop: world,
+                destination_slot: 0,
+            },
+        );
+
+        let (resp, out) = r.handle(1, &Request::DropItem { slot: 0 });
+        let Response::ItemDropped { drop } = resp else {
+            panic!("expected ItemDropped, got {resp:?}");
+        };
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, vec![1, 2]);
+        assert_eq!(
+            out[0].notice,
+            Notice::WorldItemDropped {
+                drop,
+                item_instance_id: 3,
+                stack_count: 1,
+                pos: NEAR,
+            }
+        );
+
+        // It can be picked back up from where it landed.
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::PickupItem {
+                    drop,
+                    destination_slot: 0
+                }
+            )
+            .0,
+            Response::ItemPickedUp {
+                item_instance_id: 3,
+                stack_count: 1,
+            }
+        );
     }
 
     #[test]
@@ -1021,6 +2488,7 @@ mod tests {
     #[test]
     fn only_nearby_players_hear_a_claim() {
         let mut r = realm();
+        fund(&mut r, 1, 1);
         put(&mut r, 1, NEAR);
         put(&mut r, 2, NEAR);
         put(&mut r, 3, FAR);
@@ -1033,6 +2501,7 @@ mod tests {
     #[test]
     fn coming_into_range_brings_the_claims_already_there() {
         let mut r = realm();
+        fund(&mut r, 1, 3);
         put(&mut r, 1, NEAR);
         claim(&mut r, 1, cell(0));
         claim(&mut r, 1, cell(1));
@@ -1047,6 +2516,148 @@ mod tests {
         r.player_left(2);
         let (_, out) = claim(&mut r, 1, cell(2));
         assert_eq!(out[0].to, vec![1]);
+    }
+
+    #[test]
+    fn claiming_for_a_party_requires_membership_and_is_shared_not_personal() {
+        let mut r = realm();
+        fund(&mut r, 1, 2);
+        let (resp, _) = r.handle(1, &Request::CreateParty);
+        let Response::PartyCreated { party } = resp else {
+            panic!("expected PartyCreated, got {resp:?}");
+        };
+        r.handle(1, &Request::InviteToParty { target: 2 });
+
+        // A non-member can't stake on the party's behalf.
+        assert_eq!(
+            r.handle(
+                3,
+                &Request::ClaimCellFor {
+                    cell: cell(0),
+                    group: WireClaimGroup::Party(party)
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: format!("you're not a member of party {party}")
+            }
+        );
+
+        // A member can, and the cell is reported owned by the party, not them.
+        let (resp, out) = r.handle(
+            1,
+            &Request::ClaimCellFor {
+                cell: cell(0),
+                group: WireClaimGroup::Party(party),
+            },
+        );
+        assert_eq!(resp, Response::ClaimCell(ClaimOutcome::Granted));
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].notice,
+            Notice::CellClaimed {
+                cell: cell(0),
+                owner: WireClaimOwner::Party(party)
+            }
+        );
+
+        // A fellow member sees "AlreadyYours" when restaking for the same
+        // party (an exact-owner match, not mere membership)...
+        assert_eq!(
+            r.handle(
+                2,
+                &Request::ClaimCellFor {
+                    cell: cell(0),
+                    group: WireClaimGroup::Party(party)
+                }
+            )
+            .0,
+            Response::ClaimCell(ClaimOutcome::AlreadyYours)
+        );
+        // ...but staking the same cell for themselves individually still
+        // reports it as somebody (the party) else's.
+        assert_eq!(
+            r.handle(2, &Request::ClaimCell(cell(0))).0,
+            Response::ClaimCell(ClaimOutcome::ClaimedByOther {
+                owner: WireClaimOwner::Party(party)
+            })
+        );
+
+        // The cost came out of the acting member's own wallet, not a
+        // shared party purse (`nexus_claims`'s owner/payer split).
+        assert_eq!(
+            r.handle(1, &Request::GetBalance).0,
+            Response::Balance(CLAIM_STAKE_COST_SHARDS)
+        );
+    }
+
+    #[test]
+    fn claiming_for_a_guild_requires_membership() {
+        let mut r = realm();
+        fund(&mut r, 1, 1);
+        r.credit_shards(1, GUILD_CHARTER_COST_SHARDS, Reason::QuestReward)
+            .unwrap();
+        let (resp, _) = r.handle(
+            1,
+            &Request::CreateGuild {
+                name: "Orion".into(),
+            },
+        );
+        let Response::GuildCreated { guild } = resp else {
+            panic!("expected GuildCreated, got {resp:?}");
+        };
+
+        assert_eq!(
+            r.handle(
+                2,
+                &Request::ClaimCellFor {
+                    cell: cell(2),
+                    group: WireClaimGroup::Guild(guild)
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: format!("you're not a member of guild {guild}")
+            }
+        );
+
+        let (resp, _) = r.handle(
+            1,
+            &Request::ClaimCellFor {
+                cell: cell(2),
+                group: WireClaimGroup::Guild(guild),
+            },
+        );
+        assert_eq!(resp, Response::ClaimCell(ClaimOutcome::Granted));
+    }
+
+    #[test]
+    fn a_group_owned_claim_is_revealed_on_approach_with_its_group_owner() {
+        let mut r = realm();
+        fund(&mut r, 1, 1);
+        put(&mut r, 1, NEAR);
+        let (resp, _) = r.handle(1, &Request::CreateParty);
+        let Response::PartyCreated { party } = resp else {
+            panic!("expected PartyCreated, got {resp:?}");
+        };
+        r.handle(
+            1,
+            &Request::ClaimCellFor {
+                cell: cell(0),
+                group: WireClaimGroup::Party(party),
+            },
+        );
+
+        assert!(put(&mut r, 2, FAR).is_empty());
+        let arrived = put(&mut r, 2, NEAR);
+        assert_eq!(arrived.len(), 1);
+        assert_eq!(
+            arrived[0].notice,
+            Notice::CellClaimed {
+                cell: cell(0),
+                owner: WireClaimOwner::Party(party)
+            }
+        );
     }
 
     #[test]
@@ -1149,6 +2760,386 @@ mod tests {
             .sum::<f32>()
             .sqrt();
         assert!((250.0..=310.0).contains(&moved), "{moved}");
+    }
+
+    #[test]
+    fn creating_a_party_then_inviting_notifies_every_current_member() {
+        let mut r = realm();
+        let (resp, out) = r.handle(1, &Request::CreateParty);
+        let Response::PartyCreated { party } = resp else {
+            panic!("expected PartyCreated, got {resp:?}");
+        };
+        assert!(out.is_empty(), "no one else to notify yet");
+
+        // Inviting without first creating/being in a party is refused.
+        assert_eq!(
+            r.handle(2, &Request::InviteToParty { target: 3 }).0,
+            Response::Refused {
+                reason: "you're not in a party".into()
+            }
+        );
+
+        let (resp, out) = r.handle(1, &Request::InviteToParty { target: 2 });
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, vec![1, 2]);
+        assert_eq!(out[0].notice, Notice::PartyJoined { party, player: 2 });
+
+        // Someone already in a party can't create or join another.
+        assert_eq!(
+            r.handle(2, &Request::CreateParty).0,
+            Response::Refused {
+                reason: SocialError::AlreadyInAParty(2).to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn leaving_down_to_one_member_disbands_the_party_and_notifies_nobody() {
+        let mut r = realm();
+        r.handle(1, &Request::CreateParty);
+        r.handle(1, &Request::InviteToParty { target: 2 });
+
+        let (resp, out) = r.handle(2, &Request::LeaveParty);
+        assert_eq!(resp, Response::Ok);
+        // The party disbanded (down to one member) — nobody's left to tell.
+        assert!(out.is_empty());
+
+        // Both players are free to start fresh parties now.
+        assert!(matches!(
+            r.handle(1, &Request::CreateParty).0,
+            Response::PartyCreated { .. }
+        ));
+        assert!(matches!(
+            r.handle(2, &Request::CreateParty).0,
+            Response::PartyCreated { .. }
+        ));
+    }
+
+    #[test]
+    fn leaving_a_larger_party_notifies_the_members_left_behind() {
+        let mut r = realm();
+        let (resp, _) = r.handle(1, &Request::CreateParty);
+        let Response::PartyCreated { party } = resp else {
+            panic!("expected PartyCreated, got {resp:?}");
+        };
+        r.handle(1, &Request::InviteToParty { target: 2 });
+        r.handle(1, &Request::InviteToParty { target: 3 });
+
+        let (resp, out) = r.handle(2, &Request::LeaveParty);
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, vec![1, 3]);
+        assert_eq!(out[0].notice, Notice::PartyLeft { party, player: 2 });
+
+        // Player 2 left for good — a second leave finds no party.
+        assert_eq!(
+            r.handle(2, &Request::LeaveParty).0,
+            Response::Refused {
+                reason: "you're not in a party".into()
+            }
+        );
+    }
+
+    #[test]
+    fn creating_a_guild_spends_the_charter_and_a_second_guild_by_the_same_founder_still_succeeds() {
+        let mut r = realm();
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::CreateGuild {
+                    name: "Orion".into()
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: format!("insufficient balance: have 0, need {GUILD_CHARTER_COST_SHARDS}")
+            }
+        );
+
+        r.credit_shards(1, GUILD_CHARTER_COST_SHARDS * 2, Reason::QuestReward)
+            .unwrap();
+        let (resp, out) = r.handle(
+            1,
+            &Request::CreateGuild {
+                name: "Orion".into(),
+            },
+        );
+        let Response::GuildCreated { guild } = resp else {
+            panic!("expected GuildCreated, got {resp:?}");
+        };
+        assert!(out.is_empty(), "no one else to notify yet");
+        assert_eq!(
+            r.handle(1, &Request::GetBalance).0,
+            Response::Balance(GUILD_CHARTER_COST_SHARDS)
+        );
+
+        // Nothing stops the same founder from also chartering a second
+        // guild — `nexus_social` enforces no "one guild at a time" cap
+        // the way it does for parties.
+        let (resp2, _) = r.handle(
+            1,
+            &Request::CreateGuild {
+                name: "Lyra".into(),
+            },
+        );
+        assert!(matches!(resp2, Response::GuildCreated { .. }));
+        let _ = guild;
+    }
+
+    #[test]
+    fn inviting_requires_officer_and_refuses_an_existing_member() {
+        let mut r = realm();
+        r.credit_shards(1, GUILD_CHARTER_COST_SHARDS, Reason::QuestReward)
+            .unwrap();
+        let (resp, _) = r.handle(
+            1,
+            &Request::CreateGuild {
+                name: "Orion".into(),
+            },
+        );
+        let Response::GuildCreated { guild } = resp else {
+            panic!("expected GuildCreated, got {resp:?}");
+        };
+
+        // A plain Member (not yet anyone, since player 2 isn't in the
+        // guild at all) can't invite.
+        assert_eq!(
+            r.handle(2, &Request::InviteToGuild { guild, target: 3 }).0,
+            Response::Refused {
+                reason: SocialError::NotInGuild(2, guild).to_string()
+            }
+        );
+
+        // The founder (Leader) can invite; everyone in the guild,
+        // including the new member, is notified.
+        let (resp, out) = r.handle(1, &Request::InviteToGuild { guild, target: 2 });
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, vec![1, 2]);
+        assert_eq!(
+            out[0].notice,
+            Notice::GuildMemberJoined { guild, player: 2 }
+        );
+
+        // Inviting someone already a member is refused.
+        assert_eq!(
+            r.handle(1, &Request::InviteToGuild { guild, target: 2 }).0,
+            Response::Refused {
+                reason: SocialError::AlreadyInGuild(2, guild).to_string()
+            }
+        );
+
+        // Player 2 (a plain Member) still can't invite — needs Officer+.
+        assert_eq!(
+            r.handle(2, &Request::InviteToGuild { guild, target: 3 }).0,
+            Response::Refused {
+                reason: SocialError::RankTooLow {
+                    have: GuildRank::Member,
+                    need: GuildRank::Officer
+                }
+                .to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn kicking_notifies_the_kicked_player_and_the_remaining_members() {
+        let mut r = realm();
+        r.credit_shards(1, GUILD_CHARTER_COST_SHARDS, Reason::QuestReward)
+            .unwrap();
+        let (resp, _) = r.handle(
+            1,
+            &Request::CreateGuild {
+                name: "Orion".into(),
+            },
+        );
+        let Response::GuildCreated { guild } = resp else {
+            panic!("expected GuildCreated, got {resp:?}");
+        };
+        r.handle(1, &Request::InviteToGuild { guild, target: 2 });
+        r.handle(1, &Request::InviteToGuild { guild, target: 3 });
+
+        let (resp, out) = r.handle(1, &Request::KickFromGuild { guild, target: 2 });
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(out.len(), 1);
+        // Unlike LeaveParty, the kicked player gets no response of their
+        // own, so they're included in the notify list alongside whoever
+        // is left.
+        assert_eq!(out[0].to, vec![1, 2, 3]);
+        assert_eq!(out[0].notice, Notice::GuildMemberLeft { guild, player: 2 });
+
+        // Gone for good — a second kick finds no member.
+        assert_eq!(
+            r.handle(1, &Request::KickFromGuild { guild, target: 2 }).0,
+            Response::Refused {
+                reason: SocialError::NotInGuild(2, guild).to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn changing_rank_is_gated_by_the_stricter_of_current_and_new_rank() {
+        let mut r = realm();
+        r.credit_shards(1, GUILD_CHARTER_COST_SHARDS, Reason::QuestReward)
+            .unwrap();
+        let (resp, _) = r.handle(
+            1,
+            &Request::CreateGuild {
+                name: "Orion".into(),
+            },
+        );
+        let Response::GuildCreated { guild } = resp else {
+            panic!("expected GuildCreated, got {resp:?}");
+        };
+        r.handle(1, &Request::InviteToGuild { guild, target: 2 });
+        r.handle(1, &Request::InviteToGuild { guild, target: 3 });
+
+        // Promoting a plain Member to Officer needs at least Officer —
+        // another plain Member can't do it.
+        assert_eq!(
+            r.handle(
+                2,
+                &Request::ChangeGuildRank {
+                    guild,
+                    target: 3,
+                    new_rank: WireGuildRank::Officer,
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: SocialError::RankTooLow {
+                    have: GuildRank::Member,
+                    need: GuildRank::Officer,
+                }
+                .to_string()
+            }
+        );
+
+        // The Leader can promote; everyone in the guild is notified.
+        let (resp, out) = r.handle(
+            1,
+            &Request::ChangeGuildRank {
+                guild,
+                target: 2,
+                new_rank: WireGuildRank::Officer,
+            },
+        );
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, vec![1, 2, 3]);
+        assert_eq!(
+            out[0].notice,
+            Notice::GuildRankChanged {
+                guild,
+                player: 2,
+                rank: WireGuildRank::Officer,
+            }
+        );
+
+        // Within the Officer tier, that same now-Officer may demote
+        // another Officer-or-below member (bar is the stricter of
+        // current and new rank, floored at Officer — demoting an
+        // Officer to Member keeps the bar at Officer, not Leader).
+        let (resp, _) = r.handle(
+            2,
+            &Request::ChangeGuildRank {
+                guild,
+                target: 2,
+                new_rank: WireGuildRank::Member,
+            },
+        );
+        assert_eq!(resp, Response::Ok);
+
+        // But promoting someone all the way to Leader needs an actual
+        // Leader — an Officer (even player 1, before this last change)
+        // can't do it once no longer ranked Leader-worthy for the
+        // target's new rank.
+        assert_eq!(
+            r.handle(
+                2,
+                &Request::ChangeGuildRank {
+                    guild,
+                    target: 3,
+                    new_rank: WireGuildRank::Leader,
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: SocialError::RankTooLow {
+                    have: GuildRank::Member,
+                    need: GuildRank::Leader,
+                }
+                .to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn paying_upkeep_extends_an_existing_claim_and_an_unclaimed_cell_is_refused() {
+        let mut r = realm();
+        fund(&mut r, 1, 1);
+        claim(&mut r, 1, cell(2));
+
+        // Anyone may pay a claim's upkeep, not only its owner (see this
+        // module's doc comment — `nexus_claims` itself doesn't gate it).
+        fund(&mut r, 2, 1);
+        let (resp, out) = r.handle(2, &Request::PayClaimUpkeep(cell(2)));
+        let expected = r.now_epoch() + CLAIM_UPKEEP_PERIOD_EPOCHS;
+        assert_eq!(
+            resp,
+            Response::UpkeepPaid {
+                paid_through_epoch: expected
+            }
+        );
+        assert!(out.is_empty(), "upkeep isn't announced to anyone");
+        assert_eq!(
+            r.claims
+                .claim(cell_id_of(&cell(2)))
+                .unwrap()
+                .upkeep_paid_through_epoch,
+            expected
+        );
+
+        // A cell nobody has staked has no upkeep to pay.
+        assert_eq!(
+            r.handle(1, &Request::PayClaimUpkeep(cell(9))).0,
+            Response::Refused {
+                reason: ClaimError::NotClaimed(cell_id_of(&cell(9))).to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn releasing_a_claim_frees_it_and_notifies_nearby_players_but_only_a_member_may() {
+        let mut r = realm();
+        fund(&mut r, 1, 1);
+        claim(&mut r, 1, cell(2));
+        put(&mut r, 1, NEAR);
+        put(&mut r, 2, NEAR);
+
+        // Not a member of the owning player: refused.
+        assert_eq!(
+            r.handle(2, &Request::ReleaseClaim(cell(2))).0,
+            Response::Refused {
+                reason: ClaimError::NotAuthorized(2).to_string()
+            }
+        );
+
+        let (resp, out) = r.handle(1, &Request::ReleaseClaim(cell(2)));
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, vec![1, 2]);
+        assert_eq!(out[0].notice, Notice::ClaimReleased { cell: cell(2) });
+        assert!(r.claims.claim(cell_id_of(&cell(2))).is_none());
+
+        // Already released: a second release finds nothing to release.
+        assert_eq!(
+            r.handle(1, &Request::ReleaseClaim(cell(2))).0,
+            Response::Refused {
+                reason: ClaimError::NotClaimed(cell_id_of(&cell(2))).to_string()
+            }
+        );
     }
 }
 #[cfg(test)]

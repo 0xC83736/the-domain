@@ -1,0 +1,27 @@
+[package]
+name        = "nexus_quests"
+description = "The Domain — quests, XP/leveling and request_turn_in (ADR-019)"
+version.workspace    = true
+edition.workspace    = true
+authors.workspace    = true
+license.workspace    = true
+repository.workspace = true
+
+[lib]
+bench = false
+
+# nexus_quests is the third chokepoint crate: it depends directly on both
+# nexus_economy (quest rewards settle as a QuestReward faucet) and
+# nexus_progression (apply_xp_gain crosses a level threshold by calling
+# back into ProgressionStore::grant_level, and reuses its NodeBitset for
+# the completed-quest and quest-flag bitsets — same flat per-player cost
+# reasoning, now applied to "hundreds of realms" worth of quest content).
+# No nexus_net yet: party-shared objective progress needs it, but that's
+# out of scope for this slice (design doc §6).
+[dependencies]
+nexus_economy      = { path = "../nexus_economy" }
+nexus_progression  = { path = "../nexus_progression" }
+serde.workspace     = true
+bincode             = { workspace = true, features = ["serde"] }
+sha2.workspace      = true
+thiserror.workspace = true

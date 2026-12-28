@@ -9,6 +9,14 @@ members = [
     "core/nexus_assets",
     "core/nexus_server",
     "core/nexus_gateway",
+    "core/nexus_economy",
+    "core/nexus_progression",
+    "core/nexus_quests",
+    "core/nexus_combat",
+    "core/nexus_equipment",
+    "core/nexus_inventory",
+    "core/nexus_social",
+    "core/nexus_claims",
 ]
 
 [workspace.package]
@@ -47,6 +55,8 @@ criterion    = { version = "0.5", features = ["html_reports"] }
 lru          = "0.12"
 # Test helpers
 tempfile     = "3"
+# Transaction-ledger hashing (nexus_economy, ADR-017)
+sha2         = "0.10"
 
 [profile.release]
 opt-level   = 3

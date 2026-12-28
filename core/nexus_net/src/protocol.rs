@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 5;
+pub const PROTOCOL_VERSION: u64 = 13;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -23,6 +23,80 @@ pub const CHANNEL_SNAPSHOTS: u8 = 2;
 
 /// A player, as named by their connect ticket.
 pub type PlayerId = u64;
+
+/// A skill-tree node id (`nexus_progression::NodeId`, kept as a plain
+/// `u32` here rather than a dependency on that crate — same reasoning
+/// `nexus_quests::QuestId` gives for staying leaf-crate-local).
+pub type NodeId = u32;
+
+/// A quest id (`nexus_quests::QuestId`), likewise kept local rather than
+/// pulling that crate into the wire layer.
+pub type QuestId = u32;
+
+/// An NPC table entry's id (`nexus_combat::EnemyId`), likewise kept local.
+pub type EnemyId = u32;
+
+/// One spawned NPC's id (`nexus_combat::NpcInstanceId`), likewise kept
+/// local.
+pub type NpcInstanceId = u64;
+
+/// A hit's damage type (`nexus_equipment::DamageType`, as seen through
+/// `nexus_combat`), mirrored here rather than depending on either crate
+/// from the wire layer — a plain enum, not a newtype, because resist
+/// lookup needs to match on which kind of damage this is, not just carry
+/// an opaque id.
+#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DamageType {
+    Slash,
+    Pierce,
+    Blunt,
+    Fire,
+    Frost,
+    Shock,
+    Arcane,
+    Radiation,
+    /// Ignores armor entirely — resolves to zero resist whatever the
+    /// target wears.
+    True,
+}
+
+/// A container id (`nexus_inventory::ContainerId`), likewise kept local
+/// rather than pulling that crate into the wire layer. Identifies a
+/// player's own bag (never sent — the server always resolves "your bag"
+/// from the sender) or a world-loot drop (sent, since a client has to
+/// name which drop it's picking up).
+pub type ContainerId = u64;
+
+/// An item instance id (`nexus_inventory::ItemInstanceId`), likewise
+/// kept local. Opaque here, same as in `nexus_inventory` itself: no
+/// itemization catalog exists yet to look anything up in (ADR-023).
+pub type ItemInstanceId = u64;
+
+/// A party id (`nexus_social::PartyId`), likewise kept local rather than
+/// pulling that crate into the wire layer. Never sent for "my own
+/// party" (the server always resolves that from the sender), only in
+/// [`Response::PartyCreated`] and party notices.
+pub type PartyId = u64;
+
+/// A guild id (`nexus_social::GuildId`), likewise kept local rather than
+/// pulling that crate into the wire layer. Always sent explicitly, unlike
+/// a party id — a player can belong to only one party at a time (so "my
+/// party" is resolvable from the sender alone), but guild membership
+/// isn't tracked that way server-side, and a player could in principle
+/// act for a guild they're not mid-session "in."
+pub type GuildId = u64;
+
+/// A guild member's authorization tier (`nexus_social::GuildRank`),
+/// mirrored here rather than depending on that crate from the wire
+/// layer — same reasoning as [`DamageType`]. Ordering matters (a rank
+/// change needs to compare tiers), so this stays a plain enum rather
+/// than an opaque id.
+#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GuildRank {
+    Member,
+    Officer,
+    Leader,
+}
 
 /// Chosen by the client, unique per connection; echoed in the response.
 pub type RequestId = u32;
@@ -39,8 +113,17 @@ pub struct CellRef {
 /// What a client asks the realm server to do.
 #[derive(Encode, Decode, Clone, Debug, PartialEq)]
 pub enum Request {
-    /// Stake a claim on a cell. (Its Shard cost arrives with nexus_economy.)
+    /// Stake a claim on a cell for yourself. Costs Shards (`nexus_economy`,
+    /// `nexus_claims` ADR-025); refused as [`Response::Refused`] if the
+    /// player can't afford it.
     ClaimCell(CellRef),
+    /// Stake a claim on a cell for a party or guild instead of
+    /// yourself — same cost and refusal conditions as [`Request::ClaimCell`],
+    /// paid from the sender's own wallet either way (`nexus_claims`
+    /// keeps "owner" and "payer" separate on purpose: a claim can be
+    /// shared, but Shard cost is always an individual spend). Refused
+    /// if the sender isn't a member of the named party or guild.
+    ClaimCellFor { cell: CellRef, group: ClaimGroup },
     /// Sets how this player looks to others: an avatar appearance block,
     /// at most [`MAX_LOOK_BYTES`]. The server doesn't read it; the game
     /// encodes and decodes it (ADR-011).
@@ -53,6 +136,123 @@ pub enum Request {
     /// Send me a sandbox zone's whole edit log ([`Notice::ZoneEdits`]), so
     /// my copy of the zone matches the server's.
     SyncZone(String),
+    /// My current Shard balance ([`Response::Balance`], ADR-017).
+    GetBalance,
+    /// Unlocks a skill-tree node, spending skill points and (if the node
+    /// has one) Shards (`nexus_progression`, ADR-018). Refused as
+    /// [`Response::Refused`] if a prerequisite, level, skill-point or
+    /// Shard check fails.
+    UnlockNode(NodeId),
+    /// Starts a quest (`nexus_quests`, ADR-019). Refused as
+    /// [`Response::Refused`] if it's already active/completed/on
+    /// cooldown, a prerequisite or level gate isn't met, or it's scoped
+    /// to a different realm than this one.
+    AcceptQuest(QuestId),
+    /// Turns in a quest whose objectives are all complete, settling its
+    /// XP, Shard reward and any level-up in one call
+    /// ([`Response::QuestTurnedIn`]). Refused if the quest isn't active
+    /// for this player or its objectives aren't finished yet.
+    TurnInQuest(QuestId),
+    /// Resolves a hit against a spawned NPC instance (`nexus_combat`,
+    /// ADR-020): mitigates `damage` through the target's armor, subtracts
+    /// health, and — if lethal — settles the kill's XP and quest
+    /// progress, answered as [`Response::HitResolved`]. The attacker's
+    /// position is the server's own last-accepted position for this
+    /// player, never anything carried in this request — same reasoning
+    /// [`Request::EditTerrain`] reads the player's position from the
+    /// realm rather than trusting a client-supplied one — and the
+    /// target's position likewise comes from the server's own NPC
+    /// instance, not this request.
+    ///
+    /// `damage`/`range_cm`/`damage_type` describe the weapon's hit,
+    /// taken from the client as-is: there is no `EquipmentComponent`
+    /// store yet (`nexus_equipment`, ADR-021) for the server to resolve
+    /// a player's actually-equipped weapon stats itself, so this is a
+    /// trust-the-client placeholder, same as `HitContext`'s own doc
+    /// comment already flags for hit validation in general. Replacing it
+    /// with the server's own resolved weapon stats is a data-source swap
+    /// once that store exists, not a reshape of this request.
+    ResolveHit {
+        target: NpcInstanceId,
+        damage: f32,
+        range_cm: f32,
+        damage_type: DamageType,
+    },
+    /// Reorders two slots within the sender's own bag (`nexus_inventory`,
+    /// ADR-023). Refused if `from_slot` is empty or `to_slot` is already
+    /// occupied — merging onto an occupied slot is `TransferItem`'s job
+    /// (not yet exposed here, see this crate's module doc comment), not
+    /// a move's.
+    MoveItem { from_slot: u16, to_slot: u16 },
+    /// Claims a world-loot drop into a slot in the sender's own bag.
+    /// Refused if `drop` isn't a known drop, is too far from the
+    /// sender's own (server-known) position to reach, or `destination_slot`
+    /// is already occupied.
+    PickupItem {
+        drop: ContainerId,
+        destination_slot: u16,
+    },
+    /// Drops the item in bag slot `slot` onto the ground at the sender's
+    /// own (server-known) position, answered as
+    /// [`Response::ItemDropped`] and announced to nearby players as
+    /// [`Notice::WorldItemDropped`]. Refused if `slot` is empty.
+    DropItem { slot: u16 },
+    /// Creates a new party with the sender as its sole member and
+    /// leader (`nexus_social`, ADR-024), answered as
+    /// [`Response::PartyCreated`]. Refused if the sender is already in
+    /// a party.
+    CreateParty,
+    /// Invites `target` into the sender's own current party. Refused if
+    /// the sender isn't in a party, `target` is already in one, or the
+    /// party is already at its member cap. Announced to the party's
+    /// members (the new member included) as [`Notice::PartyJoined`].
+    InviteToParty { target: PlayerId },
+    /// Leaves the sender's own current party. If this drops membership
+    /// to one, the party disbands too (`nexus_social`'s own rule, not a
+    /// second request). Announced to any members left behind as
+    /// [`Notice::PartyLeft`]. Refused if the sender isn't in a party.
+    LeaveParty,
+    /// Extends a claim's paid-through epoch by a server-chosen period,
+    /// spending a server-chosen Shard cost (`nexus_claims`, ADR-025),
+    /// answered as [`Response::UpkeepPaid`]. Refused if the cell isn't
+    /// in a known zone, or isn't currently claimed. Any player may pay
+    /// a claim's upkeep, not only its owner — `nexus_claims` itself
+    /// doesn't gate this chokepoint on ownership.
+    PayClaimUpkeep(CellRef),
+    /// Voluntarily gives up a claim, answered as [`Response::Ok`] and
+    /// announced to nearby players as [`Notice::ClaimReleased`].
+    /// Refused if the cell isn't in a known zone, isn't currently
+    /// claimed, or the sender isn't a member of its owning player,
+    /// party or guild.
+    ReleaseClaim(CellRef),
+    /// Founds a new guild named `name` with the sender as its sole
+    /// member and `Leader` (`nexus_social`, ADR-024), spending a
+    /// server-chosen Shard charter cost, answered as
+    /// [`Response::GuildCreated`]. Refused if the sender can't afford
+    /// the charter.
+    CreateGuild { name: String },
+    /// Adds `target` to `guild` as a plain `Member` — there is no
+    /// separate accept step, same as `InviteToParty`. Refused unless
+    /// the sender is at least `Officer` in `guild`, or if `target` is
+    /// already a member. Announced to the whole guild (the new member
+    /// included) as [`Notice::GuildMemberJoined`].
+    InviteToGuild { guild: GuildId, target: PlayerId },
+    /// Removes `target` from `guild`. Refused unless the sender is at
+    /// least `Officer`, or if `target` isn't a member. Announced to
+    /// `target` and the guild's remaining members as
+    /// [`Notice::GuildMemberLeft`].
+    KickFromGuild { guild: GuildId, target: PlayerId },
+    /// Sets `target`'s rank in `guild` to `new_rank`. Refused unless the
+    /// sender holds at least the stricter of `target`'s current rank and
+    /// `new_rank` (and at least `Officer` regardless) — so demoting an
+    /// Officer, or promoting to Officer or above, always needs a
+    /// Leader. Announced to the whole guild as
+    /// [`Notice::GuildRankChanged`].
+    ChangeGuildRank {
+        guild: GuildId,
+        target: PlayerId,
+        new_rank: GuildRank,
+    },
 }
 
 /// One sphere edit to a sandbox zone, named by its persistence id
@@ -97,21 +297,96 @@ pub enum Response {
     /// Done, nothing more to say (SetLook).
     Ok,
     /// The request was well-formed but this server can't serve it
-    /// (e.g. no such zone in this realm).
+    /// (e.g. no such zone in this realm, or not enough Shards for a
+    /// ClaimCell stake).
     Refused {
         reason: String,
     },
+    /// Answers GetBalance: this player's current Shard balance.
+    Balance(u64),
+    /// Answers TurnInQuest: the XP and Shards it paid out, and how many
+    /// levels that XP crossed (0 if none).
+    QuestTurnedIn {
+        xp: u64,
+        shards: Option<u64>,
+        levels_gained: u32,
+    },
+    /// Answers ResolveHit: the damage actually dealt (after armor
+    /// mitigation) and the target's remaining health, plus what the kill
+    /// paid out if this hit was lethal.
+    HitResolved {
+        damage_dealt: f32,
+        target_health_remaining: f32,
+        kill: Option<KillOutcome>,
+    },
+    /// Answers PickupItem: what was actually picked up (so the client
+    /// can render it without waiting on anything else).
+    ItemPickedUp {
+        item_instance_id: ItemInstanceId,
+        stack_count: u32,
+    },
+    /// Answers DropItem: the id of the new world-loot container, so the
+    /// dropper can refer back to their own drop (e.g. to cancel showing
+    /// a "pick it back up" prompt once it despawns).
+    ItemDropped {
+        drop: ContainerId,
+    },
+    /// Answers CreateParty: the new party's id.
+    PartyCreated {
+        party: PartyId,
+    },
+    /// Answers PayClaimUpkeep: the claim's new paid-through epoch.
+    UpkeepPaid {
+        paid_through_epoch: u64,
+    },
+    /// Answers CreateGuild: the new guild's id.
+    GuildCreated {
+        guild: GuildId,
+    },
+}
+
+/// What a lethal [`Request::ResolveHit`] paid out — mirrors
+/// `nexus_combat::KillReceipt` without its `target` field (the request
+/// already named the target, so the response doesn't repeat it).
+#[derive(Encode, Decode, Clone, Debug, PartialEq)]
+pub struct KillOutcome {
+    pub enemy_id: EnemyId,
+    pub xp_awarded: u64,
+    pub levels_gained: u32,
+    pub loot_table_id: String,
 }
 
 #[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimOutcome {
     Granted,
-    /// The player already holds this cell.
+    /// This exact owner — the player themselves, or the party/guild a
+    /// `ClaimCellFor` named — already holds this cell.
     AlreadyYours,
     /// Somebody else holds it.
     ClaimedByOther {
-        owner: PlayerId,
+        owner: ClaimOwner,
     },
+}
+
+/// Who holds a claim cell (`nexus_social::GroupRef`, mirrored here
+/// rather than depending on that crate from the wire layer — same
+/// reasoning as [`GuildRank`]). Unlike [`ClaimGroup`], this can name a
+/// lone player: an individual `ClaimCell` stake is still the common
+/// case, and the response/notice need to report it either way.
+#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimOwner {
+    Player(PlayerId),
+    Party(PartyId),
+    Guild(GuildId),
+}
+
+/// Who to stake a claim for, from [`Request::ClaimCellFor`] — like
+/// [`ClaimOwner`] minus `Player`: staking for yourself is plain
+/// `Request::ClaimCell`, which needs no owner argument at all.
+#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimGroup {
+    Party(PartyId),
+    Guild(GuildId),
 }
 
 /// Something that changed in the realm, pushed to the clients that need it.
@@ -119,7 +394,7 @@ pub enum ClaimOutcome {
 pub enum Notice {
     CellClaimed {
         cell: CellRef,
-        owner: PlayerId,
+        owner: ClaimOwner,
     },
     /// The appearance block a snapshot's `look` hash names. Sent to each
     /// player once per hash, before or with the first snapshot that uses it.
@@ -139,6 +414,67 @@ pub enum Notice {
         zone: String,
         from: u32,
         edits: Vec<ZoneEdit>,
+    },
+    /// An NPC instance died, sent to everyone near enough to have seen
+    /// it (same audience reasoning as [`Notice::CellClaimed`]) — a
+    /// non-lethal hit isn't broadcast: NPC health isn't synced to
+    /// observers yet (no snapshot entry for NPCs), only a kill's final
+    /// despawn.
+    NpcKilled {
+        instance: NpcInstanceId,
+        enemy_id: EnemyId,
+    },
+    /// A world-loot drop appeared at `pos` (`DropItem`, or in future a
+    /// chest/kill), sent to everyone near enough to see it.
+    WorldItemDropped {
+        drop: ContainerId,
+        item_instance_id: ItemInstanceId,
+        stack_count: u32,
+        pos: [f32; 3],
+    },
+    /// A world-loot drop is gone (picked up), sent to everyone who could
+    /// have seen it, so their client despawns it even if they weren't
+    /// the one who picked it up.
+    WorldItemRemoved {
+        drop: ContainerId,
+    },
+    /// `player` joined `party` (via `InviteToParty`), sent to every
+    /// member of that party, the new member included.
+    PartyJoined {
+        party: PartyId,
+        player: PlayerId,
+    },
+    /// `player` left `party` (via `LeaveParty`), sent to whichever
+    /// members are left; not sent at all if the party disbanded (no one
+    /// left to tell — the leaver already has their own response).
+    PartyLeft {
+        party: PartyId,
+        player: PlayerId,
+    },
+    /// A claim was voluntarily released (`ReleaseClaim`), sent to
+    /// everyone near enough to have seen it claimed, so their client
+    /// shows the cell as free again.
+    ClaimReleased {
+        cell: CellRef,
+    },
+    /// `player` joined `guild` (via `InviteToGuild`), sent to every
+    /// member of that guild, the new member included.
+    GuildMemberJoined {
+        guild: GuildId,
+        player: PlayerId,
+    },
+    /// `player` left `guild` (via `KickFromGuild`), sent to `player`
+    /// themselves and to whichever members remain.
+    GuildMemberLeft {
+        guild: GuildId,
+        player: PlayerId,
+    },
+    /// `player`'s rank in `guild` changed to `rank` (via
+    /// `ChangeGuildRank`), sent to every member of that guild.
+    GuildRankChanged {
+        guild: GuildId,
+        player: PlayerId,
+        rank: GuildRank,
     },
 }
 
@@ -273,7 +609,9 @@ mod tests {
         assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
         let r = ServerMessage::Response {
             id: 7,
-            response: Response::ClaimCell(ClaimOutcome::ClaimedByOther { owner: 9 }),
+            response: Response::ClaimCell(ClaimOutcome::ClaimedByOther {
+                owner: ClaimOwner::Player(9),
+            }),
         };
         assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
         let s = ServerMessage::Snapshot {
@@ -358,6 +696,317 @@ mod tests {
         assert_ne!(look_hash(b"a"), look_hash(b"b"));
         assert_ne!(look_hash(&[]), 0);
         assert_eq!(look_hash(b"same"), look_hash(b"same"));
+    }
+
+    #[test]
+    fn get_balance_round_trips() {
+        let m = ClientMessage::Request {
+            id: 3,
+            request: Request::GetBalance,
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+        let r = ServerMessage::Response {
+            id: 3,
+            response: Response::Balance(150),
+        };
+        assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+    }
+
+    #[test]
+    fn progression_and_quest_requests_round_trip() {
+        let m = ClientMessage::Request {
+            id: 5,
+            request: Request::UnlockNode(42),
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 6,
+            request: Request::AcceptQuest(7),
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 7,
+            request: Request::TurnInQuest(7),
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let r = ServerMessage::Response {
+            id: 7,
+            response: Response::QuestTurnedIn {
+                xp: 500,
+                shards: Some(15),
+                levels_gained: 1,
+            },
+        };
+        assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+    }
+
+    #[test]
+    fn resolve_hit_requests_and_responses_round_trip() {
+        let m = ClientMessage::Request {
+            id: 8,
+            request: Request::ResolveHit {
+                target: 42,
+                damage: 20.0,
+                range_cm: 500.0,
+                damage_type: DamageType::Slash,
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let r = ServerMessage::Response {
+            id: 8,
+            response: Response::HitResolved {
+                damage_dealt: 10.0,
+                target_health_remaining: 0.0,
+                kill: Some(KillOutcome {
+                    enemy_id: 1,
+                    xp_awarded: 25,
+                    levels_gained: 0,
+                    loot_table_id: "wolf_common".to_string(),
+                }),
+            },
+        };
+        assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+
+        let n = ServerMessage::Notice(Notice::NpcKilled {
+            instance: 42,
+            enemy_id: 1,
+        });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+    }
+
+    #[test]
+    fn inventory_requests_responses_and_notices_round_trip() {
+        let m = ClientMessage::Request {
+            id: 9,
+            request: Request::MoveItem {
+                from_slot: 0,
+                to_slot: 5,
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 10,
+            request: Request::PickupItem {
+                drop: 42,
+                destination_slot: 0,
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 11,
+            request: Request::DropItem { slot: 3 },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let r = ServerMessage::Response {
+            id: 10,
+            response: Response::ItemPickedUp {
+                item_instance_id: 77,
+                stack_count: 5,
+            },
+        };
+        assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+
+        let r = ServerMessage::Response {
+            id: 11,
+            response: Response::ItemDropped { drop: 42 },
+        };
+        assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+
+        let n = ServerMessage::Notice(Notice::WorldItemDropped {
+            drop: 42,
+            item_instance_id: 77,
+            stack_count: 5,
+            pos: [1.0, 2.0, 3.0],
+        });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+
+        let n = ServerMessage::Notice(Notice::WorldItemRemoved { drop: 42 });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+    }
+
+    #[test]
+    fn party_requests_responses_and_notices_round_trip() {
+        let m = ClientMessage::Request {
+            id: 12,
+            request: Request::CreateParty,
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 13,
+            request: Request::InviteToParty { target: 2 },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 14,
+            request: Request::LeaveParty,
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let r = ServerMessage::Response {
+            id: 12,
+            response: Response::PartyCreated { party: 7 },
+        };
+        assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+
+        let n = ServerMessage::Notice(Notice::PartyJoined {
+            party: 7,
+            player: 2,
+        });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+
+        let n = ServerMessage::Notice(Notice::PartyLeft {
+            party: 7,
+            player: 2,
+        });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+    }
+
+    #[test]
+    fn claim_upkeep_and_release_requests_responses_and_notices_round_trip() {
+        let cell = CellRef {
+            zone: "Regolith.DigSite".into(),
+            cell: [1, 2, 3],
+        };
+
+        let m = ClientMessage::Request {
+            id: 15,
+            request: Request::PayClaimUpkeep(cell.clone()),
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 16,
+            request: Request::ReleaseClaim(cell.clone()),
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let r = ServerMessage::Response {
+            id: 15,
+            response: Response::UpkeepPaid {
+                paid_through_epoch: 14,
+            },
+        };
+        assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+
+        let n = ServerMessage::Notice(Notice::ClaimReleased { cell });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+    }
+
+    #[test]
+    fn guild_requests_responses_and_notices_round_trip() {
+        let m = ClientMessage::Request {
+            id: 17,
+            request: Request::CreateGuild {
+                name: "Orion Miners".into(),
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 18,
+            request: Request::InviteToGuild {
+                guild: 7,
+                target: 2,
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 19,
+            request: Request::KickFromGuild {
+                guild: 7,
+                target: 2,
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 20,
+            request: Request::ChangeGuildRank {
+                guild: 7,
+                target: 2,
+                new_rank: GuildRank::Officer,
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let r = ServerMessage::Response {
+            id: 17,
+            response: Response::GuildCreated { guild: 7 },
+        };
+        assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+
+        let n = ServerMessage::Notice(Notice::GuildMemberJoined {
+            guild: 7,
+            player: 2,
+        });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+
+        let n = ServerMessage::Notice(Notice::GuildMemberLeft {
+            guild: 7,
+            player: 2,
+        });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+
+        let n = ServerMessage::Notice(Notice::GuildRankChanged {
+            guild: 7,
+            player: 2,
+            rank: GuildRank::Officer,
+        });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+    }
+
+    #[test]
+    fn claim_cell_for_and_group_owned_claims_round_trip() {
+        let cell = CellRef {
+            zone: "Regolith.DigSite".into(),
+            cell: [4, 5, 6],
+        };
+
+        let m = ClientMessage::Request {
+            id: 21,
+            request: Request::ClaimCellFor {
+                cell: cell.clone(),
+                group: ClaimGroup::Party(7),
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 22,
+            request: Request::ClaimCellFor {
+                cell: cell.clone(),
+                group: ClaimGroup::Guild(8),
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        for owner in [
+            ClaimOwner::Player(1),
+            ClaimOwner::Party(7),
+            ClaimOwner::Guild(8),
+        ] {
+            let r = ServerMessage::Response {
+                id: 23,
+                response: Response::ClaimCell(ClaimOutcome::ClaimedByOther { owner }),
+            };
+            assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+
+            let n = ServerMessage::Notice(Notice::CellClaimed {
+                cell: cell.clone(),
+                owner,
+            });
+            assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+        }
     }
 
     #[test]

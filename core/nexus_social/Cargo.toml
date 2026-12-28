@@ -1,0 +1,31 @@
+[package]
+name        = "nexus_social"
+description = "The Domain — party and guild membership chokepoints, and the quest-sharing extension (ADR-024)"
+version.workspace    = true
+edition.workspace    = true
+authors.workspace    = true
+license.workspace    = true
+repository.workspace = true
+
+[lib]
+bench = false
+
+# The sixth chokepoint crate. Owns PartyComponent (ephemeral,
+# session-scoped) and GuildComponent (persistent) — two lifetimes, one
+# shared GroupRef concept, per party-guild-social-system.md §1. Depends
+# on nexus_economy for the real guild-charter Shard sink (the cost
+# genuinely originates here, so this crate calls Ledger::apply directly,
+# same precedent as nexus_quests::request_turn_in paying out its own
+# rewards) and on nexus_quests for the party_shareable objective-progress
+# loop (§4). Deliberately does NOT depend on nexus_world (claim
+# GroupRef ownership — mining claims aren't a built crate yet) or
+# nexus_inventory (guild bank — deferred, see ADR-024) or nexus_net
+# (chat channel-scoping and cross-realm party visibility are a routing
+# detail of an RPC layer that doesn't exist as code yet).
+[dependencies]
+serde.workspace      = true
+bincode              = { workspace = true, features = ["serde"] }
+sha2.workspace        = true
+thiserror.workspace   = true
+nexus_economy  = { path = "../nexus_economy" }
+nexus_quests   = { path = "../nexus_quests" }
