@@ -88,6 +88,25 @@ pub const NEXUS_NET_EVENT_UPKEEP_PAID: u32 = 21;
 /// A claim was voluntarily released, sent to everyone near enough to
 /// have seen it claimed: `text` the zone, `cell` the cell.
 pub const NEXUS_NET_EVENT_CLAIM_RELEASED: u32 = 22;
+/// A response to CreateGuild: `player` carries the new guild's id, not
+/// a player id.
+pub const NEXUS_NET_EVENT_GUILD_CREATED: u32 = 23;
+/// Someone joined a guild (seen by every member, the new member
+/// included): `player` the guild id, not a player id; `cell[0]` the
+/// player who joined.
+pub const NEXUS_NET_EVENT_GUILD_MEMBER_JOINED: u32 = 24;
+/// Someone left a guild (seen by the player who left, and by the
+/// guild's remaining members): `player` the guild id, not a player id;
+/// `cell[0]` the player who left.
+pub const NEXUS_NET_EVENT_GUILD_MEMBER_LEFT: u32 = 25;
+/// A guild member's rank changed (seen by every member): `player` the
+/// guild id, not a player id; `cell[0]` the player whose rank changed;
+/// `code` their new rank, a NEXUS_NET_GUILD_RANK_* value.
+pub const NEXUS_NET_EVENT_GUILD_RANK_CHANGED: u32 = 26;
+
+pub const NEXUS_NET_GUILD_RANK_MEMBER: u32 = 0;
+pub const NEXUS_NET_GUILD_RANK_OFFICER: u32 = 1;
+pub const NEXUS_NET_GUILD_RANK_LEADER: u32 = 2;
 
 pub const NEXUS_NET_CLAIM_GRANTED: u32 = 0;
 pub const NEXUS_NET_CLAIM_ALREADY_YOURS: u32 = 1;
@@ -105,11 +124,13 @@ pub struct NexusNetEvent {
     /// CLAIM_RESULT: a NEXUS_NET_CLAIM_* value. QUEST_TURNED_IN: levels
     /// gained (0 if none). HIT_RESOLVED: 1 if the hit was lethal, else 0.
     /// ITEM_PICKED_UP and WORLD_ITEM_DROPPED: the stack count.
+    /// GUILD_RANK_CHANGED: the new rank, a NEXUS_NET_GUILD_RANK_* value.
     pub code: u32,
     /// CELL_CLAIMED: the cell. HIT_RESOLVED (lethal only): `[0]` the
     /// enemy id. NPC_KILLED: `[0]` the enemy id. WORLD_ITEM_DROPPED:
     /// `[0]` the item instance id. PARTY_JOINED and PARTY_LEFT: `[0]`
-    /// the player who joined/left.
+    /// the player who joined/left. GUILD_MEMBER_JOINED, GUILD_MEMBER_LEFT
+    /// and GUILD_RANK_CHANGED: `[0]` the player affected.
     pub cell: [i32; 3],
     /// CORRECTED: where the character should be (world cm). TERRAIN_EDITED:
     /// the edit's centre. HIT_RESOLVED (lethal only): `[0]` the XP
@@ -130,7 +151,10 @@ pub struct NexusNetEvent {
     /// instance id, not a player id. ITEM_DROPPED, WORLD_ITEM_DROPPED
     /// and WORLD_ITEM_REMOVED: the drop's container id, not a player id.
     /// PARTY_CREATED, PARTY_JOINED and PARTY_LEFT: the party id, not a
-    /// player id (see `code` for the player, on the latter two).
+    /// player id (see `cell[0]` for the player, on the latter two).
+    /// GUILD_CREATED, GUILD_MEMBER_JOINED, GUILD_MEMBER_LEFT and
+    /// GUILD_RANK_CHANGED: the guild id, not a player id (see `cell[0]`
+    /// for the player, on the latter three).
     pub player: u64,
     /// UTF-8, NUL-terminated (cut short if needed). CONNECTED: the realm.
     /// DISCONNECTED and REFUSED: the reason. CELL_CLAIMED and
@@ -375,6 +399,38 @@ impl NexusNetEvent {
                 ..Self::new(NEXUS_NET_EVENT_CLAIM_RELEASED)
             }
             .with_text(&cell.zone),
+            ClientEvent::Response {
+                id,
+                response: Response::GuildCreated { guild },
+            } => Self {
+                request_id: *id,
+                player: *guild,
+                ..Self::new(NEXUS_NET_EVENT_GUILD_CREATED)
+            },
+            ClientEvent::Notice(Notice::GuildMemberJoined { guild, player }) => Self {
+                player: *guild,
+                cell: [*player as i32, 0, 0],
+                ..Self::new(NEXUS_NET_EVENT_GUILD_MEMBER_JOINED)
+            },
+            ClientEvent::Notice(Notice::GuildMemberLeft { guild, player }) => Self {
+                player: *guild,
+                cell: [*player as i32, 0, 0],
+                ..Self::new(NEXUS_NET_EVENT_GUILD_MEMBER_LEFT)
+            },
+            ClientEvent::Notice(Notice::GuildRankChanged {
+                guild,
+                player,
+                rank,
+            }) => Self {
+                player: *guild,
+                cell: [*player as i32, 0, 0],
+                code: match rank {
+                    GuildRank::Member => NEXUS_NET_GUILD_RANK_MEMBER,
+                    GuildRank::Officer => NEXUS_NET_GUILD_RANK_OFFICER,
+                    GuildRank::Leader => NEXUS_NET_GUILD_RANK_LEADER,
+                },
+                ..Self::new(NEXUS_NET_EVENT_GUILD_RANK_CHANGED)
+            },
             ClientEvent::Corrected { pos, vel, airborne } => Self {
                 pos: *pos,
                 vel: *vel,
@@ -948,6 +1004,97 @@ pub unsafe extern "C" fn nexus_net_encode_release_claim(
     )
 }
 
+/// Encodes a CreateGuild request for [`nexus_net_send_request`]: founds
+/// a new guild named `name` with the sender as its sole member and
+/// Leader. The server answers with a GUILD_CREATED event, or REFUSED.
+/// Returns its length, or 0 if `name` is bad or `out` is too small.
+///
+/// # Safety
+/// `name` must be a NUL-terminated string; `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_create_guild(
+    name: *const c_char,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let Some(name) = str_arg(name) else {
+        return 0;
+    };
+    write_out(
+        &encode(&Request::CreateGuild {
+            name: name.to_owned(),
+        }),
+        out,
+        cap,
+    )
+}
+
+/// Encodes an InviteToGuild request for [`nexus_net_send_request`]: adds
+/// `target` to `guild` as a plain member. The server answers with a
+/// plain OK event, or REFUSED. Returns its length, or 0 if `out` is too
+/// small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_invite_to_guild(
+    guild: u64,
+    target: u64,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    write_out(&encode(&Request::InviteToGuild { guild, target }), out, cap)
+}
+
+/// Encodes a KickFromGuild request for [`nexus_net_send_request`]:
+/// removes `target` from `guild`. The server answers with a plain OK
+/// event, or REFUSED. Returns its length, or 0 if `out` is too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_kick_from_guild(
+    guild: u64,
+    target: u64,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    write_out(&encode(&Request::KickFromGuild { guild, target }), out, cap)
+}
+
+/// Encodes a ChangeGuildRank request for [`nexus_net_send_request`]:
+/// sets `target`'s rank in `guild` to `new_rank`, a
+/// NEXUS_NET_GUILD_RANK_* value. The server answers with a plain OK
+/// event, or REFUSED. Returns its length, or 0 if `new_rank` is out of
+/// range or `out` is too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_change_guild_rank(
+    guild: u64,
+    target: u64,
+    new_rank: u32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let new_rank = match new_rank {
+        NEXUS_NET_GUILD_RANK_MEMBER => GuildRank::Member,
+        NEXUS_NET_GUILD_RANK_OFFICER => GuildRank::Officer,
+        NEXUS_NET_GUILD_RANK_LEADER => GuildRank::Leader,
+        _ => return 0,
+    };
+    write_out(
+        &encode(&Request::ChangeGuildRank {
+            guild,
+            target,
+            new_rank,
+        }),
+        out,
+        cap,
+    )
+}
+
 /// Records one frame of the player's input after the game moved their
 /// character with it: the requested direction in world XY (length up to
 /// 1), the frame's length in seconds, and whether jump was pressed
@@ -1348,6 +1495,103 @@ mod tests {
         }));
         assert_eq!(released.kind, NEXUS_NET_EVENT_CLAIM_RELEASED);
         assert_eq!(released.cell, [1, 2, 3]);
+    }
+
+    #[test]
+    fn guild_requests_encode_and_bad_arguments_are_refused() {
+        let mut out = [0u8; 256];
+        let name = c"Orion Miners";
+
+        let n =
+            unsafe { nexus_net_encode_create_guild(name.as_ptr(), out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::CreateGuild {
+                name: "Orion Miners".into()
+            })
+        );
+        let n =
+            unsafe { nexus_net_encode_create_guild(std::ptr::null(), out.as_mut_ptr(), out.len()) };
+        assert_eq!(n, 0);
+
+        let n = unsafe { nexus_net_encode_invite_to_guild(7, 2, out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::InviteToGuild {
+                guild: 7,
+                target: 2
+            })
+        );
+
+        let n = unsafe { nexus_net_encode_kick_from_guild(7, 2, out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::KickFromGuild {
+                guild: 7,
+                target: 2
+            })
+        );
+
+        let n = unsafe {
+            nexus_net_encode_change_guild_rank(
+                7,
+                2,
+                NEXUS_NET_GUILD_RANK_OFFICER,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::ChangeGuildRank {
+                guild: 7,
+                target: 2,
+                new_rank: GuildRank::Officer,
+            })
+        );
+        let n =
+            unsafe { nexus_net_encode_change_guild_rank(7, 2, 99, out.as_mut_ptr(), out.len()) };
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn guild_response_and_notices_carry_their_fields() {
+        let created = NexusNetEvent::from_single(&ClientEvent::Response {
+            id: 17,
+            response: Response::GuildCreated { guild: 7 },
+        });
+        assert_eq!(created.kind, NEXUS_NET_EVENT_GUILD_CREATED);
+        assert_eq!(created.player, 7);
+
+        let joined = NexusNetEvent::from_single(&ClientEvent::Notice(Notice::GuildMemberJoined {
+            guild: 7,
+            player: 2,
+        }));
+        assert_eq!(joined.kind, NEXUS_NET_EVENT_GUILD_MEMBER_JOINED);
+        assert_eq!(joined.player, 7);
+        assert_eq!(joined.cell[0], 2);
+
+        let left = NexusNetEvent::from_single(&ClientEvent::Notice(Notice::GuildMemberLeft {
+            guild: 7,
+            player: 2,
+        }));
+        assert_eq!(left.kind, NEXUS_NET_EVENT_GUILD_MEMBER_LEFT);
+        assert_eq!(left.player, 7);
+        assert_eq!(left.cell[0], 2);
+
+        let ranked = NexusNetEvent::from_single(&ClientEvent::Notice(Notice::GuildRankChanged {
+            guild: 7,
+            player: 2,
+            rank: GuildRank::Officer,
+        }));
+        assert_eq!(ranked.kind, NEXUS_NET_EVENT_GUILD_RANK_CHANGED);
+        assert_eq!(ranked.player, 7);
+        assert_eq!(ranked.cell[0], 2);
+        assert_eq!(ranked.code, NEXUS_NET_GUILD_RANK_OFFICER);
     }
 
     #[test]
