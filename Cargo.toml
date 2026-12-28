@@ -51,6 +51,10 @@ anyhow       = "1"
 thiserror    = "1"
 # Benchmarking
 criterion    = { version = "0.5", features = ["html_reports"] }
+# Asset cache (nexus_assets)
+lru          = "0.12"
+# Test helpers
+tempfile     = "3"
 # Transaction-ledger hashing (nexus_economy, ADR-017)
 sha2         = "0.10"
 

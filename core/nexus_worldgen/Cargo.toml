@@ -1,6 +1,6 @@
 [package]
 name        = "nexus_worldgen"
-description = "The Domain — nexus_worldgen subsystem (Phase 1 stub)"
+description = "The Domain — procedural realm generation: manifests and terrain recipes"
 version.workspace    = true
 edition.workspace    = true
 authors.workspace    = true
@@ -10,15 +10,16 @@ repository.workspace = true
 [lib]
 bench = false
 
+# `nexus_worldgen` writes into the same SVO chunk storage every realm's
+# terrain lives in, so it depends on `nexus_world` directly rather than
+# re-deriving a density/zone shape of its own. It is not linked into the
+# NexusCore UE staticlib (no FFI yet, see ADR-015) and never will depend on
+# `nexus_ecs`, `nexus_combat`, `nexus_economy` or `nexus_quests`: the
+# population half (§4 of the design doc) only consumes those crates' data
+# shapes once they exist, it never has those crates depend back on it.
 [dependencies]
-nexus_ecs    = { path = "../nexus_ecs" }
-glam.workspace       = true
-parking_lot.workspace = true
-tokio.workspace      = true
-tracing.workspace    = true
+nexus_world  = { path = "../nexus_world" }
 thiserror.workspace  = true
-anyhow.workspace     = true
 
 [dev-dependencies]
 criterion.workspace  = true
-tokio = { version = "1", features = ["full", "test-util"] }
