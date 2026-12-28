@@ -10,8 +10,14 @@
 #include "InputActionValue.h"
 #include "NexusAvatarComponent.h"
 #include "NexusHUDComponent.h"
+#include "NexusInventoryComponent.h"
+#include "NexusLevelXPComponent.h"
+#include "NexusPartyPanelComponent.h"
 #include "NexusPauseMenuComponent.h"
+#include "NexusQuestLogComponent.h"
+#include "NexusSkillTreeComponent.h"
 #include "NexusTerrainToolComponent.h"
+#include "NexusWeaponHUDComponent.h"
 #include "NexusZoneBannerComponent.h"
 
 ADomainCharacter::ADomainCharacter()
@@ -72,6 +78,12 @@ ADomainCharacter::ADomainCharacter()
     Avatar = CreateDefaultSubobject<UNexusAvatarComponent>(TEXT("Avatar"));
     HUD = CreateDefaultSubobject<UNexusHUDComponent>(TEXT("HUD"));
     PauseMenu = CreateDefaultSubobject<UNexusPauseMenuComponent>(TEXT("PauseMenu"));
+    LevelXP = CreateDefaultSubobject<UNexusLevelXPComponent>(TEXT("LevelXP"));
+    PartyPanel = CreateDefaultSubobject<UNexusPartyPanelComponent>(TEXT("PartyPanel"));
+    WeaponHUD = CreateDefaultSubobject<UNexusWeaponHUDComponent>(TEXT("WeaponHUD"));
+    Inventory = CreateDefaultSubobject<UNexusInventoryComponent>(TEXT("Inventory"));
+    QuestLog = CreateDefaultSubobject<UNexusQuestLogComponent>(TEXT("QuestLog"));
+    SkillTree = CreateDefaultSubobject<UNexusSkillTreeComponent>(TEXT("SkillTree"));
 }
 
 void ADomainCharacter::BeginPlay()
@@ -172,6 +184,21 @@ void ADomainCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputCom
             EnhancedInputComponent->BindAction(BrushSizeAction, ETriggerEvent::Started, this,
                                                &ADomainCharacter::AdjustBrush);
         }
+        if (InventoryAction)
+        {
+            EnhancedInputComponent->BindAction(InventoryAction, ETriggerEvent::Started, this,
+                                               &ADomainCharacter::ToggleInventory);
+        }
+        if (QuestLogAction)
+        {
+            EnhancedInputComponent->BindAction(QuestLogAction, ETriggerEvent::Started, this,
+                                               &ADomainCharacter::ToggleQuestLog);
+        }
+        if (SkillTreeAction)
+        {
+            EnhancedInputComponent->BindAction(SkillTreeAction, ETriggerEvent::Started, this,
+                                               &ADomainCharacter::ToggleSkillTree);
+        }
     }
 }
 
@@ -183,6 +210,21 @@ void ADomainCharacter::ToggleAvatarEditor()
 void ADomainCharacter::TogglePauseMenu()
 {
     PauseMenu->Toggle();
+}
+
+void ADomainCharacter::ToggleInventory()
+{
+    Inventory->ToggleInventory();
+}
+
+void ADomainCharacter::ToggleQuestLog()
+{
+    QuestLog->ToggleJournal();
+}
+
+void ADomainCharacter::ToggleSkillTree()
+{
+    SkillTree->TogglePanel();
 }
 
 void ADomainCharacter::ToggleTerrainTool()

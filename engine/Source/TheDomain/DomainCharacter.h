@@ -14,6 +14,12 @@ class UNexusZoneBannerComponent;
 class UNexusAvatarComponent;
 class UNexusHUDComponent;
 class UNexusPauseMenuComponent;
+class UNexusLevelXPComponent;
+class UNexusPartyPanelComponent;
+class UNexusWeaponHUDComponent;
+class UNexusInventoryComponent;
+class UNexusQuestLogComponent;
+class UNexusSkillTreeComponent;
 struct FInputActionValue;
 
 /**
@@ -56,6 +62,17 @@ struct FInputActionValue;
  * The terrain tool is an item: IA_Equip (1, gamepad Y) takes it out and
  * puts it away, and dig, build and brush size do nothing while it is
  * holstered. tools/setup/setup_equip.py creates IA_Equip.
+ *
+ * LevelXP, PartyPanel and WeaponHUD are passive readouts: something else
+ * (the net layer, once it's client-wired) calls GrantXP/SetMembers/etc. on
+ * them; they take no input of their own and need no new Input Action.
+ *
+ * Inventory, QuestLog and SkillTree are full-screen panels, each opened by
+ * its own new Input Action (not yet created as assets): IA_Inventory (B,
+ * gamepad X), IA_QuestLog (J, gamepad D-pad up), IA_SkillTree (K, gamepad
+ * D-pad down). Create them the same way as IA_Avatar (step 1 above), map
+ * them in IMC_Default (step 2), and assign them on the player Blueprint
+ * (step 3).
  */
 UCLASS(Blueprintable)
 class THEDOMAIN_API ADomainCharacter : public ACharacter
@@ -163,6 +180,48 @@ protected:
 
     UFUNCTION(BlueprintCallable, Category = "UI")
     void TogglePauseMenu();
+
+    /** Level/XP toasts and level-up/milestone banners; fed by GrantXP/GrantMilestoneBonusPoint elsewhere. */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "UI")
+    TObjectPtr<UNexusLevelXPComponent> LevelXP;
+
+    /** Party member HP/leader/loot-rule readout; fed by SetMembers elsewhere. */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "UI")
+    TObjectPtr<UNexusPartyPanelComponent> PartyPanel;
+
+    /** Ammo/heat/focus readout for whatever's equipped; fed by its properties elsewhere. */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "UI")
+    TObjectPtr<UNexusWeaponHUDComponent> WeaponHUD;
+
+    /** Bag + bank window (IA_Inventory: B, gamepad X). */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "UI")
+    TObjectPtr<UNexusInventoryComponent> Inventory;
+
+    UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Input")
+    TObjectPtr<UInputAction> InventoryAction;
+
+    UFUNCTION(BlueprintCallable, Category = "UI")
+    void ToggleInventory();
+
+    /** Quest journal (IA_QuestLog: J, gamepad D-pad up). */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "UI")
+    TObjectPtr<UNexusQuestLogComponent> QuestLog;
+
+    UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Input")
+    TObjectPtr<UInputAction> QuestLogAction;
+
+    UFUNCTION(BlueprintCallable, Category = "UI")
+    void ToggleQuestLog();
+
+    /** Skill tree panel (IA_SkillTree: K, gamepad D-pad down). */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "UI")
+    TObjectPtr<UNexusSkillTreeComponent> SkillTree;
+
+    UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Input")
+    TObjectPtr<UInputAction> SkillTreeAction;
+
+    UFUNCTION(BlueprintCallable, Category = "UI")
+    void ToggleSkillTree();
 
     UFUNCTION(BlueprintCallable, Category = "Terrain")
     void ToggleTerrainTool();

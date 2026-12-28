@@ -116,14 +116,23 @@ void UNexusLevelXPComponent::GrantXP(int32 Amount, const FText& Source)
     {
         LevelUpText = LevelsGained == 1 ? FText::Format(LOCTEXT("LevelUp", "LEVEL {0}"), Level)
                                         : FText::Format(LOCTEXT("LevelUpMulti", "LEVEL {0}  (+{1})"), Level, LevelsGained);
-        LevelUpRemaining = LevelUpCelebrationSeconds;
+        // Display setting "Reduce motion": skip the big banner (the toast above still shows either way).
+        const UNexusPauseMenuComponent* Menu = GetOwner()->FindComponentByClass<UNexusPauseMenuComponent>();
+        if (!Menu || !Menu->bReduceMotion)
+        {
+            LevelUpRemaining = LevelUpCelebrationSeconds;
+        }
     }
 }
 
 void UNexusLevelXPComponent::GrantMilestoneBonusPoint(const FText& Reason)
 {
     MilestoneText = FText::Format(LOCTEXT("Milestone", "+1 SKILL POINT  ·  {0}"), Reason);
-    MilestoneRemaining = MilestoneCelebrationSeconds;
+    const UNexusPauseMenuComponent* Menu = GetOwner()->FindComponentByClass<UNexusPauseMenuComponent>();
+    if (!Menu || !Menu->bReduceMotion)
+    {
+        MilestoneRemaining = MilestoneCelebrationSeconds;
+    }
 }
 
 void UNexusLevelXPComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)

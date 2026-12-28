@@ -77,6 +77,9 @@ struct NEXUSCORE_API FNexusMinimapBlip
  *    with an optional progress bar (ObjectiveProgress01);
  *  - a minimap in the top-right corner: a north-up ring with this
  *    player's heading and nearby players' blips (GetMinimapBlips);
+ *  - the wallet's Shards balance under the minimap (ShardsBalance);
+ *  - a contextual interact prompt just below the crosshair
+ *    (InteractPromptText), one callout shared by every interaction;
  *  - key hints in the bottom-right corner (Hints).
  *
  * Key names come from Controls, the player's mapping context, so they match
@@ -139,6 +142,18 @@ public:
     /** Every ANexusRemotePlayer within MinimapRangeMetres, as an offset from this player. */
     UFUNCTION(BlueprintPure, Category = "HUD")
     TArray<FNexusMinimapBlip> GetMinimapBlips() const;
+
+    /** The wallet's Shards balance — a single global number, not per-realm (economy-system.md §1). */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
+    int64 ShardsBalance = 0;
+
+    /** Shown as the contextual interact prompt, e.g. "E   Open Chest"; empty hides it. One callout for every request_*-backed interaction. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
+    FText InteractPromptText;
+
+    /** "1,234,567" grouped for readability, same convention as a fuller wallet display would use. */
+    UFUNCTION(BlueprintPure, Category = "HUD")
+    FText GetWalletText() const;
 
     UFUNCTION(BlueprintPure, Category = "HUD")
     bool IsHUDVisible() const;

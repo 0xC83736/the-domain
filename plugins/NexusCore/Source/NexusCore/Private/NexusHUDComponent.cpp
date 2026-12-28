@@ -10,7 +10,10 @@
 #include "EngineUtils.h"
 #include "NexusAvatarComponent.h"
 #include "NexusInputLabels.h"
+#include "NexusInventoryComponent.h"
 #include "NexusPauseMenuComponent.h"
+#include "NexusQuestLogComponent.h"
+#include "NexusSkillTreeComponent.h"
 #include "NexusRealmManifest.h"
 #include "NexusRemotePlayer.h"
 #include "NexusTerrainToolComponent.h"
@@ -22,6 +25,7 @@
 #include "Widgets/SLeafWidget.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SDPIScaler.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/SOverlay.h"
 #include "Widgets/Text/STextBlock.h"
@@ -318,7 +322,13 @@ bool UNexusHUDComponent::IsHUDVisible() const
     const AActor* Owner = GetOwner();
     const UNexusAvatarComponent* Avatar = Owner ? Owner->FindComponentByClass<UNexusAvatarComponent>() : nullptr;
     const UNexusPauseMenuComponent* Menu = Owner ? Owner->FindComponentByClass<UNexusPauseMenuComponent>() : nullptr;
-    return IsLocalPlayerPawn() && !(Avatar && Avatar->IsEditorOpen()) && !(Menu && Menu->IsOpen());
+    // Hidden behind any full-screen panel too, the same way it already hides behind the avatar editor/pause menu —
+    // these components may not be present on every pawn (e.g. a test actor), so a missing one just means "not open".
+    const UNexusInventoryComponent* Inventory = Owner ? Owner->FindComponentByClass<UNexusInventoryComponent>() : nullptr;
+    const UNexusQuestLogComponent* QuestLog = Owner ? Owner->FindComponentByClass<UNexusQuestLogComponent>() : nullptr;
+    const UNexusSkillTreeComponent* SkillTree = Owner ? Owner->FindComponentByClass<UNexusSkillTreeComponent>() : nullptr;
+    return IsLocalPlayerPawn() && !(Avatar && Avatar->IsEditorOpen()) && !(Menu && Menu->IsOpen()) &&
+           !(Inventory && Inventory->IsOpen()) && !(QuestLog && QuestLog->IsOpen()) && !(SkillTree && SkillTree->IsOpen());
 }
 
 FLinearColor UNexusHUDComponent::GetCrosshairColor() const
@@ -425,6 +435,27 @@ bool UNexusHUDComponent::IsToolEquipped() const
 {
     const UNexusTerrainToolComponent* Tool = GetOwner()->FindComponentByClass<UNexusTerrainToolComponent>();
     return Tool && Tool->IsEquipped();
+}
+
+FText UNexusHUDComponent::GetWalletText() const
+{
+    // Grouped with commas every three digits, same convention a fuller wallet display would use.
+    FString Digits = FString::Printf(TEXT("%lld"), ShardsBalance);
+    const bool bNegative = Digits.StartsWith(TEXT("-"));
+    if (bNegative)
+    {
+        Digits.RightChopInline(1);
+    }
+    FString Grouped;
+    for (int32 I = 0; I < Digits.Len(); ++I)
+    {
+        if (I > 0 && (Digits.Len() - I) % 3 == 0)
+        {
+            Grouped.AppendChar(TEXT(','));
+        }
+        Grouped.AppendChar(Digits[I]);
+    }
+    return FText::FromString((bNegative ? TEXT("-") : TEXT("")) + Grouped);
 }
 
 TArray<FNexusMinimapBlip> UNexusHUDComponent::GetMinimapBlips() const
@@ -557,10 +588,50 @@ void UNexusHUDComponent::TickComponent(float DeltaTime, ELevelTick TickType, FAc
         ]
         + SOverlay::Slot().HAlign(HAlign_Right).VAlign(VAlign_Top).Padding(24.f, 18.f)
         [
-            SNew(SNexusMinimap)
-            .Heading_Lambda([Self]() { return Self.IsValid() ? Self->GetHeading() : 0.f; })
-            .RangeMetres_Lambda([Self]() { return Self.IsValid() ? Self->MinimapRangeMetres : 40.f; })
-            .Blips_Lambda([Self]() { return Self.IsValid() ? Self->GetMinimapBlips() : TArray<FNexusMinimapBlip>(); })
+            SNew(SVerticalBox)
+            + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
+            [
+                SNew(SNexusMinimap)
+                .Heading_Lambda([Self]() { return Self.IsValid() ? Self->GetHeading() : 0.f; })
+                .RangeMetres_Lambda([Self]() { return Self.IsValid() ? Self->MinimapRangeMetres : 40.f; })
+                .Blips_Lambda([Self]() { return Self.IsValid() ? Self->GetMinimapBlips() : TArray<FNexusMinimapBlip>(); })
+            ]
+            // The wallet: a single global Shards balance, not per-realm (economy-system.md §1).
+            + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0.f, 6.f, 0.f, 0.f)
+            [
+                SNew(SHorizontalBox)
+                + SHorizontalBox::Slot().AutoWidth()
+                [
+                    SNew(STextBlock)
+                    .Text_Lambda(Get(&UNexusHUDComponent::GetWalletText))
+                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 13))
+                    .ColorAndOpacity(FLinearColor(0.96f, 0.8f, 0.3f, 0.95f))
+                    .ShadowOffset(FVector2D(1.f, 1.f))
+                    .ShadowColorAndOpacity(HudShadow)
+                ]
+                + SHorizontalBox::Slot().AutoWidth().Padding(5.f, 0.f, 0.f, 0.f)
+                [
+                    HudLabel([]() { return LOCTEXT("Shards", "Shards"); }, 13)
+                ]
+            ]
+        ]
+        // The contextual interact prompt: one callout for every request_*-backed interaction, just under the crosshair.
+        + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center).Padding(0.f, 44.f, 0.f, 0.f)
+        [
+            SNew(SBorder)
+            .Visibility_Lambda([Self]() {
+                return Self.IsValid() && !Self->InteractPromptText.IsEmpty() ? EVisibility::HitTestInvisible : EVisibility::Collapsed;
+            })
+            .BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
+            .BorderBackgroundColor(FLinearColor(0.f, 0.f, 0.f, 0.5f))
+            .Padding(FMargin(12.f, 5.f))
+            [
+                SNew(STextBlock)
+                .Text_Lambda([Self]() { return Self.IsValid() ? Self->InteractPromptText : FText::GetEmpty(); })
+                .Font(FCoreStyle::GetDefaultFontStyle("Bold", 13))
+                .ColorAndOpacity(FLinearColor::White)
+                .Justification(ETextJustify::Center)
+            ]
         ]
         + SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Bottom).Padding(24.f, 0.f, 0.f, 20.f)
         [
@@ -598,6 +669,16 @@ void UNexusHUDComponent::TickComponent(float DeltaTime, ELevelTick TickType, FAc
         + SOverlay::Slot().HAlign(HAlign_Right).VAlign(VAlign_Bottom).Padding(24.f, 18.f)
         [
             HudLabel(Get(&UNexusHUDComponent::GetHintsText), 12, ETextJustify::Right)
+        ];
+    // HUD Scale (Display settings): scales the whole overlay about its center, read live each frame from a
+    // sibling pause-menu component if one is present; absent, it's just 1.0 (no scaling).
+    Widget = SNew(SDPIScaler)
+        .DPIScale_Lambda([Self]() {
+            const UNexusPauseMenuComponent* Menu = Self.IsValid() ? Self->GetOwner()->FindComponentByClass<UNexusPauseMenuComponent>() : nullptr;
+            return Menu ? Menu->HudScale : 1.f;
+        })
+        [
+            Widget.ToSharedRef()
         ];
     WidgetPlayer = PC->GetLocalPlayer();
     Viewport->AddViewportWidgetForPlayer(PC->GetLocalPlayer(), Widget.ToSharedRef(), 5);
