@@ -41,6 +41,23 @@ pub enum InventoryEventKind {
         container: ContainerId,
         item_instance_id: ItemInstanceId,
     },
+    /// A caller outside this crate (`nexus_server`'s equip chokepoints,
+    /// ADR-026) took a slot's item for a reason this crate doesn't
+    /// track itself — equipping it is the only caller today, but this
+    /// event only says the item left the slot, not why.
+    TakenOut {
+        container: ContainerId,
+        slot: u16,
+        item_instance_id: ItemInstanceId,
+    },
+    /// The reverse of [`InventoryEventKind::TakenOut`] — a caller handed
+    /// an item back into an empty slot it already held outside this
+    /// crate (unequipping, same ADR-026 caller).
+    GivenIn {
+        container: ContainerId,
+        slot: u16,
+        item_instance_id: ItemInstanceId,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

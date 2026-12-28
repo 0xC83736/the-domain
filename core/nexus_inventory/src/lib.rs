@@ -8,7 +8,10 @@
 //!   loot-window rule (§4.2).
 //! - **The chokepoints** ([`store`]) — `request_move_item`,
 //!   `request_transfer_item`, `request_expand_container`,
-//!   `spawn_world_item`, `request_pickup_item`, `request_drop_item`.
+//!   `spawn_world_item`, `request_pickup_item`, `request_drop_item`,
+//!   `request_take_item`/`request_give_item` (ADR-026 — the pair a
+//!   caller that equips items, like `nexus_server`, uses to vacate and
+//!   later restore a bag slot without a world-loot round trip).
 //! - **Its own hash-chained audit trail** ([`ledger`]), separate from
 //!   the economy, skill-point, quest and combat chains.
 //!
@@ -160,6 +163,83 @@ mod tests {
         assert_eq!(dropped.visibility, ContainerVisibility::Public);
         assert_eq!(
             dropped.slot(0).unwrap().as_ref().unwrap().item_instance_id,
+            3
+        );
+    }
+
+    #[test]
+    fn taking_an_item_out_vacates_the_slot_and_returns_the_whole_stack() {
+        let (mut store, bag) = store_with_bag();
+        let world = store.spawn_rolled_world_item(
+            3,
+            1,
+            DropSource::ChestOpen,
+            None,
+            Some(RolledItem {
+                tier: ItemRarityTier::Rare,
+                mod_ids: vec![1, 2],
+            }),
+        );
+        store.request_pickup_item(world, 7, bag, 0, 0).unwrap();
+
+        let taken = store.request_take_item(bag, 0).unwrap();
+        assert!(store.container(bag).unwrap().slot(0).unwrap().is_none());
+        assert_eq!(taken.item_instance_id, 3);
+        assert_eq!(
+            taken.rolled,
+            Some(RolledItem {
+                tier: ItemRarityTier::Rare,
+                mod_ids: vec![1, 2],
+            })
+        );
+    }
+
+    #[test]
+    fn taking_from_an_empty_slot_is_refused() {
+        let (mut store, bag) = store_with_bag();
+        assert_eq!(
+            store.request_take_item(bag, 0),
+            Err(InventoryError::SlotEmpty(0))
+        );
+    }
+
+    #[test]
+    fn giving_an_item_into_an_empty_slot_succeeds_and_an_occupied_one_is_refused() {
+        let (mut store, bag) = store_with_bag();
+        let item = ItemStackRef {
+            item_instance_id: 9,
+            stack_count: 1,
+            rolled: None,
+        };
+        store.request_give_item(bag, 0, item.clone()).unwrap();
+        assert_eq!(
+            store.container(bag).unwrap().slot(0).unwrap().as_ref(),
+            Some(&item)
+        );
+
+        assert_eq!(
+            store.request_give_item(bag, 0, item),
+            Err(InventoryError::SlotOccupied(0))
+        );
+    }
+
+    #[test]
+    fn taking_then_giving_an_item_back_round_trips() {
+        let (mut store, bag) = store_with_bag();
+        let world = store.spawn_world_item(3, 1, DropSource::ChestOpen, None);
+        store.request_pickup_item(world, 7, bag, 0, 0).unwrap();
+
+        let taken = store.request_take_item(bag, 0).unwrap();
+        store.request_give_item(bag, 0, taken).unwrap();
+        assert_eq!(
+            store
+                .container(bag)
+                .unwrap()
+                .slot(0)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .item_instance_id,
             3
         );
     }

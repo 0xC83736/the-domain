@@ -90,12 +90,14 @@
 //!   equipped, this request's damage/range/damage_type fields are still
 //!   the ADR-020 trust-the-client placeholder, since there's no
 //!   server-authoritative "unarmed" stat block to check them against
-//!   instead. Equipping doesn't check `nexus_inventory` bag ownership
-//!   either — the equip chokepoints are deliberately not wired to a
-//!   player's actual bag contents yet (`nexus_equipment::equipment`'s own
-//!   module doc explains the scope cut). Only the target's position
-//!   (read from the server's own `NpcInstance`) and the attacker's
-//!   position (read from the realm's own last-accepted move, same as
+//!   instead. `EquipWeapon`/`EquipArmor` do check bag ownership — they
+//!   equip straight out of the sender's own bag slot, resolving which
+//!   `WeaponId`/`ArmorId` that slot's item is through [`ItemCatalog`]
+//!   (empty by default, same discipline as [`Self::loot_tables`]) — and
+//!   hand back whatever was equipped before into the vacated slot, so
+//!   equipping never destroys an item. Only the target's position (read
+//!   from the server's own `NpcInstance`) and the attacker's position
+//!   (read from the realm's own last-accepted move, same as
 //!   `EditTerrain`) are server-authoritative here regardless.
 //! - A kill is broadcast to nearby players ([`Notice::NpcKilled`]) so the
 //!   NPC visibly despawns for everyone, not just its killer; a
@@ -158,11 +160,13 @@
 //!   exists beside `nexus_inventory`.
 
 pub mod chest;
+pub mod item_catalog;
 pub mod loot;
 pub mod movement;
 pub mod terrain;
 
 pub use chest::{ChestDef, ChestTable, ChestTableError};
+pub use item_catalog::{EquippableKind, ItemCatalog, ItemCatalogError};
 pub use loot::{LootItemKind, LootTable, LootTableEntry, LootTableError};
 pub use movement::MoveRules;
 pub use nexus_economy::Reason;
@@ -192,7 +196,7 @@ pub struct ItemRollSpec<'a> {
 use loot::roll_unit;
 use nexus_inventory::{
     ContainerId, ContainerOwner, ContainerVisibility, DropSource, InventoryError, InventoryStore,
-    ItemInstanceId, ItemRarityTier, RolledItem, StackPolicy,
+    ItemInstanceId, ItemRarityTier, ItemStackRef, RolledItem, StackPolicy,
 };
 use nexus_net::{
     look_hash, ArmorSlot as WireArmorSlot, CellRef, ClaimGroup as WireClaimGroup, ClaimOutcome,
@@ -516,6 +520,19 @@ pub struct RealmState {
     /// (see [`RealmState::with_equipment`]). `ResolveHit`'s own doc
     /// comment explains exactly how this changes what it trusts.
     equipment: EquipmentStore,
+    /// Which bag item ids are equippable, and as what (`nexus_equipment`,
+    /// ADR-026) — empty by default, see [`RealmState::with_item_catalog`].
+    item_catalog: ItemCatalog,
+    /// The exact bag stack (rolled tier/mods included) currently filling
+    /// each player's equip slots, so unequipping hands back the real
+    /// item it came from rather than a bare, unrolled copy —
+    /// `nexus_equipment::EquipmentStore` only tracks the resolved
+    /// `WeaponId`/`ArmorId` (its own module doc: a leaf crate, no
+    /// `nexus_inventory` knowledge), so this is where the bridge between
+    /// the two actually lives, same reasoning [`Self::world_item_positions`]
+    /// already gives for mirroring state beside a crate that doesn't
+    /// track it itself.
+    equipped_items: HashMap<PlayerId, EquippedBagItems>,
     /// Every container (bags, banks, world-loot drops) and the
     /// chokepoints that mutate them (ADR-023).
     inventory: InventoryStore,
@@ -592,6 +609,13 @@ pub struct RealmState {
     corrections: u64,
     /// Print each correction and dropped input (`--verbose`).
     verbose: bool,
+}
+
+/// See [`RealmState::equipped_items`]'s own doc comment.
+#[derive(Clone, Debug, Default)]
+struct EquippedBagItems {
+    weapon: Option<ItemStackRef>,
+    armor: HashMap<EqArmorSlot, ItemStackRef>,
 }
 
 /// A development stand-in for a player: walks a circle at walking pace, so
@@ -773,6 +797,9 @@ impl RealmState {
                 WeaponTable::build(Vec::new()).expect("an empty weapon table always validates"),
                 ArmorTable::build(Vec::new()).expect("an empty armor table always validates"),
             ),
+            item_catalog: ItemCatalog::build(Vec::new())
+                .expect("an empty catalog always validates"),
+            equipped_items: HashMap::new(),
             inventory: InventoryStore::new(),
             bags: HashMap::new(),
             banks: HashMap::new(),
@@ -861,6 +888,17 @@ impl RealmState {
     /// with it — same caveat as [`RealmState::with_enemies`].
     pub fn with_equipment(mut self, weapons: WeaponTable, armor: ArmorTable) -> Self {
         self.equipment = EquipmentStore::new(weapons, armor);
+        self
+    }
+
+    /// Installs this realm's item catalog, replacing the empty one
+    /// [`RealmState::new`] starts with — which bag item ids `EquipWeapon`/
+    /// `EquipArmor` accept, and as which `WeaponId`/`ArmorId`. Same
+    /// "content, not engineering" reasoning as
+    /// [`RealmState::with_loot_tables`]: nothing is equippable from a bag
+    /// until this installs something.
+    pub fn with_item_catalog(mut self, catalog: ItemCatalog) -> Self {
+        self.item_catalog = catalog;
         self
     }
 
@@ -2544,9 +2582,52 @@ impl Realm for RealmState {
                 }
                 (Response::Ok, out)
             }
-            Request::EquipWeapon(weapon_id) => {
-                match self.equipment.request_equip_weapon(player, *weapon_id) {
-                    Ok(_previous) => (Response::Ok, Vec::new()),
+            Request::EquipWeapon { bag_slot } => {
+                let bag = self.bag_of(player);
+                let Some(stack) = self
+                    .inventory
+                    .container(bag)
+                    .and_then(|c| c.slot(*bag_slot))
+                    .cloned()
+                    .flatten()
+                else {
+                    return (
+                        Response::Refused {
+                            reason: "that bag slot is empty".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let Some(EquippableKind::Weapon(weapon_id)) =
+                    self.item_catalog.get(stack.item_instance_id)
+                else {
+                    return (
+                        Response::Refused {
+                            reason: "that item isn't a weapon".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                match self.equipment.request_equip_weapon(player, weapon_id) {
+                    Ok(_previous_id) => {
+                        // Validated and the equip-state store already
+                        // updated — now actually move the items: take
+                        // the new one out of the bag, and hand back
+                        // whatever was equipped before (if anything)
+                        // into the slot it just vacated, so equipping
+                        // never destroys an item (inventory doc §3).
+                        let taken = self
+                            .inventory
+                            .request_take_item(bag, *bag_slot)
+                            .expect("slot just confirmed non-empty");
+                        let entry = self.equipped_items.entry(player).or_default();
+                        if let Some(previous_stack) = entry.weapon.replace(taken) {
+                            self.inventory
+                                .request_give_item(bag, *bag_slot, previous_stack)
+                                .expect("slot just vacated by the item we took");
+                        }
+                        (Response::Ok, Vec::new())
+                    }
                     Err(e) => (
                         Response::Refused {
                             reason: e.to_string(),
@@ -2555,18 +2636,41 @@ impl Realm for RealmState {
                     ),
                 }
             }
-            Request::UnequipWeapon => match self.equipment.request_unequip_weapon(player) {
-                Ok(_previous) => (Response::Ok, Vec::new()),
-                Err(e) => (
-                    Response::Refused {
-                        reason: e.to_string(),
-                    },
-                    Vec::new(),
-                ),
-            },
-            Request::EquipArmor(armor_id) => {
-                match self.equipment.request_equip_armor(player, *armor_id) {
-                    Ok(_previous) => (Response::Ok, Vec::new()),
+            Request::UnequipWeapon { destination_slot } => {
+                match self.equipment.request_unequip_weapon(player) {
+                    Ok(weapon_id) => {
+                        let stack = self
+                            .equipped_items
+                            .get_mut(&player)
+                            .and_then(|e| e.weapon.take())
+                            .expect("equipment store just confirmed something was equipped");
+                        let bag = self.bag_of(player);
+                        match self.inventory.request_give_item(
+                            bag,
+                            *destination_slot,
+                            stack.clone(),
+                        ) {
+                            Ok(()) => (Response::Ok, Vec::new()),
+                            Err(e) => {
+                                // The bag slot was occupied — put both
+                                // stores back the way they were rather
+                                // than losing the item, same "refuse
+                                // without losing anything" discipline
+                                // `MoveItem`'s own occupied-destination
+                                // refusal already holds to.
+                                self.equipment
+                                    .request_equip_weapon(player, weapon_id)
+                                    .expect("re-equipping the same weapon id can't fail");
+                                self.equipped_items.entry(player).or_default().weapon = Some(stack);
+                                (
+                                    Response::Refused {
+                                        reason: e.to_string(),
+                                    },
+                                    Vec::new(),
+                                )
+                            }
+                        }
+                    }
                     Err(e) => (
                         Response::Refused {
                             reason: e.to_string(),
@@ -2575,12 +2679,102 @@ impl Realm for RealmState {
                     ),
                 }
             }
-            Request::UnequipArmor(slot) => {
-                match self
-                    .equipment
-                    .request_unequip_armor(player, armor_slot_of(*slot))
-                {
-                    Ok(_previous) => (Response::Ok, Vec::new()),
+            Request::EquipArmor { bag_slot } => {
+                let bag = self.bag_of(player);
+                let Some(stack) = self
+                    .inventory
+                    .container(bag)
+                    .and_then(|c| c.slot(*bag_slot))
+                    .cloned()
+                    .flatten()
+                else {
+                    return (
+                        Response::Refused {
+                            reason: "that bag slot is empty".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let Some(EquippableKind::Armor(armor_id)) =
+                    self.item_catalog.get(stack.item_instance_id)
+                else {
+                    return (
+                        Response::Refused {
+                            reason: "that item isn't armor".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                match self.equipment.request_equip_armor(player, armor_id) {
+                    Ok(_previous_id) => {
+                        let taken = self
+                            .inventory
+                            .request_take_item(bag, *bag_slot)
+                            .expect("slot just confirmed non-empty");
+                        // Which slot `armor_id`'s own definition landed
+                        // in — needed to key `equipped_items`'s per-slot
+                        // map; read back from the equipment store
+                        // rather than re-deriving it, since that's the
+                        // one place that actually resolved it.
+                        let slot = self
+                            .equipment
+                            .armor_table()
+                            .get(armor_id)
+                            .expect("just validated against this table")
+                            .slot;
+                        let entry = self.equipped_items.entry(player).or_default();
+                        if let Some(previous_stack) = entry.armor.insert(slot, taken) {
+                            self.inventory
+                                .request_give_item(bag, *bag_slot, previous_stack)
+                                .expect("slot just vacated by the item we took");
+                        }
+                        (Response::Ok, Vec::new())
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::UnequipArmor {
+                slot,
+                destination_slot,
+            } => {
+                let eq_slot = armor_slot_of(*slot);
+                match self.equipment.request_unequip_armor(player, eq_slot) {
+                    Ok(armor_id) => {
+                        let stack = self
+                            .equipped_items
+                            .get_mut(&player)
+                            .and_then(|e| e.armor.remove(&eq_slot))
+                            .expect("equipment store just confirmed something was equipped");
+                        let bag = self.bag_of(player);
+                        match self.inventory.request_give_item(
+                            bag,
+                            *destination_slot,
+                            stack.clone(),
+                        ) {
+                            Ok(()) => (Response::Ok, Vec::new()),
+                            Err(e) => {
+                                self.equipment
+                                    .request_equip_armor(player, armor_id)
+                                    .expect("re-equipping the same armor id can't fail");
+                                self.equipped_items
+                                    .entry(player)
+                                    .or_default()
+                                    .armor
+                                    .insert(eq_slot, stack);
+                                (
+                                    Response::Refused {
+                                        reason: e.to_string(),
+                                    },
+                                    Vec::new(),
+                                )
+                            }
+                        }
+                    }
                     Err(e) => (
                         Response::Refused {
                             reason: e.to_string(),
@@ -3199,25 +3393,165 @@ mod tests {
         WeaponTable::build(vec![test_rifle(1)]).expect("one weapon, no duplicates")
     }
 
-    #[test]
-    fn equipping_an_unknown_weapon_is_refused() {
-        let mut r = realm().with_equipment(one_weapon(), ArmorTable::build(Vec::new()).unwrap());
+    fn helmet_def(id: u32, slot: EqArmorSlot) -> nexus_equipment::ArmorDef {
+        nexus_equipment::ArmorDef {
+            armor_id: id,
+            slot,
+            weight_class: nexus_equipment::ArmorWeightClass::Medium,
+            era_tag: nexus_equipment::EraTag::Modern,
+            base_stats: unarmored(),
+            slot_layout: vec![],
+            visual_mesh_ref: format!("helmet_{id}"),
+            appearance_override: None,
+        }
+    }
+
+    /// Catalog entry 900 is the rifle ([`test_rifle`], weapon id 1); 901
+    /// is the helmet ([`helmet_def`], armor id 10) — shared across every
+    /// equip test below so the catalog, the bag drop, and the realm's
+    /// installed tables all agree on what each item id actually is.
+    fn equip_realm() -> RealmState {
+        realm()
+            .with_equipment(
+                one_weapon(),
+                ArmorTable::build(vec![helmet_def(10, EqArmorSlot::Head)]).unwrap(),
+            )
+            .with_item_catalog(
+                ItemCatalog::build(vec![
+                    (900, EquippableKind::Weapon(1)),
+                    (901, EquippableKind::Armor(10)),
+                ])
+                .unwrap(),
+            )
+    }
+
+    /// Drops `item_instance_id` at `pos` and picks it up into `r`'s own
+    /// bag slot `bag_slot` for `player` — the only way this crate has to
+    /// seed a bag slot in a test (no raw "insert" chokepoint, same
+    /// reasoning `nexus_inventory`'s own tests already give for this).
+    fn give_item(
+        r: &mut RealmState,
+        player: PlayerId,
+        item_instance_id: u64,
+        bag_slot: u16,
+        pos: [f32; 3],
+    ) {
+        let drop = r.spawn_world_item(item_instance_id, 1, pos);
+        let (resp, _) = r.handle(
+            player,
+            &Request::PickupItem {
+                drop,
+                destination_slot: bag_slot,
+            },
+        );
         assert_eq!(
-            r.handle(1, &Request::EquipWeapon(99)).0,
-            Response::Refused {
-                reason: nexus_equipment::EquipmentError::UnknownWeapon(99).to_string()
+            resp,
+            Response::ItemPickedUp {
+                item_instance_id,
+                stack_count: 1
             }
         );
     }
 
     #[test]
-    fn equipping_then_unequipping_a_weapon_round_trips() {
-        let mut r = realm().with_equipment(one_weapon(), ArmorTable::build(Vec::new()).unwrap());
-        assert_eq!(r.handle(1, &Request::EquipWeapon(1)).0, Response::Ok);
-        assert_eq!(r.handle(1, &Request::UnequipWeapon).0, Response::Ok);
-        // Already empty: refused.
+    fn equipping_an_empty_bag_slot_is_refused() {
+        let mut r = equip_realm();
         assert_eq!(
-            r.handle(1, &Request::UnequipWeapon).0,
+            r.handle(1, &Request::EquipWeapon { bag_slot: 0 }).0,
+            Response::Refused {
+                reason: "that bag slot is empty".into()
+            }
+        );
+    }
+
+    #[test]
+    fn equipping_an_item_the_catalog_doesnt_know_is_refused() {
+        let mut r = equip_realm();
+        put(&mut r, 1, NEAR);
+        give_item(&mut r, 1, 12345, 0, NEAR);
+        assert_eq!(
+            r.handle(1, &Request::EquipWeapon { bag_slot: 0 }).0,
+            Response::Refused {
+                reason: "that item isn't a weapon".into()
+            }
+        );
+    }
+
+    #[test]
+    fn equipping_armor_through_equip_weapon_is_refused() {
+        let mut r = equip_realm();
+        put(&mut r, 1, NEAR);
+        give_item(&mut r, 1, 901, 0, NEAR); // the helmet, not the rifle
+        assert_eq!(
+            r.handle(1, &Request::EquipWeapon { bag_slot: 0 }).0,
+            Response::Refused {
+                reason: "that item isn't a weapon".into()
+            }
+        );
+        // Refused, and the item never left the bag.
+        assert_eq!(
+            r.inventory
+                .container(r.bags[&1])
+                .unwrap()
+                .slot(0)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .item_instance_id,
+            901
+        );
+    }
+
+    #[test]
+    fn equipping_vacates_the_bag_slot_and_unequipping_hands_it_back() {
+        let mut r = equip_realm();
+        put(&mut r, 1, NEAR);
+        give_item(&mut r, 1, 900, 0, NEAR);
+
+        assert_eq!(
+            r.handle(1, &Request::EquipWeapon { bag_slot: 0 }).0,
+            Response::Ok
+        );
+        let bag = r.bags[&1];
+        assert!(r
+            .inventory
+            .container(bag)
+            .unwrap()
+            .slot(0)
+            .unwrap()
+            .is_none());
+
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::UnequipWeapon {
+                    destination_slot: 0
+                }
+            )
+            .0,
+            Response::Ok
+        );
+        assert_eq!(
+            r.inventory
+                .container(bag)
+                .unwrap()
+                .slot(0)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .item_instance_id,
+            900
+        );
+
+        // Already empty: refused, and nothing moves.
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::UnequipWeapon {
+                    destination_slot: 1
+                }
+            )
+            .0,
             Response::Refused {
                 reason: nexus_equipment::EquipmentError::SlotAlreadyEmpty.to_string()
             }
@@ -3225,12 +3559,65 @@ mod tests {
     }
 
     #[test]
-    fn resolve_hit_ignores_client_damage_once_a_weapon_is_equipped() {
-        let mut r = realm()
-            .with_enemies(one_enemy())
-            .with_equipment(one_weapon(), ArmorTable::build(Vec::new()).unwrap());
+    fn unequipping_into_an_occupied_bag_slot_is_refused_and_stays_equipped() {
+        let mut r = equip_realm();
         put(&mut r, 1, NEAR);
-        r.handle(1, &Request::EquipWeapon(1));
+        give_item(&mut r, 1, 900, 0, NEAR);
+        give_item(&mut r, 1, 900, 1, NEAR); // a second rifle, blocking slot 1
+        r.handle(1, &Request::EquipWeapon { bag_slot: 0 });
+
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::UnequipWeapon {
+                    destination_slot: 1
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: InventoryError::SlotOccupied(1).to_string()
+            }
+        );
+        // Still equipped, and still tracked in the bridge table, not
+        // lost in the failed hand-off.
+        assert_eq!(r.equipment.loadout(1).unwrap().weapon, Some(1));
+        assert!(r.equipped_items[&1].weapon.is_some());
+    }
+
+    #[test]
+    fn swapping_weapons_returns_the_first_one_to_the_vacated_slot() {
+        let mut r = equip_realm();
+        put(&mut r, 1, NEAR);
+        give_item(&mut r, 1, 900, 0, NEAR);
+        r.handle(1, &Request::EquipWeapon { bag_slot: 0 });
+
+        give_item(&mut r, 1, 900, 0, NEAR); // a second rifle, same slot
+        assert_eq!(
+            r.handle(1, &Request::EquipWeapon { bag_slot: 0 }).0,
+            Response::Ok
+        );
+
+        // The first rifle came back into the slot the second one just
+        // vacated — nothing was destroyed by the swap.
+        assert_eq!(
+            r.inventory
+                .container(r.bags[&1])
+                .unwrap()
+                .slot(0)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .item_instance_id,
+            900
+        );
+    }
+
+    #[test]
+    fn resolve_hit_ignores_client_damage_once_a_weapon_is_equipped() {
+        let mut r = equip_realm().with_enemies(one_enemy());
+        put(&mut r, 1, NEAR);
+        give_item(&mut r, 1, 900, 0, NEAR);
+        r.handle(1, &Request::EquipWeapon { bag_slot: 0 });
         let target = r
             .spawn_npc(1, ChunkCoord::from_world(NEAR), NEAR)
             .expect("enemy 1 exists");
@@ -3266,10 +3653,10 @@ mod tests {
 
     #[test]
     fn resolve_hit_still_trusts_the_client_with_nothing_equipped() {
-        // No `with_equipment` call at all — same realm shape every
-        // pre-existing ResolveHit test above already exercises, kept
-        // here explicitly so a future change can't silently flip this
-        // default without a test noticing.
+        // No equip call at all — same realm shape every pre-existing
+        // ResolveHit test above already exercises, kept here explicitly
+        // so a future change can't silently flip this default without a
+        // test noticing.
         let mut r = realm().with_enemies(one_enemy());
         put(&mut r, 1, NEAR);
         let target = r
@@ -3296,44 +3683,49 @@ mod tests {
     }
 
     #[test]
-    fn equipping_an_unknown_armor_piece_is_refused() {
-        let mut r = realm().with_equipment(
-            WeaponTable::build(Vec::new()).unwrap(),
-            ArmorTable::build(Vec::new()).unwrap(),
-        );
-        assert_eq!(
-            r.handle(1, &Request::EquipArmor(99)).0,
-            Response::Refused {
-                reason: nexus_equipment::EquipmentError::UnknownArmor(99).to_string()
-            }
-        );
-    }
-
-    #[test]
     fn armor_is_slotted_by_its_own_definition() {
-        let helmet = nexus_equipment::ArmorDef {
-            armor_id: 10,
-            slot: EqArmorSlot::Head,
-            weight_class: nexus_equipment::ArmorWeightClass::Medium,
-            era_tag: nexus_equipment::EraTag::Modern,
-            base_stats: unarmored(),
-            slot_layout: vec![],
-            visual_mesh_ref: "helmet_10".to_string(),
-            appearance_override: None,
-        };
-        let armor = ArmorTable::build(vec![helmet]).unwrap();
-        let mut r = realm().with_equipment(WeaponTable::build(Vec::new()).unwrap(), armor);
+        let mut r = equip_realm();
+        put(&mut r, 1, NEAR);
+        give_item(&mut r, 1, 901, 0, NEAR);
 
-        assert_eq!(r.handle(1, &Request::EquipArmor(10)).0, Response::Ok);
         assert_eq!(
-            r.handle(1, &Request::UnequipArmor(WireArmorSlot::Chest)).0,
+            r.handle(1, &Request::EquipArmor { bag_slot: 0 }).0,
+            Response::Ok
+        );
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::UnequipArmor {
+                    slot: WireArmorSlot::Chest,
+                    destination_slot: 1,
+                }
+            )
+            .0,
             Response::Refused {
                 reason: nexus_equipment::EquipmentError::SlotAlreadyEmpty.to_string()
             }
         );
         assert_eq!(
-            r.handle(1, &Request::UnequipArmor(WireArmorSlot::Head)).0,
+            r.handle(
+                1,
+                &Request::UnequipArmor {
+                    slot: WireArmorSlot::Head,
+                    destination_slot: 1,
+                }
+            )
+            .0,
             Response::Ok
+        );
+        assert_eq!(
+            r.inventory
+                .container(r.bags[&1])
+                .unwrap()
+                .slot(1)
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .item_instance_id,
+            901
         );
     }
 

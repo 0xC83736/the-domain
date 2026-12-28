@@ -60,14 +60,6 @@ pub enum DamageType {
     True,
 }
 
-/// A weapon table entry's id (`nexus_equipment::WeaponId`), likewise
-/// kept local.
-pub type WeaponId = u32;
-
-/// An armor table entry's id (`nexus_equipment::ArmorId`), likewise
-/// kept local.
-pub type ArmorId = u32;
-
 /// A player's armor slot (`nexus_equipment::ArmorSlot`), mirrored here
 /// rather than depending on that crate from the wire layer — same
 /// reasoning as [`DamageType`].
@@ -319,27 +311,42 @@ pub enum Request {
     /// timer exists), or the sender is too far from its placed
     /// position to reach it.
     OpenChest(String),
-    /// Equips `weapon` into the sender's one weapon slot
-    /// (`nexus_equipment`, ADR-026), replacing whatever was equipped
-    /// there before (nothing is done with the replaced weapon — see
-    /// `nexus_equipment::equipment`'s own module doc for why returning
-    /// it to a bag isn't this chokepoint's job). Once something is
-    /// equipped, `ResolveHit`'s own doc comment explains how it changes
-    /// that request's behavior. Answered as [`Response::Ok`]. Refused if
-    /// `weapon` isn't a known id in the realm's installed weapon table.
-    EquipWeapon(WeaponId),
-    /// Clears the sender's weapon slot, answered as [`Response::Ok`].
-    /// Refused if nothing was equipped.
-    UnequipWeapon,
-    /// Equips `armor` into whichever slot its own definition names
-    /// (`nexus_equipment`, ADR-026) — the caller never picks the slot,
-    /// same as a mod's own `slot_type` deciding its own socket.
-    /// Answered as [`Response::Ok`]. Refused if `armor` isn't a known id
-    /// in the realm's installed armor table.
-    EquipArmor(ArmorId),
-    /// Clears one of the sender's armor slots, answered as
-    /// [`Response::Ok`]. Refused if that slot was already empty.
-    UnequipArmor(ArmorSlot),
+    /// Equips whatever is in the sender's own bag slot `bag_slot` into
+    /// their one weapon slot (`nexus_equipment`/`nexus_inventory`,
+    /// ADR-026), vacating that bag slot. Whatever was equipped there
+    /// before is handed back into the now-empty `bag_slot` — not lost —
+    /// since equipping and unequipping never destroys an item, only
+    /// moves it between a bag slot and an equip slot (inventory doc §3).
+    /// Once something is equipped, `ResolveHit`'s own doc comment
+    /// explains how it changes that request's behavior. Answered as
+    /// [`Response::Ok`]. Refused if `bag_slot` is empty, or its item
+    /// isn't a known weapon in the realm's installed item catalog.
+    EquipWeapon { bag_slot: u16 },
+    /// The reverse of [`Request::EquipWeapon`]: clears the sender's
+    /// weapon slot and hands it back into their own bag slot
+    /// `destination_slot`. Answered as [`Response::Ok`]. Refused if
+    /// nothing was equipped, or `destination_slot` is already occupied
+    /// (the weapon stays equipped either way — same "refuse without
+    /// losing anything" shape `MoveItem`'s own occupied-destination
+    /// refusal already has).
+    UnequipWeapon { destination_slot: u16 },
+    /// [`Request::EquipWeapon`]'s armor sibling: equips whatever is in
+    /// bag slot `bag_slot` into whichever armor slot its own catalog
+    /// entry names (`nexus_equipment`, ADR-026) — the caller never picks
+    /// the slot, same as a mod's own `slot_type` deciding its own
+    /// socket. Whatever was equipped in that slot before is handed back
+    /// into `bag_slot`, same swap `EquipWeapon` makes. Answered as
+    /// [`Response::Ok`]. Refused if `bag_slot` is empty, or its item
+    /// isn't a known armor piece in the realm's installed item catalog.
+    EquipArmor { bag_slot: u16 },
+    /// [`Request::UnequipWeapon`]'s armor sibling: clears armor slot
+    /// `slot` and hands it back into bag slot `destination_slot`.
+    /// Answered as [`Response::Ok`]. Refused if that slot was already
+    /// empty, or `destination_slot` is already occupied.
+    UnequipArmor {
+        slot: ArmorSlot,
+        destination_slot: u16,
+    },
 }
 
 /// One sphere edit to a sandbox zone, named by its persistence id
@@ -974,25 +981,30 @@ mod tests {
     fn equipment_requests_round_trip() {
         let m = ClientMessage::Request {
             id: 15,
-            request: Request::EquipWeapon(7),
+            request: Request::EquipWeapon { bag_slot: 2 },
         };
         assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
 
         let m = ClientMessage::Request {
             id: 16,
-            request: Request::UnequipWeapon,
+            request: Request::UnequipWeapon {
+                destination_slot: 4,
+            },
         };
         assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
 
         let m = ClientMessage::Request {
             id: 17,
-            request: Request::EquipArmor(3),
+            request: Request::EquipArmor { bag_slot: 1 },
         };
         assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
 
         let m = ClientMessage::Request {
             id: 18,
-            request: Request::UnequipArmor(ArmorSlot::Chest),
+            request: Request::UnequipArmor {
+                slot: ArmorSlot::Chest,
+                destination_slot: 5,
+            },
         };
         assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
     }

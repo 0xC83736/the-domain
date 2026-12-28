@@ -386,6 +386,63 @@ impl InventoryStore {
         });
         Ok(world_container_id)
     }
+
+    /// Chokepoint: vacates one slot and hands the whole stack back to
+    /// the caller, for a reason this crate doesn't track itself —
+    /// equipping it (`nexus_server`, ADR-026) is the only caller today.
+    /// Unlike [`Self::request_drop_item`], the item doesn't become a
+    /// world-loot drop; the caller is responsible for what happens to
+    /// it next (here, handing it to `nexus_equipment::EquipmentStore`).
+    pub fn request_take_item(
+        &mut self,
+        container_id: ContainerId,
+        slot: u16,
+    ) -> Result<ItemStackRef, InventoryError> {
+        let container = self
+            .containers
+            .get_mut(&container_id)
+            .ok_or(InventoryError::ContainerNotFound(container_id))?;
+        let item = Self::slot_mut(container, slot)?
+            .take()
+            .ok_or(InventoryError::SlotEmpty(slot))?;
+
+        self.chain.append(InventoryEventKind::TakenOut {
+            container: container_id,
+            slot,
+            item_instance_id: item.item_instance_id,
+        });
+        Ok(item)
+    }
+
+    /// The reverse of [`Self::request_take_item`]: places `item` into an
+    /// empty slot a caller already holds it outside this crate for —
+    /// unequipping (`nexus_server`, ADR-026) is the only caller today.
+    /// Refused if the slot is occupied; no stack-merge, same as
+    /// [`Self::request_move_item`]'s own destination-slot rule.
+    pub fn request_give_item(
+        &mut self,
+        container_id: ContainerId,
+        slot: u16,
+        item: ItemStackRef,
+    ) -> Result<(), InventoryError> {
+        let container = self
+            .containers
+            .get_mut(&container_id)
+            .ok_or(InventoryError::ContainerNotFound(container_id))?;
+        let dest = Self::slot_mut(container, slot)?;
+        if dest.is_some() {
+            return Err(InventoryError::SlotOccupied(slot));
+        }
+        let item_instance_id = item.item_instance_id;
+        *dest = Some(item);
+
+        self.chain.append(InventoryEventKind::GivenIn {
+            container: container_id,
+            slot,
+            item_instance_id,
+        });
+        Ok(())
+    }
 }
 
 impl Default for InventoryStore {
