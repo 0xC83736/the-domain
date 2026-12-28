@@ -967,6 +967,50 @@ pub unsafe extern "C" fn nexus_net_encode_move_item(
     write_out(&encode(&Request::MoveItem { from_slot, to_slot }), out, cap)
 }
 
+/// Encodes a DepositToBank request for [`nexus_net_send_request`]: moves
+/// the sender's bag slot `from_slot` into bank slot `to_slot`, lazily
+/// creating the sender's bank on first use. The server answers with a
+/// plain OK event, or REFUSED. Returns its length, or 0 if `out` is too
+/// small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_deposit_to_bank(
+    from_slot: u16,
+    to_slot: u16,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    write_out(
+        &encode(&Request::DepositToBank { from_slot, to_slot }),
+        out,
+        cap,
+    )
+}
+
+/// Encodes a WithdrawFromBank request for [`nexus_net_send_request`]:
+/// the reverse of [`nexus_net_encode_deposit_to_bank`] — moves bank slot
+/// `from_slot` into the sender's bag slot `to_slot`. The server answers
+/// with a plain OK event, or REFUSED. Returns its length, or 0 if `out`
+/// is too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_withdraw_from_bank(
+    from_slot: u16,
+    to_slot: u16,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    write_out(
+        &encode(&Request::WithdrawFromBank { from_slot, to_slot }),
+        out,
+        cap,
+    )
+}
+
 /// Encodes a PickupItem request for [`nexus_net_send_request`]: claims
 /// world-loot drop `drop` into the sender's own bag at
 /// `destination_slot`. The server answers with an ITEM_PICKED_UP event,
@@ -1190,6 +1234,30 @@ pub unsafe extern "C" fn nexus_net_encode_change_guild_rank(
         out,
         cap,
     )
+}
+
+/// Encodes a SetPartyLootRule request for [`nexus_net_send_request`]:
+/// sets the sender's own current party's loot-attribution rule to
+/// `rule`, a NEXUS_NET_LOOT_RULE_* value. The server answers with a
+/// plain OK event, or REFUSED (not the party's leader, or not in a
+/// party at all). Returns its length, or 0 if `rule` is out of range or
+/// `out` is too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_set_party_loot_rule(
+    rule: u32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let rule = match rule {
+        NEXUS_NET_LOOT_RULE_FREE_FOR_ALL => LootRule::FreeForAll,
+        NEXUS_NET_LOOT_RULE_ROUND_ROBIN => LootRule::RoundRobin,
+        NEXUS_NET_LOOT_RULE_LEADER_DECIDES => LootRule::LeaderDecides,
+        _ => return 0,
+    };
+    write_out(&encode(&Request::SetPartyLootRule { rule }), out, cap)
 }
 
 /// Encodes an OpenChest request for [`nexus_net_send_request`]: opens the
@@ -1817,6 +1885,53 @@ mod tests {
         assert_eq!(ranked.player, 7);
         assert_eq!(ranked.cell[0], 2);
         assert_eq!(ranked.code, NEXUS_NET_GUILD_RANK_OFFICER);
+    }
+
+    #[test]
+    fn bank_transfer_and_loot_rule_requests_encode_and_bad_arguments_are_refused() {
+        // These three Request variants (DepositToBank/WithdrawFromBank
+        // from PR #69, SetPartyLootRule from PR #67) had protocol.rs
+        // variants and a wire round-trip test, but no nexus_net_encode_*
+        // function of their own — a real gap in the FFI surface itself,
+        // found while catching up NexusNetFFI.h to the Rust side.
+        let mut out = [0u8; 64];
+
+        let n = unsafe { nexus_net_encode_deposit_to_bank(2, 5, out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::DepositToBank {
+                from_slot: 2,
+                to_slot: 5
+            })
+        );
+
+        let n = unsafe { nexus_net_encode_withdraw_from_bank(5, 2, out.as_mut_ptr(), out.len()) };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::WithdrawFromBank {
+                from_slot: 5,
+                to_slot: 2
+            })
+        );
+
+        let n = unsafe {
+            nexus_net_encode_set_party_loot_rule(
+                NEXUS_NET_LOOT_RULE_ROUND_ROBIN,
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::SetPartyLootRule {
+                rule: LootRule::RoundRobin
+            })
+        );
+        let n = unsafe { nexus_net_encode_set_party_loot_rule(99, out.as_mut_ptr(), out.len()) };
+        assert_eq!(n, 0);
     }
 
     #[test]
