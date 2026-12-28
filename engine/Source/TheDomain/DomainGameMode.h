@@ -24,4 +24,12 @@ public:
 
 protected:
     virtual AActor* ChoosePlayerStart_Implementation(AController* Player) override;
+
+    /**
+     * Like the engine's, but a PlayerStart buried in level geometry doesn't
+     * leave the player with no pawn: log what's blocking it, then retry
+     * higher up until the pawn fits.
+     */
+    virtual APawn* SpawnDefaultPawnAtTransform_Implementation(AController* NewPlayer,
+                                                              const FTransform& SpawnTransform) override;
 };
