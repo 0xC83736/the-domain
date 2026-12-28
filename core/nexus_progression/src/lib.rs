@@ -21,7 +21,7 @@
 //! sibling entry point) for, once it exists — not built here.
 //!
 //! [`SkillNodeDef`]/[`NodeEffect`] derive `Deserialize` so that content
-//! can actually be authored as data (PR #79): see
+//! can actually be authored as data (PR #81): see
 //! `nexus_server::builtin_skill_tree` for the one global tree every
 //! realm server loads — **not** per-realm content, per this doc's own
 //! §1 design goal ("global, not realm-walled"). [`SkillTreeTable`]

@@ -75,7 +75,7 @@
 //!   realm has nothing to unlock, accept or fight until
 //!   [`RealmState::with_skill_tree`]/[`RealmState::with_quests`]/
 //!   [`RealmState::with_enemies`] installs some. **The skill tree is the
-//!   one exception, as of PR #79**: unlike the (realm-scoped, per-realm,
+//!   one exception, as of PR #81**: unlike the (realm-scoped, per-realm,
 //!   worldgen-file-loaded) quest and enemy tables, [`builtin_skill_tree`]
 //!   is loaded unconditionally by `nexus_server`'s real startup path
 //!   (main.rs), the same content for every `--realm` — a real realm
@@ -5458,7 +5458,7 @@ mod tests {
     }
 
     /// `builtin_skill_tree` is the shipped global tree, not a test
-    /// fixture — this confirms it actually parses/validates (PR #79) and
+    /// fixture — this confirms it actually parses/validates (PR #81) and
     /// has real content across every v1 tree the design doc names, not
     /// just one or two placeholder nodes.
     #[test]
@@ -5484,7 +5484,7 @@ mod tests {
         assert!(currency_gated.shard_cost.is_some());
     }
 
-    /// The architectural point of PR #79: there is exactly one skill
+    /// The architectural point of PR #81: there is exactly one skill
     /// tree, not a per-realm one — two `RealmState`s for two completely
     /// different realms, each independently loaded with
     /// `builtin_skill_tree()` (exactly as `main.rs`'s real startup path
