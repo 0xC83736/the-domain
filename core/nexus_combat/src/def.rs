@@ -118,6 +118,21 @@ impl EnemyTable {
     pub fn is_empty(&self) -> bool {
         self.enemies.is_empty()
     }
+
+    /// Every enemy id at exactly `tier` — the lookup a caller resolving
+    /// a `nexus_worldgen::SpawnPlacement::tier` (an opaque `u8`, by that
+    /// crate's own design) needs to turn it into a real `EnemyId` from
+    /// this realm's table. Order is unspecified (iteration order of the
+    /// backing map); a caller wanting a deterministic pick should sort
+    /// or index into the result itself rather than relying on this
+    /// order being stable.
+    pub fn ids_at_tier(&self, tier: u8) -> Vec<EnemyId> {
+        self.enemies
+            .values()
+            .filter(|def| def.tier == tier)
+            .map(|def| def.enemy_id)
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -146,10 +161,14 @@ mod tests {
     }
 
     fn grunt(id: EnemyId) -> EnemyDef {
+        grunt_at_tier(id, 1)
+    }
+
+    fn grunt_at_tier(id: EnemyId, tier: u8) -> EnemyDef {
         EnemyDef {
             enemy_id: id,
             archetype: EnemyArchetype::Grunt,
-            tier: 1,
+            tier,
             max_health: 100.0,
             armor: nexus_equipment::ArmorStatBlock {
                 physical_resist_slash: 0.1,
@@ -184,5 +203,25 @@ mod tests {
         assert_eq!(EnemyArchetype::Elite.density_cap_weight(), 2);
         assert_eq!(EnemyArchetype::MiniBoss.density_cap_weight(), 4);
         assert_eq!(EnemyArchetype::Boss.density_cap_weight(), 8);
+    }
+
+    #[test]
+    fn ids_at_tier_returns_only_matching_enemies() {
+        let table = EnemyTable::build(vec![
+            grunt_at_tier(1, 1),
+            grunt_at_tier(2, 1),
+            grunt_at_tier(3, 2),
+        ])
+        .unwrap();
+        let mut tier1 = table.ids_at_tier(1);
+        tier1.sort();
+        assert_eq!(tier1, vec![1, 2]);
+        assert_eq!(table.ids_at_tier(2), vec![3]);
+    }
+
+    #[test]
+    fn ids_at_tier_with_no_match_is_empty() {
+        let table = EnemyTable::build(vec![grunt_at_tier(1, 1)]).unwrap();
+        assert!(table.ids_at_tier(5).is_empty());
     }
 }
