@@ -125,14 +125,14 @@ use nexus_inventory::{
     ContainerId, ContainerOwner, ContainerVisibility, DropSource, InventoryError, InventoryStore,
 };
 use nexus_net::{
-    look_hash, CellRef, ClaimOutcome, DamageType as WireDamageType, KillOutcome, MoveReport,
-    MoveState, Notice, Outgoing, PlayerId, PlayerSnapshot, Realm, Request, Response, TerrainEdit,
-    MAX_LOOK_BYTES, MOVE_AIRBORNE, ZONE_EDITS_PER_NOTICE,
+    look_hash, CellRef, ClaimOutcome, DamageType as WireDamageType, GuildRank as WireGuildRank,
+    KillOutcome, MoveReport, MoveState, Notice, Outgoing, PlayerId, PlayerSnapshot, Realm, Request,
+    Response, TerrainEdit, MAX_LOOK_BYTES, MOVE_AIRBORNE, ZONE_EDITS_PER_NOTICE,
 };
 use nexus_physics::{CharacterState, MoveInput, MoveMode};
 use nexus_progression::{ProgressionStore, SkillTreeTable};
 use nexus_quests::{LevelTable, QuestEventKind, QuestStore, QuestTable};
-use nexus_social::{GroupRef, PartyId, SocialStore};
+use nexus_social::{GroupRef, GuildRank, PartyId, SocialStore};
 use nexus_world::{ChunkCoord, ChunkRange};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -168,6 +168,14 @@ pub const CLAIM_UPKEEP_COST_SHARDS: u64 = 10;
 /// sink (§4) without a cadence, so this is picked to comfortably outlast
 /// [`DEFAULT_UPKEEP_GRACE_EPOCHS`], not a doc-confirmed number.
 pub const CLAIM_UPKEEP_PERIOD_EPOCHS: u64 = 30;
+
+/// Shards a guild charter costs (`CreateGuild`). A placeholder tuning
+/// value, same spirit as [`CLAIM_STAKE_COST_SHARDS`]: a flat figure a
+/// bit steeper than a claim stake, since a guild is a standing
+/// commitment several players share rather than one player's plot —
+/// `party-guild-social-system.md` §3 names a charter cost without a
+/// number, so this isn't a doc-confirmed figure either.
+pub const GUILD_CHARTER_COST_SHARDS: u64 = 200;
 
 /// A sandbox zone as the server sees it: where its claim cells are, and
 /// how to build its terrain.
@@ -1552,6 +1560,125 @@ impl Realm for RealmState {
                     ),
                 }
             }
+            Request::CreateGuild { name } => {
+                let now_epoch = self.now_epoch();
+                match self.social.request_create_guild(
+                    &mut self.economy,
+                    player,
+                    name.clone(),
+                    GUILD_CHARTER_COST_SHARDS,
+                    now_epoch,
+                ) {
+                    Ok(guild) => (Response::GuildCreated { guild }, Vec::new()),
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::InviteToGuild { guild, target } => {
+                match self.social.request_guild_invite(*guild, player, *target) {
+                    Ok(()) => {
+                        let to = self
+                            .social
+                            .guild(*guild)
+                            .map(|g| g.members.iter().map(|(p, _)| *p).collect())
+                            .unwrap_or_default();
+                        (
+                            Response::Ok,
+                            vec![Outgoing {
+                                to,
+                                notice: Notice::GuildMemberJoined {
+                                    guild: *guild,
+                                    player: *target,
+                                },
+                            }],
+                        )
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::KickFromGuild { guild, target } => {
+                // Capture the roster before kicking so the kicked player
+                // (who isn't a member anymore afterward, and didn't send
+                // this request themselves) still hears about it, same
+                // reasoning LeaveParty's before_members capture uses.
+                let before_members: Vec<PlayerId> = self
+                    .social
+                    .guild(*guild)
+                    .map(|g| g.members.iter().map(|(p, _)| *p).collect())
+                    .unwrap_or_default();
+                match self.social.request_guild_kick(*guild, player, *target) {
+                    Ok(()) => (
+                        Response::Ok,
+                        vec![Outgoing {
+                            to: before_members,
+                            notice: Notice::GuildMemberLeft {
+                                guild: *guild,
+                                player: *target,
+                            },
+                        }],
+                    ),
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::ChangeGuildRank {
+                guild,
+                target,
+                new_rank,
+            } => {
+                let new_rank = match new_rank {
+                    WireGuildRank::Member => GuildRank::Member,
+                    WireGuildRank::Officer => GuildRank::Officer,
+                    WireGuildRank::Leader => GuildRank::Leader,
+                };
+                match self
+                    .social
+                    .request_guild_rank_change(*guild, player, *target, new_rank)
+                {
+                    Ok(()) => {
+                        let to = self
+                            .social
+                            .guild(*guild)
+                            .map(|g| g.members.iter().map(|(p, _)| *p).collect())
+                            .unwrap_or_default();
+                        let wire_rank = match new_rank {
+                            GuildRank::Member => WireGuildRank::Member,
+                            GuildRank::Officer => WireGuildRank::Officer,
+                            GuildRank::Leader => WireGuildRank::Leader,
+                        };
+                        (
+                            Response::Ok,
+                            vec![Outgoing {
+                                to,
+                                notice: Notice::GuildRankChanged {
+                                    guild: *guild,
+                                    player: *target,
+                                    rank: wire_rank,
+                                },
+                            }],
+                        )
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
         }
     }
 
@@ -2527,6 +2654,240 @@ mod tests {
             r.handle(2, &Request::LeaveParty).0,
             Response::Refused {
                 reason: "you're not in a party".into()
+            }
+        );
+    }
+
+    #[test]
+    fn creating_a_guild_spends_the_charter_and_a_second_guild_by_the_same_founder_still_succeeds() {
+        let mut r = realm();
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::CreateGuild {
+                    name: "Orion".into()
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: format!("insufficient balance: have 0, need {GUILD_CHARTER_COST_SHARDS}")
+            }
+        );
+
+        r.credit_shards(1, GUILD_CHARTER_COST_SHARDS * 2, Reason::QuestReward)
+            .unwrap();
+        let (resp, out) = r.handle(
+            1,
+            &Request::CreateGuild {
+                name: "Orion".into(),
+            },
+        );
+        let Response::GuildCreated { guild } = resp else {
+            panic!("expected GuildCreated, got {resp:?}");
+        };
+        assert!(out.is_empty(), "no one else to notify yet");
+        assert_eq!(
+            r.handle(1, &Request::GetBalance).0,
+            Response::Balance(GUILD_CHARTER_COST_SHARDS)
+        );
+
+        // Nothing stops the same founder from also chartering a second
+        // guild — `nexus_social` enforces no "one guild at a time" cap
+        // the way it does for parties.
+        let (resp2, _) = r.handle(
+            1,
+            &Request::CreateGuild {
+                name: "Lyra".into(),
+            },
+        );
+        assert!(matches!(resp2, Response::GuildCreated { .. }));
+        let _ = guild;
+    }
+
+    #[test]
+    fn inviting_requires_officer_and_refuses_an_existing_member() {
+        let mut r = realm();
+        r.credit_shards(1, GUILD_CHARTER_COST_SHARDS, Reason::QuestReward)
+            .unwrap();
+        let (resp, _) = r.handle(
+            1,
+            &Request::CreateGuild {
+                name: "Orion".into(),
+            },
+        );
+        let Response::GuildCreated { guild } = resp else {
+            panic!("expected GuildCreated, got {resp:?}");
+        };
+
+        // A plain Member (not yet anyone, since player 2 isn't in the
+        // guild at all) can't invite.
+        assert_eq!(
+            r.handle(2, &Request::InviteToGuild { guild, target: 3 }).0,
+            Response::Refused {
+                reason: SocialError::NotInGuild(2, guild).to_string()
+            }
+        );
+
+        // The founder (Leader) can invite; everyone in the guild,
+        // including the new member, is notified.
+        let (resp, out) = r.handle(1, &Request::InviteToGuild { guild, target: 2 });
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, vec![1, 2]);
+        assert_eq!(
+            out[0].notice,
+            Notice::GuildMemberJoined { guild, player: 2 }
+        );
+
+        // Inviting someone already a member is refused.
+        assert_eq!(
+            r.handle(1, &Request::InviteToGuild { guild, target: 2 }).0,
+            Response::Refused {
+                reason: SocialError::AlreadyInGuild(2, guild).to_string()
+            }
+        );
+
+        // Player 2 (a plain Member) still can't invite — needs Officer+.
+        assert_eq!(
+            r.handle(2, &Request::InviteToGuild { guild, target: 3 }).0,
+            Response::Refused {
+                reason: SocialError::RankTooLow {
+                    have: GuildRank::Member,
+                    need: GuildRank::Officer
+                }
+                .to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn kicking_notifies_the_kicked_player_and_the_remaining_members() {
+        let mut r = realm();
+        r.credit_shards(1, GUILD_CHARTER_COST_SHARDS, Reason::QuestReward)
+            .unwrap();
+        let (resp, _) = r.handle(
+            1,
+            &Request::CreateGuild {
+                name: "Orion".into(),
+            },
+        );
+        let Response::GuildCreated { guild } = resp else {
+            panic!("expected GuildCreated, got {resp:?}");
+        };
+        r.handle(1, &Request::InviteToGuild { guild, target: 2 });
+        r.handle(1, &Request::InviteToGuild { guild, target: 3 });
+
+        let (resp, out) = r.handle(1, &Request::KickFromGuild { guild, target: 2 });
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(out.len(), 1);
+        // Unlike LeaveParty, the kicked player gets no response of their
+        // own, so they're included in the notify list alongside whoever
+        // is left.
+        assert_eq!(out[0].to, vec![1, 2, 3]);
+        assert_eq!(out[0].notice, Notice::GuildMemberLeft { guild, player: 2 });
+
+        // Gone for good — a second kick finds no member.
+        assert_eq!(
+            r.handle(1, &Request::KickFromGuild { guild, target: 2 }).0,
+            Response::Refused {
+                reason: SocialError::NotInGuild(2, guild).to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn changing_rank_is_gated_by_the_stricter_of_current_and_new_rank() {
+        let mut r = realm();
+        r.credit_shards(1, GUILD_CHARTER_COST_SHARDS, Reason::QuestReward)
+            .unwrap();
+        let (resp, _) = r.handle(
+            1,
+            &Request::CreateGuild {
+                name: "Orion".into(),
+            },
+        );
+        let Response::GuildCreated { guild } = resp else {
+            panic!("expected GuildCreated, got {resp:?}");
+        };
+        r.handle(1, &Request::InviteToGuild { guild, target: 2 });
+        r.handle(1, &Request::InviteToGuild { guild, target: 3 });
+
+        // Promoting a plain Member to Officer needs at least Officer —
+        // another plain Member can't do it.
+        assert_eq!(
+            r.handle(
+                2,
+                &Request::ChangeGuildRank {
+                    guild,
+                    target: 3,
+                    new_rank: WireGuildRank::Officer,
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: SocialError::RankTooLow {
+                    have: GuildRank::Member,
+                    need: GuildRank::Officer,
+                }
+                .to_string()
+            }
+        );
+
+        // The Leader can promote; everyone in the guild is notified.
+        let (resp, out) = r.handle(
+            1,
+            &Request::ChangeGuildRank {
+                guild,
+                target: 2,
+                new_rank: WireGuildRank::Officer,
+            },
+        );
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, vec![1, 2, 3]);
+        assert_eq!(
+            out[0].notice,
+            Notice::GuildRankChanged {
+                guild,
+                player: 2,
+                rank: WireGuildRank::Officer,
+            }
+        );
+
+        // Within the Officer tier, that same now-Officer may demote
+        // another Officer-or-below member (bar is the stricter of
+        // current and new rank, floored at Officer — demoting an
+        // Officer to Member keeps the bar at Officer, not Leader).
+        let (resp, _) = r.handle(
+            2,
+            &Request::ChangeGuildRank {
+                guild,
+                target: 2,
+                new_rank: WireGuildRank::Member,
+            },
+        );
+        assert_eq!(resp, Response::Ok);
+
+        // But promoting someone all the way to Leader needs an actual
+        // Leader — an Officer (even player 1, before this last change)
+        // can't do it once no longer ranked Leader-worthy for the
+        // target's new rank.
+        assert_eq!(
+            r.handle(
+                2,
+                &Request::ChangeGuildRank {
+                    guild,
+                    target: 3,
+                    new_rank: WireGuildRank::Leader,
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: SocialError::RankTooLow {
+                    have: GuildRank::Member,
+                    need: GuildRank::Leader,
+                }
+                .to_string()
             }
         );
     }

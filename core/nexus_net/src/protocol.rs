@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 11;
+pub const PROTOCOL_VERSION: u64 = 12;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -77,6 +77,26 @@ pub type ItemInstanceId = u64;
 /// party" (the server always resolves that from the sender), only in
 /// [`Response::PartyCreated`] and party notices.
 pub type PartyId = u64;
+
+/// A guild id (`nexus_social::GuildId`), likewise kept local rather than
+/// pulling that crate into the wire layer. Always sent explicitly, unlike
+/// a party id — a player can belong to only one party at a time (so "my
+/// party" is resolvable from the sender alone), but guild membership
+/// isn't tracked that way server-side, and a player could in principle
+/// act for a guild they're not mid-session "in."
+pub type GuildId = u64;
+
+/// A guild member's authorization tier (`nexus_social::GuildRank`),
+/// mirrored here rather than depending on that crate from the wire
+/// layer — same reasoning as [`DamageType`]. Ordering matters (a rank
+/// change needs to compare tiers), so this stays a plain enum rather
+/// than an opaque id.
+#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GuildRank {
+    Member,
+    Officer,
+    Leader,
+}
 
 /// Chosen by the client, unique per connection; echoed in the response.
 pub type RequestId = u32;
@@ -198,6 +218,34 @@ pub enum Request {
     /// claimed, or the sender isn't a member of its owning player,
     /// party or guild.
     ReleaseClaim(CellRef),
+    /// Founds a new guild named `name` with the sender as its sole
+    /// member and `Leader` (`nexus_social`, ADR-024), spending a
+    /// server-chosen Shard charter cost, answered as
+    /// [`Response::GuildCreated`]. Refused if the sender can't afford
+    /// the charter.
+    CreateGuild { name: String },
+    /// Adds `target` to `guild` as a plain `Member` — there is no
+    /// separate accept step, same as `InviteToParty`. Refused unless
+    /// the sender is at least `Officer` in `guild`, or if `target` is
+    /// already a member. Announced to the whole guild (the new member
+    /// included) as [`Notice::GuildMemberJoined`].
+    InviteToGuild { guild: GuildId, target: PlayerId },
+    /// Removes `target` from `guild`. Refused unless the sender is at
+    /// least `Officer`, or if `target` isn't a member. Announced to
+    /// `target` and the guild's remaining members as
+    /// [`Notice::GuildMemberLeft`].
+    KickFromGuild { guild: GuildId, target: PlayerId },
+    /// Sets `target`'s rank in `guild` to `new_rank`. Refused unless the
+    /// sender holds at least the stricter of `target`'s current rank and
+    /// `new_rank` (and at least `Officer` regardless) — so demoting an
+    /// Officer, or promoting to Officer or above, always needs a
+    /// Leader. Announced to the whole guild as
+    /// [`Notice::GuildRankChanged`].
+    ChangeGuildRank {
+        guild: GuildId,
+        target: PlayerId,
+        new_rank: GuildRank,
+    },
 }
 
 /// One sphere edit to a sandbox zone, named by its persistence id
@@ -283,6 +331,10 @@ pub enum Response {
     /// Answers PayClaimUpkeep: the claim's new paid-through epoch.
     UpkeepPaid {
         paid_through_epoch: u64,
+    },
+    /// Answers CreateGuild: the new guild's id.
+    GuildCreated {
+        guild: GuildId,
     },
 }
 
@@ -375,6 +427,25 @@ pub enum Notice {
     /// shows the cell as free again.
     ClaimReleased {
         cell: CellRef,
+    },
+    /// `player` joined `guild` (via `InviteToGuild`), sent to every
+    /// member of that guild, the new member included.
+    GuildMemberJoined {
+        guild: GuildId,
+        player: PlayerId,
+    },
+    /// `player` left `guild` (via `KickFromGuild`), sent to `player`
+    /// themselves and to whichever members remain.
+    GuildMemberLeft {
+        guild: GuildId,
+        player: PlayerId,
+    },
+    /// `player`'s rank in `guild` changed to `rank` (via
+    /// `ChangeGuildRank`), sent to every member of that guild.
+    GuildRankChanged {
+        guild: GuildId,
+        player: PlayerId,
+        rank: GuildRank,
     },
 }
 
@@ -796,6 +867,70 @@ mod tests {
         assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
 
         let n = ServerMessage::Notice(Notice::ClaimReleased { cell });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+    }
+
+    #[test]
+    fn guild_requests_responses_and_notices_round_trip() {
+        let m = ClientMessage::Request {
+            id: 17,
+            request: Request::CreateGuild {
+                name: "Orion Miners".into(),
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 18,
+            request: Request::InviteToGuild {
+                guild: 7,
+                target: 2,
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 19,
+            request: Request::KickFromGuild {
+                guild: 7,
+                target: 2,
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let m = ClientMessage::Request {
+            id: 20,
+            request: Request::ChangeGuildRank {
+                guild: 7,
+                target: 2,
+                new_rank: GuildRank::Officer,
+            },
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let r = ServerMessage::Response {
+            id: 17,
+            response: Response::GuildCreated { guild: 7 },
+        };
+        assert_eq!(decode::<ServerMessage>(&encode(&r)), Some(r));
+
+        let n = ServerMessage::Notice(Notice::GuildMemberJoined {
+            guild: 7,
+            player: 2,
+        });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+
+        let n = ServerMessage::Notice(Notice::GuildMemberLeft {
+            guild: 7,
+            player: 2,
+        });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+
+        let n = ServerMessage::Notice(Notice::GuildRankChanged {
+            guild: 7,
+            player: 2,
+            rank: GuildRank::Officer,
+        });
         assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
     }
 
