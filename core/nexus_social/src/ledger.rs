@@ -4,6 +4,7 @@
 //! on its charter" is a different question from the Shard, skill-point,
 //! quest-progress, combat or inventory chains.
 
+use crate::def::LootRule;
 use crate::{GuildId, PartyId, PlayerId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -43,6 +44,10 @@ pub enum SocialEventKind {
     GuildRankChanged {
         guild: GuildId,
         player: PlayerId,
+    },
+    LootRuleChanged {
+        party: PartyId,
+        rule: LootRule,
     },
 }
 

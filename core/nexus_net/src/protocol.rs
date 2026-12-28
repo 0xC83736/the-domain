@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 13;
+pub const PROTOCOL_VERSION: u64 = 14;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -96,6 +96,16 @@ pub enum GuildRank {
     Member,
     Officer,
     Leader,
+}
+
+/// How a party's loot-attribution decision is made
+/// (`nexus_social::LootRule`), mirrored here rather than depending on
+/// that crate from the wire layer — same reasoning as [`GuildRank`].
+#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LootRule {
+    FreeForAll,
+    RoundRobin,
+    LeaderDecides,
 }
 
 /// Chosen by the client, unique per connection; echoed in the response.
@@ -253,6 +263,12 @@ pub enum Request {
         target: PlayerId,
         new_rank: GuildRank,
     },
+    /// Sets the sender's own current party's loot-attribution rule
+    /// (`nexus_social`, §2/§5), answered as [`Response::Ok`]. Refused
+    /// unless the sender is that party's leader, or if the sender
+    /// isn't in a party at all. Announced to the whole party as
+    /// [`Notice::PartyLootRuleChanged`].
+    SetPartyLootRule { rule: LootRule },
 }
 
 /// One sphere edit to a sandbox zone, named by its persistence id
@@ -354,6 +370,12 @@ pub struct KillOutcome {
     pub xp_awarded: u64,
     pub levels_gained: u32,
     pub loot_table_id: String,
+    /// Who the loot roll should actually go to — `nexus_social`'s
+    /// `loot_attribution_target` decision, reusing [`ClaimOwner`]'s
+    /// shape rather than a new type for the same "player, party, or
+    /// guild" concept. Solo kills (no party, or a `FreeForAll` party)
+    /// are always `ClaimOwner::Player(the attacker)`.
+    pub loot_owner: ClaimOwner,
 }
 
 #[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
@@ -475,6 +497,12 @@ pub enum Notice {
         guild: GuildId,
         player: PlayerId,
         rank: GuildRank,
+    },
+    /// `party`'s loot-attribution rule changed to `rule` (via
+    /// `SetPartyLootRule`), sent to every member of that party.
+    PartyLootRuleChanged {
+        party: PartyId,
+        rule: LootRule,
     },
 }
 
@@ -766,6 +794,7 @@ mod tests {
                     xp_awarded: 25,
                     levels_gained: 0,
                     loot_table_id: "wolf_common".to_string(),
+                    loot_owner: ClaimOwner::Player(1),
                 }),
             },
         };
