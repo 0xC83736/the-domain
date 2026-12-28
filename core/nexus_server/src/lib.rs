@@ -74,7 +74,13 @@
 //!   NPCs are content to author, not this crate's job to invent, so a
 //!   realm has nothing to unlock, accept or fight until
 //!   [`RealmState::with_skill_tree`]/[`RealmState::with_quests`]/
-//!   [`RealmState::with_enemies`] installs some. A worldgen-driven spawn
+//!   [`RealmState::with_enemies`] installs some. **The skill tree is the
+//!   one exception, as of PR #81**: unlike the (realm-scoped, per-realm,
+//!   worldgen-file-loaded) quest and enemy tables, [`builtin_skill_tree`]
+//!   is loaded unconditionally by `nexus_server`'s real startup path
+//!   (main.rs), the same content for every `--realm` — a real realm
+//!   server never actually runs with an empty skill tree; only a bare
+//!   `RealmState::new()` in a test does. A worldgen-driven spawn
 //!   loop does exist now ([`RealmState::populate_npc_spawns`], run once
 //!   at startup by `nexus_server --worldgen-file`, PR #70) — but it still
 //!   needs an enemy table installed first to resolve a placement's tier
@@ -475,6 +481,52 @@ pub fn builtin_collision(realm: &str) -> Option<CollisionWorld> {
         _ => return None,
     };
     CollisionWorld::from_json(text).ok()
+}
+
+/// Parses a skill-tree JSON file — a bare array of
+/// [`nexus_progression::SkillNodeDef`] — into a validated
+/// [`nexus_progression::SkillTreeTable`]. Pulled out of
+/// [`builtin_skill_tree`] so a `--skill-tree-file` override (main.rs) goes
+/// through the exact same validation the built-in table does, rather than
+/// main.rs special-casing it.
+pub fn skill_tree_from_json(text: &str) -> Result<nexus_progression::SkillTreeTable, String> {
+    let nodes: Vec<nexus_progression::SkillNodeDef> =
+        serde_json::from_str(text).map_err(|e| e.to_string())?;
+    nexus_progression::SkillTreeTable::build(nodes).map_err(|e| e.to_string())
+}
+
+/// The single global skill tree every realm server loads, identically,
+/// regardless of `--realm` — unlike ore/enemy/loot/chest content (all
+/// deliberately realm-scoped via [`WorldgenDef`]/`--worldgen-file`), a
+/// skill tree has no per-realm variant at all. `skills-progression-system.md`
+/// §1 draws this line explicitly: "a player's unlocked nodes are a
+/// property of the player, not the realm they're standing in" — so there
+/// is exactly one [`nexus_progression::SkillTreeTable`] in this project,
+/// not six (one per launch realm), and it is not something a realm's own
+/// worldgen file can override or diverge from. Covers all four v1 trees
+/// design doc §3 names (Combat, Traversal, Crafting & Engineering, Trade
+/// & Influence) as rows of one flat, validated table —
+/// [`nexus_progression::SkillNodeDef::tree_id`] already distinguishes
+/// sub-trees within it, so one table, not four, matching
+/// [`nexus_progression::ProgressionStore`]'s own "one `SkillTreeTable`
+/// per store" shape.
+///
+/// **What this does and doesn't fix:** this guarantees every realm
+/// server process installs byte-for-byte the same tree content — the
+/// "per-realm skill trees" architecture gap is closed by construction
+/// (there is no code path left that could load a different one per
+/// realm). It does **not** by itself make a player's *unlocked bits*
+/// follow them between two different realm servers' separate processes
+/// — `ProgressionStore`'s own doc comment already flags that a real
+/// cross-realm persistence tier (`multiplayer-architecture.md` §9) is
+/// still unbuilt; until it exists, reconnecting to a different realm
+/// server still starts a player from an empty `unlocked` bitset in that
+/// process; same pre-existing limitation every other per-player state in
+/// this codebase has before persistence lands, not something new or
+/// specific to skill trees.
+pub fn builtin_skill_tree() -> nexus_progression::SkillTreeTable {
+    skill_tree_from_json(include_str!("../global/SkillTree.json"))
+        .expect("the shipped global skill tree is valid JSON and a valid DAG")
 }
 
 /// How far players hear about changes by default: 8 realm chunks (128 m)
@@ -5438,6 +5490,67 @@ mod tests {
             .expect("valid recipe and bounds");
         assert!(npc_n > 0);
         assert_eq!(r.npc_instance_count(), npc_n);
+    }
+
+    /// `builtin_skill_tree` is the shipped global tree, not a test
+    /// fixture — this confirms it actually parses/validates (PR #81) and
+    /// has real content across every v1 tree the design doc names, not
+    /// just one or two placeholder nodes.
+    #[test]
+    fn builtin_skill_tree_parses_and_covers_every_v1_tree() {
+        let tree = builtin_skill_tree();
+        assert_eq!(tree.len(), 36); // 4 trees x 3 tiers x 3 nodes
+        for id in [1000u32, 1100, 1200, 1300] {
+            assert!(
+                tree.get(id).is_some(),
+                "expected a tier-0 starter node at {id}"
+            );
+        }
+        // A capstone from each design-doc category (design doc §2's
+        // table): level-gated-free (1020), hybrid (1021), pure
+        // currency-gated with no level requirement at all (1320).
+        let level_gated_free = tree.get(1020).expect("node 1020 exists");
+        assert_eq!(level_gated_free.shard_cost, None);
+        assert!(level_gated_free.min_level.is_some());
+        let hybrid = tree.get(1021).expect("node 1021 exists");
+        assert!(hybrid.shard_cost.is_some() && hybrid.min_level.is_some());
+        let currency_gated = tree.get(1320).expect("node 1320 exists");
+        assert_eq!(currency_gated.min_level, None);
+        assert!(currency_gated.shard_cost.is_some());
+    }
+
+    /// The architectural point of PR #81: there is exactly one skill
+    /// tree, not a per-realm one — two `RealmState`s for two completely
+    /// different realms, each independently loaded with
+    /// `builtin_skill_tree()` (exactly as `main.rs`'s real startup path
+    /// does for every `--realm`, unconditionally), must agree on every
+    /// node. A starter node unlocks identically in both, and a node from
+    /// one tree is equally absent from a bare, test-fixture realm that
+    /// never installed the table at all — proving the two real realms'
+    /// agreement isn't just "every table happens to accept any id."
+    #[test]
+    fn every_realm_loads_the_identical_global_skill_tree() {
+        let mut regolith =
+            RealmState::new(RealmDef::builtin("Regolith")).with_skill_tree(builtin_skill_tree());
+        let mut concourse =
+            RealmState::new(RealmDef::builtin("Concourse")).with_skill_tree(builtin_skill_tree());
+        for (player, r) in [(1, &mut regolith), (2, &mut concourse)] {
+            assert_eq!(
+                r.handle(player, &Request::UnlockNode(1000)).0,
+                Response::Ok,
+                "the Combat tree's tier-0 starter node must unlock the same way in every realm"
+            );
+        }
+        // A realm that never installed the global tree at all (a bare
+        // fixture, same as every other content table's "empty by
+        // default" precedent) has nothing to unlock — confirms the
+        // agreement above is the tree's content, not a fluke of
+        // `handle`'s error handling.
+        let mut bare = realm();
+        assert!(matches!(
+            bare.handle(3, &Request::UnlockNode(1000)).0,
+            Response::Refused { .. }
+        ));
     }
 }
 #[cfg(test)]

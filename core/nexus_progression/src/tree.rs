@@ -4,6 +4,7 @@
 //! [`SkillNodeDef`] and never grown node-by-node at runtime.
 
 use crate::NodeId;
+use serde::Deserialize;
 use std::collections::HashMap;
 
 /// What a node actually does once unlocked. Kept as light tags rather
@@ -11,7 +12,7 @@ use std::collections::HashMap;
 /// wherever the combat/crafting/economy systems that consume these ids
 /// define them; this crate only needs to know *that* a node grants one of
 /// these, for pushing to the client and for other systems to query.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub enum NodeEffect {
     StatModifier {
         stat: String,
@@ -39,7 +40,7 @@ pub enum NodeEffect {
 /// used — a pure level-gate, a pure currency-gate ("hire a trainer") and a
 /// hybrid capstone are all just this struct with different fields filled
 /// in, not three separate node kinds (design doc §2).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct SkillNodeDef {
     pub node_id: NodeId,
     pub tree_id: String,
