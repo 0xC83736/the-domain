@@ -20,16 +20,18 @@
 //! `serde`/`thiserror`).
 //!
 //! **What this doesn't do:** decide which real item drops, or at what
-//! rate. `nexus_inventory::ItemStackRef` can carry a rolled result now
-//! (`RolledItem`, PR #73) and `nexus_server`'s `spawn_rolled_weapon_item`/
-//! `spawn_rolled_armor_item` call through to this module and attach the
-//! result — but nothing yet calls *those* from a kill or a chest, since
-//! no loot-table roller exists to decide which enemy/chest rolls at
-//! what tier weights over which mod catalog in the first place. That's
-//! content/design, left for its own pass once it's decided, the same
-//! "selection algorithm first, wiring into a real creation flow second"
-//! split `nexus_worldgen::population` (PR #65) and its `nexus_server`
-//! wiring (PR #66) already used.
+//! rate — that's content (`economy-system.md` §4's own loot-table
+//! entries), not this crate's job to author. `nexus_inventory::ItemStackRef`
+//! can carry a rolled result now (`RolledItem`, PR #73) and
+//! `nexus_server`'s `spawn_rolled_weapon_item`/`spawn_rolled_armor_item`
+//! call through to this module and attach the result; `nexus_server`'s
+//! `loot` module now resolves a kill's `loot_table_id` against installed
+//! loot-table content and calls those on a hit, so a real kill can drop a
+//! real rolled item — the content catalog itself (which enemy's table
+//! drops which item, at what tier weights) is still empty until
+//! authored, same "content, not engineering" split as the empty enemy/
+//! skill/quest tables. A chest's own loot is a separate, still-unbuilt
+//! feature (no chest entity/interact-request exists yet).
 //!
 //! **Relics are structurally excluded**, not just a tier that happens
 //! to never get picked: `economy-system.md` §4 is explicit that a Relic
