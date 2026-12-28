@@ -570,6 +570,17 @@ impl RealmState {
         self
     }
 
+    /// Installs this realm's ore table, replacing the empty one
+    /// [`RealmState::new`] starts with (`ClaimStore::new(OreTable::default())`).
+    /// Any claim or deposit already recorded is dropped along with the
+    /// old store — call this before [`RealmState::populate_ore_deposits`],
+    /// not after, same ordering [`RealmState::with_enemies`] needs
+    /// relative to [`RealmState::populate_npc_spawns`].
+    pub fn with_ore_table(mut self, ores: OreTable) -> Self {
+        self.claims = ClaimStore::new(ores);
+        self
+    }
+
     /// Spawns an NPC from this realm's enemy table. Not a network
     /// request — spawning is a worldgen/server-tick concern (design doc
     /// §4), not something a client asks for, and no such loop calls this
@@ -583,6 +594,95 @@ impl RealmState {
         pos: [f32; 3],
     ) -> Result<NpcInstanceId, CombatError> {
         self.combat.spawn_npc(enemy_id, chunk, pos)
+    }
+
+    /// How many NPC instances are currently spawned in this realm —
+    /// mainly a hook for tests/tooling and a future status/metrics
+    /// surface, same spirit as [`RealmState::claim_count`].
+    pub fn npc_instance_count(&self) -> usize {
+        self.combat.instance_count()
+    }
+
+    /// Server-side ore yield for a dig at `cell` (`nexus_claims::ClaimStore::compute_dig_yield`)
+    /// — a thin pass-through so a caller resolving `EditTerrain` against
+    /// a mined-out cell has a single `RealmState` surface to call,
+    /// without reaching into `self.claims` directly. Not yet called
+    /// from the terrain-edit handler: this module's doc comment's
+    /// ore-yield gap is this crate's own remaining half of it — the
+    /// deposit map itself is populated now ([`RealmState::populate_ore_deposits`],
+    /// PR #65), but turning a real dig into a real item stack through
+    /// `nexus_inventory` is a separate follow-up.
+    pub fn compute_dig_yield(
+        &self,
+        cell: CellId,
+        tool_tier: usize,
+    ) -> Option<(nexus_claims::OreId, u32)> {
+        self.claims.compute_dig_yield(cell, tool_tier)
+    }
+
+    /// Populates this realm's ore-deposit map from `nexus_worldgen`'s
+    /// deterministic selection algorithm (design doc §4; PR #65),
+    /// replacing the empty map [`RealmState::new`] starts with —
+    /// exactly the generator call `ClaimStore::register_deposit`'s own
+    /// doc comment says a real deployment makes once per cell at
+    /// realm-generation time, instead of nothing calling it at all.
+    /// Returns how many cells received a deposit. A bad recipe or
+    /// bounds is the caller's bug (content authoring, not a runtime
+    /// condition), so this propagates `nexus_worldgen`'s own validation
+    /// error rather than silently skipping it.
+    pub fn populate_ore_deposits(
+        &mut self,
+        seed: u64,
+        bounds: &nexus_worldgen::CellBounds,
+        recipes: &[nexus_worldgen::OreVeinRecipe],
+    ) -> Result<usize, nexus_worldgen::PopulationError> {
+        let placements = nexus_worldgen::generate_ore_deposits(seed, bounds, recipes)?;
+        let count = placements.len();
+        for p in placements {
+            self.claims.register_deposit(
+                CellId::new(p.cell[0], p.cell[1], p.cell[2]),
+                nexus_claims::OreDeposit {
+                    ore_id: p.ore_id,
+                    richness: p.richness,
+                },
+            );
+        }
+        Ok(count)
+    }
+
+    /// Spawns NPCs from `nexus_worldgen`'s deterministic spawn-point
+    /// selection (design doc §4; PR #65), resolving each placement's
+    /// opaque `tier` to a real `EnemyId` via `EnemyTable::ids_at_tier`
+    /// — the lowest-numbered matching id, so repeated calls against the
+    /// same enemy table and seed spawn the same enemies (`generate_spawn_points`
+    /// is already seed-deterministic; this keeps the resolution step
+    /// that way too, rather than picking at random). A placement whose
+    /// tier has no enemy in this realm's table is silently skipped —
+    /// a content gap (no enemy authored at that tier yet), not a caller
+    /// bug, same spirit as an empty enemy table starting empty rather
+    /// than erroring ([`RealmState::new`]). Returns how many NPCs were
+    /// actually spawned (placements skipped for a missing tier don't
+    /// count).
+    pub fn populate_npc_spawns(
+        &mut self,
+        seed: u64,
+        bounds: &nexus_worldgen::AreaBounds,
+        recipe: &nexus_worldgen::SpawnTableRecipe,
+    ) -> Result<usize, nexus_worldgen::PopulationError> {
+        let placements = nexus_worldgen::generate_spawn_points(seed, bounds, recipe)?;
+        let mut spawned = 0;
+        for p in placements {
+            let mut candidates = self.combat.enemies().ids_at_tier(p.tier);
+            candidates.sort();
+            let Some(&enemy_id) = candidates.first() else {
+                continue;
+            };
+            let chunk = ChunkCoord::from_world(p.pos);
+            if self.spawn_npc(enemy_id, chunk, p.pos).is_ok() {
+                spawned += 1;
+            }
+        }
+        Ok(spawned)
     }
 
     /// This player's personal bag, creating one at [`DEFAULT_BAG_CAPACITY`]
@@ -3140,6 +3240,102 @@ mod tests {
                 reason: ClaimError::NotClaimed(cell_id_of(&cell(2))).to_string()
             }
         );
+    }
+
+    fn one_ore_recipe() -> nexus_worldgen::OreVeinRecipe {
+        nexus_worldgen::OreVeinRecipe {
+            ore_id: 7,
+            scale: 4.0,
+            octaves: 2,
+            noise_cutoff: -1.0, // every cell in bounds qualifies
+            richness_range: (0.5, 1.0),
+        }
+    }
+
+    fn one_ore_table() -> OreTable {
+        OreTable::build(vec![nexus_claims::OreDef {
+            ore_id: 7,
+            name: "test-ore".to_string(),
+            yield_per_tier: vec![10, 20],
+            capstone_gated: false,
+        }])
+        .expect("one ore, no duplicates")
+    }
+
+    #[test]
+    fn populate_ore_deposits_registers_every_generated_cell() {
+        let mut r = realm().with_ore_table(one_ore_table());
+        let bounds = nexus_worldgen::CellBounds {
+            min: [0, 0, 0],
+            max: [2, 2, 0],
+        };
+        let recipes = vec![one_ore_recipe()];
+        let n = r
+            .populate_ore_deposits(42, &bounds, &recipes)
+            .expect("valid recipe and bounds");
+        // 3x3x1 cells, one recipe covering every cell (cutoff -1.0).
+        assert_eq!(n, 9);
+        // A registered cell now yields real ore through the pass-through
+        // accessor — nothing special about which cell, so just check one.
+        assert!(r.compute_dig_yield(CellId::new(1, 1, 0), 0).is_some());
+        // Outside the populated bounds: no deposit was ever registered there.
+        assert!(r.compute_dig_yield(CellId::new(50, 50, 0), 0).is_none());
+    }
+
+    #[test]
+    fn populate_ore_deposits_rejects_a_bad_recipe() {
+        let mut r = realm();
+        let bounds = nexus_worldgen::CellBounds {
+            min: [0, 0, 0],
+            max: [1, 1, 0],
+        };
+        let bad = nexus_worldgen::OreVeinRecipe {
+            scale: -1.0,
+            ..one_ore_recipe()
+        };
+        assert!(r.populate_ore_deposits(1, &bounds, &[bad]).is_err());
+    }
+
+    #[test]
+    fn populate_npc_spawns_resolves_tiers_to_real_enemies_and_skips_unmatched_tiers() {
+        let mut r = realm().with_enemies(one_enemy()); // one enemy at tier 1
+        let bounds = nexus_worldgen::AreaBounds {
+            min_xy: [0.0, 0.0],
+            max_xy: [2_000.0, 2_000.0],
+            height: 0.0,
+        };
+        // Weights a tier (5) with no enemy in the table alongside tier 1,
+        // which does have one — placements landing on tier 5 should be
+        // silently skipped rather than erroring or spawning nothing.
+        let recipe = nexus_worldgen::SpawnTableRecipe {
+            tier_weights: vec![(1, 1.0), (5, 1.0)],
+            grid_cell_size: 500.0,
+            density: 1.0, // every grid cell gets a candidate point
+        };
+        let spawned = r
+            .populate_npc_spawns(7, &bounds, &recipe)
+            .expect("valid recipe and bounds");
+        assert!(
+            spawned > 0,
+            "expected at least one tier-1 placement to spawn"
+        );
+        assert_eq!(r.npc_instance_count(), spawned);
+    }
+
+    #[test]
+    fn populate_npc_spawns_rejects_a_bad_recipe() {
+        let mut r = realm().with_enemies(one_enemy());
+        let bounds = nexus_worldgen::AreaBounds {
+            min_xy: [0.0, 0.0],
+            max_xy: [100.0, 100.0],
+            height: 0.0,
+        };
+        let bad = nexus_worldgen::SpawnTableRecipe {
+            tier_weights: Vec::new(),
+            grid_cell_size: 500.0,
+            density: 0.5,
+        };
+        assert!(r.populate_npc_spawns(1, &bounds, &bad).is_err());
     }
 }
 #[cfg(test)]
