@@ -26,6 +26,7 @@
 //! content exists.
 
 use nexus_world::noise::{fbm, value_noise};
+use serde::Deserialize;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum PopulationError {
@@ -48,7 +49,7 @@ pub enum PopulationError {
 /// An inclusive range of claim cells (the same integer coordinates
 /// `nexus_claims::CellId` uses — plain `[i32; 3]` here so this crate
 /// doesn't need to depend on `nexus_claims` for a three-field tuple).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub struct CellBounds {
     pub min: [i32; 3],
     pub max: [i32; 3],
@@ -67,7 +68,7 @@ impl CellBounds {
 /// common its veins are, and what richness range they roll in. `ore_id`
 /// is an opaque `u32` — the same representation `nexus_claims::OreId`
 /// uses, without a dependency on that crate (see module doc).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct OreVeinRecipe {
     pub ore_id: u32,
     /// Noise feature size, in cells — larger means broader, more
@@ -177,7 +178,7 @@ pub fn generate_ore_deposits(
 /// point's (x, y) (e.g. via the same recipe `terrain::TerrainRecipe`
 /// used for this realm) rather than spawning everything on one flat
 /// plane; this module has no terrain-sampling dependency of its own.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 pub struct AreaBounds {
     pub min_xy: [f32; 2],
     pub max_xy: [f32; 2],
@@ -190,7 +191,7 @@ pub struct AreaBounds {
 /// (`u8`, the same field `EnemyDef::tier` uses) — mapping a tier to one
 /// of the realm's actual `enemy_pool` ids is the caller's job (module
 /// doc).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct SpawnTableRecipe {
     /// `(tier, weight)` pairs; weights need not sum to 1 (normalized
     /// internally). Must be non-empty with finite, non-negative weights

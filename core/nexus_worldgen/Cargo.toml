@@ -20,6 +20,11 @@ bench = false
 [dependencies]
 nexus_world  = { path = "../nexus_world" }
 thiserror.workspace  = true
+# Only for `Deserialize` on the population recipe/bounds types, so a
+# caller (nexus_server's realm-creation path) can load real worldgen
+# content from JSON the same way it already loads a RealmDef/CollisionWorld
+# — this crate itself never reads or writes JSON.
+serde.workspace      = true
 
 [dev-dependencies]
 criterion.workspace  = true

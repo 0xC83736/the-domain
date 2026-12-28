@@ -36,12 +36,21 @@
 //!   nothing yet lets `ClaimCell` stake on a party's or guild's behalf
 //!   (mining doc §14) rather than the staking player's own; that's a
 //!   `ClaimCell` reshape this slice deliberately doesn't do.
-//! - Ore yield isn't exposed over the network: it's waiting on a
-//!   not-yet-built `nexus_worldgen` chokepoint to populate
-//!   `ClaimStore`'s deposit map for real (`register_deposit` is a
-//!   stand-in any caller can use, but nothing calls it at realm-gen
-//!   time yet). `PayClaimUpkeep` and `ReleaseClaim` are wired, so
-//!   upkeep and release are no longer part of this gap.
+//! - Ore yield isn't exposed over the network: `EditTerrain`'s handler
+//!   doesn't call [`RealmState::compute_dig_yield`], and deliberately
+//!   so — `nexus_claims::may_dig_or_build` already returns `false` for
+//!   unclaimed ground by design, with its own doc comment naming the
+//!   mining doc's §11 open decision (default posture on unclaimed
+//!   ground) as a policy call for whoever wires this, not something to
+//!   settle as a side effect of plumbing. The deposit map itself can
+//!   now be populated for real: `nexus_server --worldgen-file` loads a
+//!   [`WorldgenDef`] and runs [`RealmState::populate_ore_deposits`]/
+//!   [`RealmState::populate_npc_spawns`] at startup (PR #70's
+//!   realm-creation flow for PR #65/#66's population methods) — no
+//!   recipes exist yet for Regolith or Concourse specifically, that's
+//!   content to author, not an engineering gap. `PayClaimUpkeep` and
+//!   `ReleaseClaim` are wired, so upkeep and release are no longer part
+//!   of this gap.
 //! - `PayClaimUpkeep`'s Shard cost ([`CLAIM_UPKEEP_COST_SHARDS`]) and
 //!   extension period ([`CLAIM_UPKEEP_PERIOD_EPOCHS`]) are both flat,
 //!   server-chosen placeholders, same spirit as `CLAIM_STAKE_COST_SHARDS`
@@ -53,10 +62,13 @@
 //!   NPCs are content to author, not this crate's job to invent, so a
 //!   realm has nothing to unlock, accept or fight until
 //!   [`RealmState::with_skill_tree`]/[`RealmState::with_quests`]/
-//!   [`RealmState::with_enemies`] installs some, and nothing spawns an
-//!   `NpcInstance` at runtime yet either — [`RealmState::spawn_npc`] is a
-//!   direct passthrough for tests/tooling, not a worldgen-driven spawn
-//!   loop. `request_respec_node` and party-shared quest objective
+//!   [`RealmState::with_enemies`] installs some. A worldgen-driven spawn
+//!   loop does exist now ([`RealmState::populate_npc_spawns`], run once
+//!   at startup by `nexus_server --worldgen-file`, PR #70) — but it still
+//!   needs an enemy table installed first to resolve a placement's tier
+//!   into a real `EnemyId`, so with no table installed (the default)
+//!   every spawn is silently skipped, same as an empty table always was.
+//!   `request_respec_node` and party-shared quest objective
 //!   progress (needs `nexus_social`) aren't exposed over the network
 //!   either, only unlock/accept/turn-in.
 //! - `ResolveHit` trusts the client for the hit's damage/range/damage
@@ -259,6 +271,50 @@ impl RealmDef {
                 movement: MoveRules::default(),
                 character: MoveParams::default(),
             })
+    }
+}
+
+/// Optional worldgen content for a realm: which cells get an ore vein and
+/// where NPCs spawn, over `nexus_worldgen`'s deterministic selection
+/// algorithms (design doc §4). Loading one of these and feeding it to
+/// [`RealmState::populate_ore_deposits`]/[`RealmState::populate_npc_spawns`]
+/// is the realm-creation flow this module's doc comment named as missing
+/// (PR #65/#66 built the population methods themselves; nothing beyond
+/// test fixtures called them until now). Both sections are optional and
+/// independent — a file with neither, or no `--worldgen-file` at all,
+/// generates nothing, exactly as before. Authoring real ore/NPC recipes
+/// for Regolith or Concourse is a separate, deliberately untaken content
+/// step: this only gives content a place to be loaded from.
+#[derive(Clone, Debug, Deserialize, PartialEq, Default)]
+pub struct WorldgenDef {
+    /// Seed for both sections — ore and NPC placement already use
+    /// separate internal salts off the same seed (`nexus_worldgen`'s own
+    /// doc comments), so one seed per realm is enough.
+    #[serde(default)]
+    pub seed: u64,
+    #[serde(default)]
+    pub ore: Option<OreGenDef>,
+    #[serde(default)]
+    pub npcs: Option<NpcGenDef>,
+}
+
+/// The bounds and recipes [`RealmState::populate_ore_deposits`] needs.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct OreGenDef {
+    pub bounds: nexus_worldgen::CellBounds,
+    pub recipes: Vec<nexus_worldgen::OreVeinRecipe>,
+}
+
+/// The bounds and recipe [`RealmState::populate_npc_spawns`] needs.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct NpcGenDef {
+    pub bounds: nexus_worldgen::AreaBounds,
+    pub recipe: nexus_worldgen::SpawnTableRecipe,
+}
+
+impl WorldgenDef {
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        serde_json::from_str(text).map_err(|e| e.to_string())
     }
 }
 
@@ -4013,6 +4069,81 @@ mod tests {
             density: 0.5,
         };
         assert!(r.populate_npc_spawns(1, &bounds, &bad).is_err());
+    }
+
+    #[test]
+    fn worldgen_def_loads_both_sections() {
+        let json = r#"{
+            "seed": 42,
+            "ore": {
+                "bounds": { "min": [0, 0, 0], "max": [2, 2, 0] },
+                "recipes": [
+                    { "ore_id": 7, "scale": 4.0, "octaves": 2, "noise_cutoff": -1.0, "richness_range": [0.5, 1.0] }
+                ]
+            },
+            "npcs": {
+                "bounds": { "min_xy": [0.0, 0.0], "max_xy": [2000.0, 2000.0], "height": 0.0 },
+                "recipe": { "tier_weights": [[1, 1.0]], "grid_cell_size": 500.0, "density": 1.0 }
+            }
+        }"#;
+        let def = WorldgenDef::from_json(json).expect("valid worldgen file");
+        assert_eq!(def.seed, 42);
+        let ore = def.ore.expect("ore section present");
+        assert_eq!(ore.bounds.max, [2, 2, 0]);
+        assert_eq!(ore.recipes.len(), 1);
+        let npcs = def.npcs.expect("npcs section present");
+        assert_eq!(npcs.bounds.max_xy, [2000.0, 2000.0]);
+        assert_eq!(npcs.recipe.tier_weights, vec![(1, 1.0)]);
+    }
+
+    #[test]
+    fn worldgen_def_with_neither_section_is_a_deliberate_no_op() {
+        // Mirrors a realm with no --worldgen-file at all: a bare `{}` (or
+        // one naming only a seed) is valid and generates nothing, not an
+        // error — authoring content is optional, not required.
+        let def = WorldgenDef::from_json("{}").expect("empty worldgen file is valid");
+        assert_eq!(def, WorldgenDef::default());
+        assert!(def.ore.is_none());
+        assert!(def.npcs.is_none());
+    }
+
+    #[test]
+    fn worldgen_def_rejects_malformed_json() {
+        assert!(WorldgenDef::from_json("{ not json").is_err());
+    }
+
+    #[test]
+    fn worldgen_def_feeds_straight_into_populate_ore_deposits_and_npc_spawns() {
+        // End-to-end: a WorldgenDef loaded from JSON drives the exact same
+        // chokepoints `nexus_server --worldgen-file` calls at startup.
+        let json = r#"{
+            "seed": 7,
+            "ore": {
+                "bounds": { "min": [0, 0, 0], "max": [1, 1, 0] },
+                "recipes": [
+                    { "ore_id": 7, "scale": 4.0, "octaves": 2, "noise_cutoff": -1.0, "richness_range": [0.5, 1.0] }
+                ]
+            },
+            "npcs": {
+                "bounds": { "min_xy": [0.0, 0.0], "max_xy": [2000.0, 2000.0], "height": 0.0 },
+                "recipe": { "tier_weights": [[1, 1.0]], "grid_cell_size": 500.0, "density": 1.0 }
+            }
+        }"#;
+        let def = WorldgenDef::from_json(json).expect("valid worldgen file");
+        let mut r = realm()
+            .with_ore_table(one_ore_table())
+            .with_enemies(one_enemy());
+        let ore = def.ore.expect("ore section present");
+        let ore_n = r
+            .populate_ore_deposits(def.seed, &ore.bounds, &ore.recipes)
+            .expect("valid recipe and bounds");
+        assert_eq!(ore_n, 4); // 2x2x1 cells, cutoff -1.0 covers every cell
+        let npcs = def.npcs.expect("npcs section present");
+        let npc_n = r
+            .populate_npc_spawns(def.seed, &npcs.bounds, &npcs.recipe)
+            .expect("valid recipe and bounds");
+        assert!(npc_n > 0);
+        assert_eq!(r.npc_instance_count(), npc_n);
     }
 }
 #[cfg(test)]
