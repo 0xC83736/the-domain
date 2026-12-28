@@ -22,7 +22,7 @@
  * Caught up to the Rust side 28 Dec 2026: this header had drifted badly out
  * of sync (only 5 of the Rust side's 26 request encoders were declared,
  * dating back to roughly PR #42). Every nexus_net_encode_* function and
- * every NEXUS_NET_EVENT_*/NEXUS_NET_*_* constant now has a declaration here,
+ * every NEXUS_NET_EVENT_* and NEXUS_NET_*_* constant now has a declaration here,
  * matching core/nexus_net/src/ffi.rs as it stands after PR #75 (the
  * chest-open flow) plus three request encoders — DepositToBank,
  * WithdrawFromBank, SetPartyLootRule — that turned out to be missing on the

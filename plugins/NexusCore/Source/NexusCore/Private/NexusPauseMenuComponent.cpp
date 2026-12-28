@@ -139,7 +139,7 @@ class SNexusKeyCapture : public SCompoundWidget
 {
 public:
     SLATE_BEGIN_ARGS(SNexusKeyCapture) {}
-    SLATE_EVENT(TFunction<void(FKey)>, OnKeyCaptured)
+    SLATE_ARGUMENT(TFunction<void(FKey)>, OnKeyCaptured)
     SLATE_END_ARGS()
 
     void Construct(const FArguments& Args)

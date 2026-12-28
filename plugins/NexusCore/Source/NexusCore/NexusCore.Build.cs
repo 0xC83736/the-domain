@@ -7,6 +7,11 @@ public class NexusCore : ModuleRules
     {
         PCHUsage = ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs;
 
+        // Several HUD/panel .cpp files define same-named helpers (HudText,
+        // HudShadow, HudLabel, ...) in anonymous namespaces; unity builds merge
+        // them into one translation unit and they collide. Compile per-file.
+        bUseUnity = false;
+
         PublicIncludePaths.AddRange(new string[] { });
         PrivateIncludePaths.AddRange(new string[] { });
 
