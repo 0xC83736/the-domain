@@ -355,9 +355,21 @@ pub struct WorldgenDef {
     pub npcs: Option<NpcGenDef>,
 }
 
-/// The bounds and recipes [`RealmState::populate_ore_deposits`] needs.
+/// The bounds and recipes [`RealmState::populate_ore_deposits`] needs,
+/// plus the ore catalog those recipes' `ore_id`s resolve against.
+/// `ore_defs` is loaded into [`RealmState::with_ore_table`] *before*
+/// `populate_ore_deposits` runs (the order that builder's own doc
+/// comment requires) — without it, `--worldgen-file` would place real
+/// deposits against a realm whose `OreTable` is still
+/// [`RealmState::new`]'s empty default, and `ClaimStore::compute_dig_yield`
+/// would silently return `None` for every one of them (no matching
+/// `OreDef`), so every dig would yield nothing. Optional, like `recipes`'
+/// own content: a file that omits it leaves whatever `OreTable` the
+/// realm already has (empty, unless something else installed one).
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct OreGenDef {
+    #[serde(default)]
+    pub ore_defs: Vec<nexus_claims::OreDef>,
     pub bounds: nexus_worldgen::CellBounds,
     pub recipes: Vec<nexus_worldgen::OreVeinRecipe>,
 }
@@ -4994,6 +5006,61 @@ mod tests {
             ..one_ore_recipe()
         };
         assert!(r.populate_ore_deposits(1, &bounds, &[bad]).is_err());
+    }
+
+    /// Regolith's real, shipped `--worldgen-file` content (mining doc §5's
+    /// starter ore set: Regolith Silica, Iron-Nickel Ore, Helium-3 —
+    /// deliberately excluding the capstone-tier exotic, which §5/§11 say
+    /// is meant to be Trial-Chamber/Relic-gated, never a plain dig drop).
+    /// End-to-end coverage for the gap this module's `OreGenDef::ore_defs`
+    /// field closes: previously nothing installed a realm's `OreTable`
+    /// outside test fixtures, so even a real `--worldgen-file` placing
+    /// real deposits would resolve to silent no-op digs forever
+    /// (`ClaimStore::compute_dig_yield` returns `None` for a deposit whose
+    /// `ore_id` has no matching `OreDef`).
+    #[test]
+    fn regoliths_shipped_worldgen_file_parses_and_installs_a_working_ore_table() {
+        let text = include_str!("../realms/Regolith.worldgen.json");
+        let wg = WorldgenDef::from_json(text).expect("ships as valid JSON");
+        assert!(
+            wg.npcs.is_none(),
+            "Regolith's dig site has no NPCs (mining doc §7: no combat threat underground)"
+        );
+        let ore = wg.ore.expect("Regolith's worldgen file has an ore section");
+        assert_eq!(ore.ore_defs.len(), 3, "silica, iron-nickel, helium-3");
+        // Bounds match the real Regolith.DigSite zone's 4x4x1 claim-cell
+        // grid (`realms/Regolith.json`'s `cells: [4, 4, 1]`).
+        assert_eq!(
+            ore.bounds,
+            nexus_worldgen::CellBounds {
+                min: [0, 0, 0],
+                max: [3, 3, 0]
+            }
+        );
+
+        let mut r = realm()
+            .with_ore_table(OreTable::build(ore.ore_defs.clone()).expect("no duplicate ore_id"));
+        let n = r
+            .populate_ore_deposits(wg.seed, &ore.bounds, &ore.recipes)
+            .expect("valid recipe and bounds");
+        assert!(n > 0, "the real recipe set places at least one deposit");
+
+        // Every placed deposit resolves to a real, nonzero yield — the
+        // actual end-to-end guarantee this content pass exists for: a
+        // dig against generated ground produces a real item, not nothing.
+        let mut ore_ids_seen = std::collections::HashSet::new();
+        for x in ore.bounds.min[0]..=ore.bounds.max[0] {
+            for y in ore.bounds.min[1]..=ore.bounds.max[1] {
+                if let Some((ore_id, amount)) = r.compute_dig_yield(CellId::new(x, y, 0), 0) {
+                    assert!(amount > 0, "cell ({x},{y}) has a deposit but would yield 0");
+                    ore_ids_seen.insert(ore_id);
+                }
+            }
+        }
+        assert!(
+            !ore_ids_seen.is_empty(),
+            "the shipped seed should place at least one resolvable deposit"
+        );
     }
 
     #[test]
