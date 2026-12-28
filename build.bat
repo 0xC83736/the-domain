@@ -42,6 +42,11 @@ if not defined UE_ROOT (
 if not defined UE_ROOT (
     for /f "usebackq tokens=2,*" %%A in (`reg query "HKCU\SOFTWARE\EpicGames\Unreal Engine\5.8" /v InstalledDirectory 2^>nul`) do set "UE_ROOT=%%B"
 )
+:: Launcher installs don't always write the registry key; fall back to the
+:: launcher's default install folder.
+if not defined UE_ROOT (
+    if exist "%ProgramFiles%\Epic Games\UE_5.8\Engine\Build\BatchFiles\Build.bat" set "UE_ROOT=%ProgramFiles%\Epic Games\UE_5.8"
+)
 if not defined UE_ROOT (
     echo.
     echo Could not auto-detect Unreal Engine 5.8.
