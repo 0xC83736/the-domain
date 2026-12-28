@@ -107,6 +107,10 @@ pub const NEXUS_NET_EVENT_GUILD_RANK_CHANGED: u32 = 26;
 /// `cell[0]` the party id; `code` the new rule, a
 /// NEXUS_NET_LOOT_RULE_* value.
 pub const NEXUS_NET_EVENT_PARTY_LOOT_RULE_CHANGED: u32 = 27;
+/// A chest was opened (seen by everyone near enough to have seen it):
+/// `text` the chest id. Whether anything dropped, and what, comes as a
+/// separate WORLD_ITEM_DROPPED event, same as a kill's loot roll.
+pub const NEXUS_NET_EVENT_CHEST_OPENED: u32 = 28;
 
 pub const NEXUS_NET_GUILD_RANK_MEMBER: u32 = 0;
 pub const NEXUS_NET_GUILD_RANK_OFFICER: u32 = 1;
@@ -470,6 +474,9 @@ impl NexusNetEvent {
                 },
                 ..Self::new(NEXUS_NET_EVENT_GUILD_RANK_CHANGED)
             },
+            ClientEvent::Notice(Notice::ChestOpened { chest_id }) => {
+                Self::new(NEXUS_NET_EVENT_CHEST_OPENED).with_text(chest_id)
+            }
             ClientEvent::Notice(Notice::PartyLootRuleChanged { party, rule }) => Self {
                 cell: [*party as i32, 0, 0],
                 code: match rule {
@@ -1183,6 +1190,28 @@ pub unsafe extern "C" fn nexus_net_encode_change_guild_rank(
         out,
         cap,
     )
+}
+
+/// Encodes an OpenChest request for [`nexus_net_send_request`]: opens the
+/// chest named `chest_id`. The server answers with a plain OK event (even
+/// if nothing dropped), or REFUSED if the chest is unknown, already
+/// opened, or out of reach; any item it awards arrives separately as a
+/// WORLD_ITEM_DROPPED event, and every nearby client also gets a
+/// CHEST_OPENED event. Returns its length, or 0 if `chest_id` is bad or
+/// `out` is too small.
+///
+/// # Safety
+/// `chest_id` must be a NUL-terminated string; `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_open_chest(
+    chest_id: *const c_char,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let Some(chest_id) = str_arg(chest_id) else {
+        return 0;
+    };
+    write_out(&encode(&Request::OpenChest(chest_id.to_owned())), out, cap)
 }
 
 /// Records one frame of the player's input after the game moved their

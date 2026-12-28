@@ -30,8 +30,10 @@
 //! real rolled item — the content catalog itself (which enemy's table
 //! drops which item, at what tier weights) is still empty until
 //! authored, same "content, not engineering" split as the empty enemy/
-//! skill/quest tables. A chest's own loot is a separate, still-unbuilt
-//! feature (no chest entity/interact-request exists yet).
+//! skill/quest tables. A chest can resolve the same way now too
+//! (`nexus_server::chest`, reusing the same `loot` content and roll
+//! functions a kill does) — the content catalog is the shared gap for
+//! both, not an engineering one left over on the chest side.
 //!
 //! **Relics are structurally excluded**, not just a tier that happens
 //! to never get picked: `economy-system.md` §4 is explicit that a Relic

@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 15;
+pub const PROTOCOL_VERSION: u64 = 16;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -281,6 +281,19 @@ pub enum Request {
     /// isn't in a party at all. Announced to the whole party as
     /// [`Notice::PartyLootRuleChanged`].
     SetPartyLootRule { rule: LootRule },
+    /// Opens a placed chest, rolling its loot table the same way a kill
+    /// does (`nexus_server::chest`/`nexus_server::loot`), answered as
+    /// [`Response::Ok`] either way (a roll that drops nothing is still
+    /// a successful open, same as a kill against an empty table).
+    /// Whatever it drops is announced as
+    /// [`Notice::WorldItemDropped`], same notice a kill or `DropItem`
+    /// produces; the chest itself is announced emptied to nearby
+    /// players as [`Notice::ChestOpened`], whether or not anything
+    /// dropped. Refused if `chest_id` doesn't name a known chest, the
+    /// chest was already opened (a chest opens once, ever — no respawn
+    /// timer exists), or the sender is too far from its placed
+    /// position to reach it.
+    OpenChest(String),
 }
 
 /// One sphere edit to a sandbox zone, named by its persistence id
@@ -458,8 +471,8 @@ pub enum Notice {
         instance: NpcInstanceId,
         enemy_id: EnemyId,
     },
-    /// A world-loot drop appeared at `pos` (`DropItem`, or in future a
-    /// chest/kill), sent to everyone near enough to see it.
+    /// A world-loot drop appeared at `pos` (`DropItem`, a kill's loot
+    /// roll, or a chest's), sent to everyone near enough to see it.
     WorldItemDropped {
         drop: ContainerId,
         item_instance_id: ItemInstanceId,
@@ -515,6 +528,13 @@ pub enum Notice {
     PartyLootRuleChanged {
         party: PartyId,
         rule: LootRule,
+    },
+    /// `chest_id` was opened (via `OpenChest`), sent to everyone near
+    /// enough to have seen it, so their client shows it emptied —
+    /// whether or not the open actually dropped anything (a separate
+    /// [`Notice::WorldItemDropped`] carries that, if there was one).
+    ChestOpened {
+        chest_id: String,
     },
 }
 
@@ -887,6 +907,20 @@ mod tests {
         assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
 
         let n = ServerMessage::Notice(Notice::WorldItemRemoved { drop: 42 });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+    }
+
+    #[test]
+    fn chest_requests_and_notices_round_trip() {
+        let m = ClientMessage::Request {
+            id: 14,
+            request: Request::OpenChest("regolith_crate_1".to_string()),
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let n = ServerMessage::Notice(Notice::ChestOpened {
+            chest_id: "regolith_crate_1".to_string(),
+        });
         assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
     }
 
