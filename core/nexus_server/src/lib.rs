@@ -125,9 +125,10 @@ use nexus_inventory::{
     ContainerId, ContainerOwner, ContainerVisibility, DropSource, InventoryError, InventoryStore,
 };
 use nexus_net::{
-    look_hash, CellRef, ClaimOutcome, DamageType as WireDamageType, GuildRank as WireGuildRank,
-    KillOutcome, MoveReport, MoveState, Notice, Outgoing, PlayerId, PlayerSnapshot, Realm, Request,
-    Response, TerrainEdit, MAX_LOOK_BYTES, MOVE_AIRBORNE, ZONE_EDITS_PER_NOTICE,
+    look_hash, CellRef, ClaimGroup as WireClaimGroup, ClaimOutcome, ClaimOwner as WireClaimOwner,
+    DamageType as WireDamageType, GuildRank as WireGuildRank, KillOutcome, MoveReport, MoveState,
+    Notice, Outgoing, PlayerId, PlayerSnapshot, Realm, Request, Response, TerrainEdit,
+    MAX_LOOK_BYTES, MOVE_AIRBORNE, ZONE_EDITS_PER_NOTICE,
 };
 use nexus_physics::{CharacterState, MoveInput, MoveMode};
 use nexus_progression::{ProgressionStore, SkillTreeTable};
@@ -420,6 +421,29 @@ fn zone_chunk_key(zone: usize, chunk: [i32; 3]) -> u64 {
 /// the one-`ClaimStore`-per-realm assumption that makes that safe today.
 fn cell_id_of(cell: &CellRef) -> CellId {
     CellId::new(cell.cell[0], cell.cell[1], cell.cell[2])
+}
+
+/// `nexus_social::GroupRef` as the wire's [`WireClaimOwner`] — same
+/// mirrored-enum reasoning as [`damage_type_of`] below, just in the
+/// other direction (gameplay type to wire type, since a response or
+/// notice is what needs to report an owner).
+fn claim_owner_of(owner: GroupRef) -> WireClaimOwner {
+    match owner {
+        GroupRef::Player(id) => WireClaimOwner::Player(id),
+        GroupRef::Party(id) => WireClaimOwner::Party(id),
+        GroupRef::Guild(id) => WireClaimOwner::Guild(id),
+    }
+}
+
+/// The wire's [`WireClaimGroup`] (from `ClaimCellFor`) as a
+/// `nexus_social::GroupRef` — always `Party` or `Guild`, never
+/// `Player`: staking for yourself is plain `ClaimCell`, which builds
+/// its own `GroupRef::Player` directly rather than through this.
+fn group_ref_of(group: &WireClaimGroup) -> GroupRef {
+    match *group {
+        WireClaimGroup::Party(id) => GroupRef::Party(id),
+        WireClaimGroup::Guild(id) => GroupRef::Guild(id),
+    }
 }
 
 /// The wire's [`WireDamageType`] as `nexus_combat`'s own (re-exported
@@ -781,6 +805,86 @@ impl RealmState {
         (self.clock / CLAIM_EPOCH_SECONDS) as u64
     }
 
+    /// Stakes `cell` for `owner` — an individual player (`ClaimCell`) or
+    /// a party/guild (`ClaimCellFor`, once the caller has confirmed
+    /// `player` is a member). Shard cost is always paid from `player`'s
+    /// own wallet (`nexus_claims::request_claim_cell`'s owner/payer
+    /// split), whoever `owner` names. "Already yours" means this exact
+    /// `owner` already holds it — not just that `player` belongs to the
+    /// group that does — which keeps the semantics the same whether
+    /// `owner` is a player, a party or a guild.
+    fn try_claim_cell(
+        &mut self,
+        player: PlayerId,
+        cell: &CellRef,
+        owner: GroupRef,
+    ) -> (Response, Vec<Outgoing>) {
+        let Some(zone) = self.def.zones.iter().find(|z| z.id == cell.zone) else {
+            let reason = format!("{} has no sandbox zone {}", self.def.realm, cell.zone);
+            return (Response::Refused { reason }, Vec::new());
+        };
+        if !zone.contains(cell.cell) {
+            let reason = format!("{} has no cell {:?}", cell.zone, cell.cell);
+            return (Response::Refused { reason }, Vec::new());
+        }
+        let cell_id = cell_id_of(cell);
+        let now_epoch = self.now_epoch();
+        if let Some(existing) = self.claims.claim(cell_id) {
+            let active =
+                now_epoch <= existing.upkeep_paid_through_epoch + DEFAULT_UPKEEP_GRACE_EPOCHS;
+            if active {
+                return if existing.owner == owner {
+                    (Response::ClaimCell(ClaimOutcome::AlreadyYours), Vec::new())
+                } else {
+                    (
+                        Response::ClaimCell(ClaimOutcome::ClaimedByOther {
+                            owner: claim_owner_of(existing.owner),
+                        }),
+                        Vec::new(),
+                    )
+                };
+            }
+            // Past its grace period: fall through to request_claim_cell,
+            // which records the lapse itself and lets this request
+            // restake it.
+        }
+        match self.claims.request_claim_cell(
+            &mut self.economy,
+            cell_id,
+            owner,
+            player,
+            CLAIM_STAKE_COST_SHARDS,
+            now_epoch,
+        ) {
+            Ok(()) => {
+                let at = self.chunk_of(cell).unwrap_or_default();
+                let notice = Notice::CellClaimed {
+                    cell: cell.clone(),
+                    owner: claim_owner_of(owner),
+                };
+                (
+                    Response::ClaimCell(ClaimOutcome::Granted),
+                    vec![Outgoing {
+                        to: self.audience(at),
+                        notice,
+                    }],
+                )
+            }
+            Err(ClaimError::Economy(EconomyError::InsufficientBalance { have, need })) => (
+                Response::Refused {
+                    reason: format!("claiming costs {need} Shards; you have {have}"),
+                },
+                Vec::new(),
+            ),
+            Err(e) => (
+                Response::Refused {
+                    reason: e.to_string(),
+                },
+                Vec::new(),
+            ),
+        }
+    }
+
     /// Credits `player`'s wallet. The entry point a quest reward, vendor
     /// sellback or other faucet will call once those systems are wired
     /// in here too — nothing else is permitted to credit a wallet
@@ -891,12 +995,7 @@ impl RealmState {
             .claims
             .iter()
             .filter_map(|(cell_id, claim)| {
-                let owner = match claim.owner {
-                    GroupRef::Player(p) => p,
-                    // Not resolvable to one player id yet (see this
-                    // module's doc comment on party/guild claims).
-                    GroupRef::Party(_) | GroupRef::Guild(_) => return None,
-                };
+                let owner = claim_owner_of(claim.owner);
                 let cell = CellRef {
                     zone: zone_id.clone()?,
                     cell: [cell_id.x, cell_id.y, cell_id.z],
@@ -1072,77 +1171,17 @@ impl Realm for RealmState {
             }
             Request::EditTerrain(edit) => self.edit_terrain(player, edit),
             Request::SyncZone(zone) => self.sync_zone(player, zone),
-            Request::ClaimCell(cell) => {
-                let Some(zone) = self.def.zones.iter().find(|z| z.id == cell.zone) else {
-                    let reason = format!("{} has no sandbox zone {}", self.def.realm, cell.zone);
+            Request::ClaimCell(cell) => self.try_claim_cell(player, cell, GroupRef::Player(player)),
+            Request::ClaimCellFor { cell, group } => {
+                let owner = group_ref_of(group);
+                if !self.social.is_member_of(owner, player) {
+                    let reason = match group {
+                        WireClaimGroup::Party(id) => format!("you're not a member of party {id}"),
+                        WireClaimGroup::Guild(id) => format!("you're not a member of guild {id}"),
+                    };
                     return (Response::Refused { reason }, Vec::new());
-                };
-                if !zone.contains(cell.cell) {
-                    let reason = format!("{} has no cell {:?}", cell.zone, cell.cell);
-                    return (Response::Refused { reason }, Vec::new());
                 }
-                let cell_id = cell_id_of(cell);
-                let now_epoch = self.now_epoch();
-                if let Some(existing) = self.claims.claim(cell_id) {
-                    let active = now_epoch
-                        <= existing.upkeep_paid_through_epoch + DEFAULT_UPKEEP_GRACE_EPOCHS;
-                    if active {
-                        return match existing.owner {
-                            GroupRef::Player(owner) if owner == player => {
-                                (Response::ClaimCell(ClaimOutcome::AlreadyYours), Vec::new())
-                            }
-                            GroupRef::Player(owner) => (
-                                Response::ClaimCell(ClaimOutcome::ClaimedByOther { owner }),
-                                Vec::new(),
-                            ),
-                            // Party/guild claims aren't wired yet (see this
-                            // module's doc comment) — report it taken
-                            // rather than resolve a real owner id.
-                            GroupRef::Party(_) | GroupRef::Guild(_) => (
-                                Response::ClaimCell(ClaimOutcome::ClaimedByOther { owner: 0 }),
-                                Vec::new(),
-                            ),
-                        };
-                    }
-                    // Past its grace period: fall through to
-                    // request_claim_cell, which records the lapse itself
-                    // and lets this request restake it.
-                }
-                match self.claims.request_claim_cell(
-                    &mut self.economy,
-                    cell_id,
-                    GroupRef::Player(player),
-                    player,
-                    CLAIM_STAKE_COST_SHARDS,
-                    now_epoch,
-                ) {
-                    Ok(()) => {
-                        let at = self.chunk_of(cell).unwrap_or_default();
-                        let notice = Notice::CellClaimed {
-                            cell: cell.clone(),
-                            owner: player,
-                        };
-                        (
-                            Response::ClaimCell(ClaimOutcome::Granted),
-                            vec![Outgoing {
-                                to: self.audience(at),
-                                notice,
-                            }],
-                        )
-                    }
-                    Err(ClaimError::Economy(EconomyError::InsufficientBalance { have, need })) => (
-                        Response::Refused {
-                            reason: format!("claiming costs {need} Shards; you have {have}"),
-                        },
-                        Vec::new(),
-                    ),
-                    Err(e) => (
-                        Response::Refused {
-                            reason: e.to_string(),
-                        },
-                        Vec::new(),
-                    ),
-                }
+                self.try_claim_cell(player, cell, owner)
             }
             Request::PayClaimUpkeep(cell) => {
                 let Some(_zone) = self.def.zones.iter().find(|z| z.id == cell.zone) else {
@@ -1932,7 +1971,9 @@ mod tests {
         );
         assert_eq!(
             claim(&mut r, 2, cell(2)).0,
-            Response::ClaimCell(ClaimOutcome::ClaimedByOther { owner: 1 })
+            Response::ClaimCell(ClaimOutcome::ClaimedByOther {
+                owner: WireClaimOwner::Player(1)
+            })
         );
         assert_eq!(
             claim(&mut r, 2, cell(3)).0,
@@ -2475,6 +2516,148 @@ mod tests {
         r.player_left(2);
         let (_, out) = claim(&mut r, 1, cell(2));
         assert_eq!(out[0].to, vec![1]);
+    }
+
+    #[test]
+    fn claiming_for_a_party_requires_membership_and_is_shared_not_personal() {
+        let mut r = realm();
+        fund(&mut r, 1, 2);
+        let (resp, _) = r.handle(1, &Request::CreateParty);
+        let Response::PartyCreated { party } = resp else {
+            panic!("expected PartyCreated, got {resp:?}");
+        };
+        r.handle(1, &Request::InviteToParty { target: 2 });
+
+        // A non-member can't stake on the party's behalf.
+        assert_eq!(
+            r.handle(
+                3,
+                &Request::ClaimCellFor {
+                    cell: cell(0),
+                    group: WireClaimGroup::Party(party)
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: format!("you're not a member of party {party}")
+            }
+        );
+
+        // A member can, and the cell is reported owned by the party, not them.
+        let (resp, out) = r.handle(
+            1,
+            &Request::ClaimCellFor {
+                cell: cell(0),
+                group: WireClaimGroup::Party(party),
+            },
+        );
+        assert_eq!(resp, Response::ClaimCell(ClaimOutcome::Granted));
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].notice,
+            Notice::CellClaimed {
+                cell: cell(0),
+                owner: WireClaimOwner::Party(party)
+            }
+        );
+
+        // A fellow member sees "AlreadyYours" when restaking for the same
+        // party (an exact-owner match, not mere membership)...
+        assert_eq!(
+            r.handle(
+                2,
+                &Request::ClaimCellFor {
+                    cell: cell(0),
+                    group: WireClaimGroup::Party(party)
+                }
+            )
+            .0,
+            Response::ClaimCell(ClaimOutcome::AlreadyYours)
+        );
+        // ...but staking the same cell for themselves individually still
+        // reports it as somebody (the party) else's.
+        assert_eq!(
+            r.handle(2, &Request::ClaimCell(cell(0))).0,
+            Response::ClaimCell(ClaimOutcome::ClaimedByOther {
+                owner: WireClaimOwner::Party(party)
+            })
+        );
+
+        // The cost came out of the acting member's own wallet, not a
+        // shared party purse (`nexus_claims`'s owner/payer split).
+        assert_eq!(
+            r.handle(1, &Request::GetBalance).0,
+            Response::Balance(CLAIM_STAKE_COST_SHARDS)
+        );
+    }
+
+    #[test]
+    fn claiming_for_a_guild_requires_membership() {
+        let mut r = realm();
+        fund(&mut r, 1, 1);
+        r.credit_shards(1, GUILD_CHARTER_COST_SHARDS, Reason::QuestReward)
+            .unwrap();
+        let (resp, _) = r.handle(
+            1,
+            &Request::CreateGuild {
+                name: "Orion".into(),
+            },
+        );
+        let Response::GuildCreated { guild } = resp else {
+            panic!("expected GuildCreated, got {resp:?}");
+        };
+
+        assert_eq!(
+            r.handle(
+                2,
+                &Request::ClaimCellFor {
+                    cell: cell(2),
+                    group: WireClaimGroup::Guild(guild)
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: format!("you're not a member of guild {guild}")
+            }
+        );
+
+        let (resp, _) = r.handle(
+            1,
+            &Request::ClaimCellFor {
+                cell: cell(2),
+                group: WireClaimGroup::Guild(guild),
+            },
+        );
+        assert_eq!(resp, Response::ClaimCell(ClaimOutcome::Granted));
+    }
+
+    #[test]
+    fn a_group_owned_claim_is_revealed_on_approach_with_its_group_owner() {
+        let mut r = realm();
+        fund(&mut r, 1, 1);
+        put(&mut r, 1, NEAR);
+        let (resp, _) = r.handle(1, &Request::CreateParty);
+        let Response::PartyCreated { party } = resp else {
+            panic!("expected PartyCreated, got {resp:?}");
+        };
+        r.handle(
+            1,
+            &Request::ClaimCellFor {
+                cell: cell(0),
+                group: WireClaimGroup::Party(party),
+            },
+        );
+
+        assert!(put(&mut r, 2, FAR).is_empty());
+        let arrived = put(&mut r, 2, NEAR);
+        assert_eq!(arrived.len(), 1);
+        assert_eq!(
+            arrived[0].notice,
+            Notice::CellClaimed {
+                cell: cell(0),
+                owner: WireClaimOwner::Party(party)
+            }
+        );
     }
 
     #[test]

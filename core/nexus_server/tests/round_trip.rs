@@ -181,7 +181,7 @@ fn listen(client: &mut NetClient, ms: u64) -> Vec<ClientEvent> {
 fn claimed(x: i32, owner: PlayerId) -> ClientEvent {
     ClientEvent::Notice(Notice::CellClaimed {
         cell: cell(x),
-        owner,
+        owner: ClaimOwner::Player(owner),
     })
 }
 
@@ -190,6 +190,21 @@ fn claim(client: &mut NetClient, x: i32) -> Response {
     match wait_for(
         client,
         "a claim response",
+        |e| matches!(e, ClientEvent::Response { id: i, .. } if *i == id),
+    ) {
+        ClientEvent::Response { response, .. } => response,
+        _ => unreachable!(),
+    }
+}
+
+/// Sends any request and returns its response, ignoring any notices
+/// that arrive alongside it (see `request_then`, below, for when a
+/// notice matters too).
+fn request(client: &mut NetClient, req: Request) -> Response {
+    let id = client.send(req).expect("connected");
+    match wait_for(
+        client,
+        "a response",
         |e| matches!(e, ClientEvent::Response { id: i, .. } if *i == id),
     ) {
         ClientEvent::Response { response, .. } => response,
@@ -231,7 +246,9 @@ fn claims_round_trip_between_two_nearby_players() {
     wait_for(&mut bob, "the claim notice", |e| *e == claimed(3, 1001));
     assert_eq!(
         claim(&mut bob, 3),
-        Response::ClaimCell(ClaimOutcome::ClaimedByOther { owner: 1001 })
+        Response::ClaimCell(ClaimOutcome::ClaimedByOther {
+            owner: ClaimOwner::Player(1001)
+        })
     );
     assert_eq!(
         claim(&mut alice, 3),
@@ -296,6 +313,59 @@ fn far_away_players_hear_nothing_until_they_come_near() {
     assert!(
         heard.contains(&claimed(0, 1001)) && heard.contains(&claimed(1, 1001)),
         "near, carol heard {heard:?}"
+    );
+}
+
+#[test]
+fn claim_cell_for_a_party_round_trips_with_its_group_owner_and_refuses_non_members() {
+    let server = TestServer::start_funded(&[(1001, nexus_server::CLAIM_STAKE_COST_SHARDS)]);
+    let mut alice = connect(server.addr, 1001, &DEV_KEY);
+    let mut bob = connect(server.addr, 1002, &DEV_KEY);
+    welcomed(&mut alice);
+    welcomed(&mut bob);
+    stand_at(&mut alice, NEAR);
+    stand_at(&mut bob, NEAR);
+
+    let Response::PartyCreated { party } = request(&mut alice, Request::CreateParty) else {
+        panic!("expected PartyCreated");
+    };
+
+    let claim_for_party = Request::ClaimCellFor {
+        cell: cell(2),
+        group: ClaimGroup::Party(party),
+    };
+    assert_eq!(
+        request(&mut alice, claim_for_party.clone()),
+        Response::ClaimCell(ClaimOutcome::Granted)
+    );
+    wait_for(&mut bob, "the party's claim notice", |e| {
+        *e == ClientEvent::Notice(Notice::CellClaimed {
+            cell: cell(2),
+            owner: ClaimOwner::Party(party),
+        })
+    });
+
+    // Bob isn't in the party, so he can't stake for it.
+    assert_eq!(
+        request(
+            &mut bob,
+            Request::ClaimCellFor {
+                cell: cell(3),
+                group: ClaimGroup::Party(party),
+            }
+        ),
+        Response::Refused {
+            reason: format!("you're not a member of party {party}")
+        }
+    );
+
+    // Staking cell 4 for himself individually reports the party as its
+    // owner, not AlreadyYours — he isn't the party.
+    assert_eq!(
+        request(&mut bob, Request::ClaimCell(cell(2))),
+        Response::ClaimCell(ClaimOutcome::ClaimedByOther {
+            owner: ClaimOwner::Party(party)
+        })
     );
 }
 
