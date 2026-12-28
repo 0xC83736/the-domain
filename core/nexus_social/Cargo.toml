@@ -29,3 +29,10 @@ sha2.workspace        = true
 thiserror.workspace   = true
 nexus_economy  = { path = "../nexus_economy" }
 nexus_quests   = { path = "../nexus_quests" }
+
+# No skill-point/XP payout happens in this crate's own chokepoints;
+# nexus_progression is needed only to build a ProgressionStore in tests
+# that exercise request_turn_in to verify quest-sharing's objective
+# counts (same reasoning as nexus_combat's nexus_economy dev-dependency).
+[dev-dependencies]
+nexus_progression = { path = "../nexus_progression" }

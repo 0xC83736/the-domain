@@ -1513,6 +1513,30 @@ impl Realm for RealmState {
                         } else {
                             Vec::new()
                         };
+                        // Fan the killer's own quest progress out to their
+                        // party (if any) — `receipt.kill.quest_progress`
+                        // already names exactly which (quest,
+                        // objective_index) pairs this kill touched for
+                        // `player`, so nothing here re-walks the quest
+                        // table. `share_objective_progress` itself checks
+                        // `party_shareable` and skips `player` (the
+                        // reporter) to avoid double-counting their own
+                        // kill, which `report_kill_progress` already
+                        // applied inside `resolve_damage_event` above.
+                        if let Some(k) = &receipt.kill {
+                            if let Some(&party) = self.player_parties.get(&player) {
+                                for &(quest, objective_index) in &k.quest_progress {
+                                    let _ = self.social.share_objective_progress(
+                                        &mut self.quests,
+                                        party,
+                                        player,
+                                        quest,
+                                        objective_index,
+                                        1,
+                                    );
+                                }
+                            }
+                        }
                         let kill = receipt.kill.map(|k| {
                             let loot_owner = self.loot_owner_for(player);
                             KillOutcome {
@@ -2650,6 +2674,169 @@ mod tests {
             panic!("expected a lethal HitResolved, got {resp:?}");
         };
         assert_eq!(outcome.loot_owner, WireClaimOwner::Player(1));
+    }
+
+    /// A `party_shareable` quest whose single objective needs two "wolf"
+    /// kills — enough for a party-shared fan-out test to tell "the
+    /// reporter got shared to again" apart from "the other member got
+    /// shared to once", which a 1-kill-target quest can't distinguish.
+    fn shareable_wolf_quest() -> QuestTable {
+        use nexus_quests::{ObjectiveDef, QuestDef, QuestGiverRef, RepeatRule, RewardBundle};
+        QuestTable::build(vec![QuestDef {
+            quest_id: 1,
+            giver: QuestGiverRef::Board("concourse_board".to_string()),
+            realm_scope: None,
+            prerequisites: vec![],
+            min_level: None,
+            objectives: vec![ObjectiveDef::KillCount {
+                target: "wolf".to_string(),
+                count: 2,
+            }],
+            rewards: RewardBundle {
+                xp: 10,
+                shards: None,
+                items: vec![],
+                bonus_skill_points: 0,
+                sets_flags: vec![],
+            },
+            repeatable: RepeatRule::Once,
+            party_shareable: true,
+        }])
+        .unwrap()
+    }
+
+    /// Same as [`one_enemy`], but tagged so a kill actually feeds
+    /// [`shareable_wolf_quest`]'s objective.
+    fn one_wolf_tagged_enemy() -> EnemyTable {
+        EnemyTable::build(vec![nexus_combat::EnemyDef {
+            enemy_id: 1,
+            archetype: nexus_combat::EnemyArchetype::Grunt,
+            tier: 1,
+            max_health: 50.0,
+            armor: unarmored(),
+            behavior: nexus_combat::BehaviorTier::Aggro,
+            aggro_range_cm: 1_000.0,
+            flees_below_health: None,
+            loot_table_id: "wolf_common".to_string(),
+            xp_award: 25,
+            quest_kill_tags: vec!["wolf".to_string()],
+        }])
+        .expect("one enemy, no duplicates")
+    }
+
+    #[test]
+    fn a_shareable_quest_kill_fans_progress_out_to_the_rest_of_the_party_without_double_counting_the_killer(
+    ) {
+        let mut r = realm()
+            .with_quests(
+                shareable_wolf_quest(),
+                LevelTable::new(1).with_threshold(1_000),
+            )
+            .with_enemies(one_wolf_tagged_enemy());
+        put(&mut r, 1, NEAR);
+        put(&mut r, 2, NEAR);
+        r.handle(1, &Request::CreateParty);
+        r.handle(1, &Request::InviteToParty { target: 2 });
+        assert_eq!(r.handle(1, &Request::AcceptQuest(1)).0, Response::Ok);
+        assert_eq!(r.handle(2, &Request::AcceptQuest(1)).0, Response::Ok);
+
+        // Player 1 lands the first kill; player 2 never attacks at all.
+        let target = r
+            .spawn_npc(1, ChunkCoord::from_world(NEAR), NEAR)
+            .expect("enemy 1 exists");
+        let (resp, _) = r.handle(
+            1,
+            &Request::ResolveHit {
+                target,
+                damage: 999.0,
+                range_cm: 500.0,
+                damage_type: WireDamageType::Slash,
+            },
+        );
+        assert!(matches!(resp, Response::HitResolved { kill: Some(_), .. }));
+
+        // After just one kill (1/2 for everyone in the party), neither
+        // player can turn in yet. If the killer had been shared to as
+        // well as reported to directly, they'd already be at 2/2 here —
+        // this is the double-counting check.
+        assert!(matches!(
+            r.handle(1, &Request::TurnInQuest(1)).0,
+            Response::Refused { .. }
+        ));
+        // Player 2 never swung a weapon, but the kill's shared progress
+        // should still have reached them — also 1/2, also not yet
+        // enough to turn in.
+        assert!(matches!(
+            r.handle(2, &Request::TurnInQuest(1)).0,
+            Response::Refused { .. }
+        ));
+
+        // A second kill by player 1 brings both to 2/2.
+        let target = r
+            .spawn_npc(1, ChunkCoord::from_world(NEAR), NEAR)
+            .expect("enemy 1 exists");
+        let (resp, _) = r.handle(
+            1,
+            &Request::ResolveHit {
+                target,
+                damage: 999.0,
+                range_cm: 500.0,
+                damage_type: WireDamageType::Slash,
+            },
+        );
+        assert!(matches!(resp, Response::HitResolved { kill: Some(_), .. }));
+
+        assert!(matches!(
+            r.handle(1, &Request::TurnInQuest(1)).0,
+            Response::QuestTurnedIn { .. }
+        ));
+        // Player 2's own turn-in now succeeds too, from shared progress
+        // alone — they never landed a single hit.
+        assert!(matches!(
+            r.handle(2, &Request::TurnInQuest(1)).0,
+            Response::QuestTurnedIn { .. }
+        ));
+    }
+
+    #[test]
+    fn a_non_shareable_quest_kill_does_not_advance_other_party_members() {
+        let mut r = realm()
+            .with_quests(one_quest(), LevelTable::new(1).with_threshold(1_000))
+            .with_enemies(one_wolf_tagged_enemy());
+        put(&mut r, 1, NEAR);
+        put(&mut r, 2, NEAR);
+        r.handle(1, &Request::CreateParty);
+        r.handle(1, &Request::InviteToParty { target: 2 });
+        assert_eq!(r.handle(1, &Request::AcceptQuest(1)).0, Response::Ok);
+        assert_eq!(r.handle(2, &Request::AcceptQuest(1)).0, Response::Ok);
+
+        // one_quest()'s objective needs only 1 "wolf" kill, but isn't
+        // party_shareable — player 1's kill should settle only their own
+        // progress.
+        let target = r
+            .spawn_npc(1, ChunkCoord::from_world(NEAR), NEAR)
+            .expect("enemy 1 exists");
+        let (resp, _) = r.handle(
+            1,
+            &Request::ResolveHit {
+                target,
+                damage: 999.0,
+                range_cm: 500.0,
+                damage_type: WireDamageType::Slash,
+            },
+        );
+        assert!(matches!(resp, Response::HitResolved { kill: Some(_), .. }));
+
+        assert!(matches!(
+            r.handle(1, &Request::TurnInQuest(1)).0,
+            Response::QuestTurnedIn { .. }
+        ));
+        // Player 2 never attacked and the quest doesn't share — still
+        // not active enough to turn in.
+        assert!(matches!(
+            r.handle(2, &Request::TurnInQuest(1)).0,
+            Response::Refused { .. }
+        ));
     }
 
     #[test]
