@@ -196,6 +196,34 @@ impl SocialStore {
         }
     }
 
+    /// Chokepoint: changes a party's loot-attribution rule (§2/§5) —
+    /// without this, every party is permanently stuck on the
+    /// `FreeForAll` default `request_create_party` seeds it with, and
+    /// [`Self::loot_attribution_target`]'s `RoundRobin`/`LeaderDecides`
+    /// arms are unreachable from any real party. Leader-only, same
+    /// gating every other party-governance decision in this crate
+    /// uses (`SocialError::NotLeader`).
+    pub fn request_set_loot_rule(
+        &mut self,
+        party_id: PartyId,
+        requester: PlayerId,
+        rule: LootRule,
+    ) -> Result<(), SocialError> {
+        let party = self
+            .parties
+            .get_mut(&party_id)
+            .ok_or(SocialError::NoSuchParty(party_id))?;
+        if party.leader_id != requester {
+            return Err(SocialError::NotLeader);
+        }
+        party.loot_rule = rule;
+        self.chain.append(SocialEventKind::LootRuleChanged {
+            party: party_id,
+            rule,
+        });
+        Ok(())
+    }
+
     // ---------------------------------------------------------------
     // Guild chokepoints (§3)
     // ---------------------------------------------------------------
@@ -450,6 +478,62 @@ mod tests {
         store.request_invite_to_party(id, 3).unwrap();
         store.request_leave_party(id, 1).unwrap();
         assert_eq!(store.party(id).unwrap().leader_id, 2);
+    }
+
+    #[test]
+    fn the_leader_can_change_the_partys_loot_rule() {
+        let mut store = SocialStore::new();
+        let id = store.request_create_party(1).unwrap();
+        store.request_invite_to_party(id, 2).unwrap();
+        assert_eq!(store.party(id).unwrap().loot_rule, LootRule::FreeForAll);
+        store
+            .request_set_loot_rule(id, 1, LootRule::RoundRobin)
+            .unwrap();
+        assert_eq!(store.party(id).unwrap().loot_rule, LootRule::RoundRobin);
+    }
+
+    #[test]
+    fn a_non_leader_cannot_change_the_loot_rule() {
+        let mut store = SocialStore::new();
+        let id = store.request_create_party(1).unwrap();
+        store.request_invite_to_party(id, 2).unwrap();
+        assert_eq!(
+            store.request_set_loot_rule(id, 2, LootRule::LeaderDecides),
+            Err(SocialError::NotLeader)
+        );
+    }
+
+    #[test]
+    fn setting_the_loot_rule_on_a_nonexistent_party_is_refused() {
+        let mut store = SocialStore::new();
+        assert_eq!(
+            store.request_set_loot_rule(99, 1, LootRule::RoundRobin),
+            Err(SocialError::NoSuchParty(99))
+        );
+    }
+
+    #[test]
+    fn loot_attribution_follows_the_partys_chosen_rule() {
+        let mut store = SocialStore::new();
+        let id = store.request_create_party(1).unwrap();
+        store.request_invite_to_party(id, 2).unwrap();
+        store.request_invite_to_party(id, 3).unwrap();
+
+        // FreeForAll (the default): the killer keeps it.
+        assert_eq!(store.loot_attribution_target(2, 0), GroupRef::Player(2));
+
+        store
+            .request_set_loot_rule(id, 1, LootRule::LeaderDecides)
+            .unwrap();
+        assert_eq!(store.loot_attribution_target(2, 0), GroupRef::Player(1));
+
+        store
+            .request_set_loot_rule(id, 1, LootRule::RoundRobin)
+            .unwrap();
+        assert_eq!(store.loot_attribution_target(2, 0), GroupRef::Player(1));
+        assert_eq!(store.loot_attribution_target(2, 1), GroupRef::Player(2));
+        assert_eq!(store.loot_attribution_target(2, 2), GroupRef::Player(3));
+        assert_eq!(store.loot_attribution_target(2, 3), GroupRef::Player(1));
     }
 
     #[test]

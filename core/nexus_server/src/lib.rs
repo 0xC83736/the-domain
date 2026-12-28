@@ -126,14 +126,14 @@ use nexus_inventory::{
 };
 use nexus_net::{
     look_hash, CellRef, ClaimGroup as WireClaimGroup, ClaimOutcome, ClaimOwner as WireClaimOwner,
-    DamageType as WireDamageType, GuildRank as WireGuildRank, KillOutcome, MoveReport, MoveState,
-    Notice, Outgoing, PlayerId, PlayerSnapshot, Realm, Request, Response, TerrainEdit,
-    MAX_LOOK_BYTES, MOVE_AIRBORNE, ZONE_EDITS_PER_NOTICE,
+    DamageType as WireDamageType, GuildRank as WireGuildRank, KillOutcome,
+    LootRule as WireLootRule, MoveReport, MoveState, Notice, Outgoing, PlayerId, PlayerSnapshot,
+    Realm, Request, Response, TerrainEdit, MAX_LOOK_BYTES, MOVE_AIRBORNE, ZONE_EDITS_PER_NOTICE,
 };
 use nexus_physics::{CharacterState, MoveInput, MoveMode};
 use nexus_progression::{ProgressionStore, SkillTreeTable};
 use nexus_quests::{LevelTable, QuestEventKind, QuestStore, QuestTable};
-use nexus_social::{GroupRef, GuildRank, PartyId, SocialStore};
+use nexus_social::{GroupRef, GuildRank, LootRule, PartyId, SocialStore};
 use nexus_world::{ChunkCoord, ChunkRange};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -352,6 +352,14 @@ pub struct RealmState {
     /// the same reason [`RealmState::world_item_positions`] exists
     /// beside `nexus_inventory`.
     player_parties: HashMap<PlayerId, PartyId>,
+    /// Per-party counter for `nexus_social::loot_attribution_target`'s
+    /// caller-owned `round_robin_index` (its own doc comment: that
+    /// crate decides *who* a `RoundRobin` rotation points at, never
+    /// *which call this is* — this is where that state actually
+    /// lives). Only touched for a party that has had at least one
+    /// kill attributed; absent means "never consulted," same as
+    /// starting at 0.
+    loot_round_robin: HashMap<PartyId, usize>,
     /// Players who have reported a move.
     players: HashMap<PlayerId, Player>,
     radius: u32,
@@ -446,6 +454,27 @@ fn group_ref_of(group: &WireClaimGroup) -> GroupRef {
     }
 }
 
+/// The wire's [`WireLootRule`] (from `SetPartyLootRule`) as
+/// `nexus_social`'s own `LootRule`.
+fn loot_rule_of(rule: WireLootRule) -> LootRule {
+    match rule {
+        WireLootRule::FreeForAll => LootRule::FreeForAll,
+        WireLootRule::RoundRobin => LootRule::RoundRobin,
+        WireLootRule::LeaderDecides => LootRule::LeaderDecides,
+    }
+}
+
+/// `nexus_social`'s own `LootRule` as the wire's [`WireLootRule`] (for
+/// `Notice::PartyLootRuleChanged`) — the other direction of
+/// [`loot_rule_of`].
+fn wire_loot_rule_of(rule: LootRule) -> WireLootRule {
+    match rule {
+        LootRule::FreeForAll => WireLootRule::FreeForAll,
+        LootRule::RoundRobin => WireLootRule::RoundRobin,
+        LootRule::LeaderDecides => WireLootRule::LeaderDecides,
+    }
+}
+
 /// The wire's [`WireDamageType`] as `nexus_combat`'s own (re-exported
 /// from `nexus_equipment`) — kept as two separate enums rather than one
 /// shared type so the wire layer never depends on a gameplay crate (see
@@ -502,6 +531,7 @@ impl RealmState {
             world_item_positions: HashMap::new(),
             social: SocialStore::new(),
             player_parties: HashMap::new(),
+            loot_round_robin: HashMap::new(),
             players: HashMap::new(),
             radius: DEFAULT_INTEREST_RADIUS,
             clock: 0.0,
@@ -696,6 +726,25 @@ impl RealmState {
                 ContainerVisibility::Private,
             )
         })
+    }
+
+    /// Who a kill's loot should go to (`nexus_social::loot_attribution_target`),
+    /// advancing `killer`'s party's round-robin counter if it has one and
+    /// the attribution actually needs it. A player with no current party
+    /// always keeps their own kill (that crate's own `None` branch), so
+    /// the counter is never touched for them.
+    fn loot_owner_for(&mut self, killer: PlayerId) -> GroupRef {
+        let round_robin_index = match self.player_parties.get(&killer) {
+            Some(&party) => {
+                let counter = self.loot_round_robin.entry(party).or_insert(0);
+                let index = *counter;
+                *counter = counter.wrapping_add(1);
+                index
+            }
+            None => 0,
+        };
+        self.social
+            .loot_attribution_target(killer, round_robin_index)
     }
 
     /// Puts an item on the ground at `pos`, publicly lootable
@@ -1464,11 +1513,15 @@ impl Realm for RealmState {
                         } else {
                             Vec::new()
                         };
-                        let kill = receipt.kill.map(|k| KillOutcome {
-                            enemy_id: k.enemy_id,
-                            xp_awarded: k.xp_awarded,
-                            levels_gained: k.levels_gained,
-                            loot_table_id: k.loot_table_id,
+                        let kill = receipt.kill.map(|k| {
+                            let loot_owner = self.loot_owner_for(player);
+                            KillOutcome {
+                                enemy_id: k.enemy_id,
+                                xp_awarded: k.xp_awarded,
+                                levels_gained: k.levels_gained,
+                                loot_table_id: k.loot_table_id,
+                                loot_owner: claim_owner_of(loot_owner),
+                            }
                         });
                         (
                             Response::HitResolved {
@@ -1806,6 +1859,42 @@ impl Realm for RealmState {
                                     guild: *guild,
                                     player: *target,
                                     rank: wire_rank,
+                                },
+                            }],
+                        )
+                    }
+                    Err(e) => (
+                        Response::Refused {
+                            reason: e.to_string(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            }
+            Request::SetPartyLootRule { rule } => {
+                let Some(&party) = self.player_parties.get(&player) else {
+                    return (
+                        Response::Refused {
+                            reason: "you're not in a party".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let rule = loot_rule_of(*rule);
+                match self.social.request_set_loot_rule(party, player, rule) {
+                    Ok(()) => {
+                        let to = self
+                            .social
+                            .party(party)
+                            .map(|p| p.members.clone())
+                            .unwrap_or_default();
+                        (
+                            Response::Ok,
+                            vec![Outgoing {
+                                to,
+                                notice: Notice::PartyLootRuleChanged {
+                                    party,
+                                    rule: wire_loot_rule_of(rule),
                                 },
                             }],
                         )
@@ -2358,6 +2447,7 @@ mod tests {
                     xp_awarded: 25,
                     levels_gained: 0,
                     loot_table_id: "wolf_common".to_string(),
+                    loot_owner: WireClaimOwner::Player(1),
                 }),
             }
         );
@@ -2387,6 +2477,179 @@ mod tests {
                 reason: CombatError::NpcNotFound(target).to_string()
             }
         );
+    }
+
+    #[test]
+    fn a_free_for_all_party_still_lets_each_killer_keep_their_own_loot() {
+        let mut r = realm().with_enemies(one_enemy());
+        put(&mut r, 1, NEAR);
+        put(&mut r, 2, NEAR);
+        let Response::PartyCreated { .. } = r.handle(1, &Request::CreateParty).0 else {
+            panic!("expected PartyCreated");
+        };
+        r.handle(1, &Request::InviteToParty { target: 2 });
+
+        for killer in [1u64, 2] {
+            let target = r
+                .spawn_npc(1, ChunkCoord::from_world(NEAR), NEAR)
+                .expect("enemy 1 exists");
+            let (resp, _) = r.handle(
+                killer,
+                &Request::ResolveHit {
+                    target,
+                    damage: 999.0,
+                    range_cm: 500.0,
+                    damage_type: WireDamageType::Slash,
+                },
+            );
+            let Response::HitResolved {
+                kill: Some(outcome),
+                ..
+            } = resp
+            else {
+                panic!("expected a lethal HitResolved, got {resp:?}");
+            };
+            assert_eq!(outcome.loot_owner, WireClaimOwner::Player(killer));
+        }
+    }
+
+    #[test]
+    fn only_the_leader_can_change_the_partys_loot_rule() {
+        let mut r = realm();
+        r.handle(1, &Request::CreateParty);
+        r.handle(1, &Request::InviteToParty { target: 2 });
+
+        assert_eq!(
+            r.handle(
+                2,
+                &Request::SetPartyLootRule {
+                    rule: WireLootRule::LeaderDecides
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: "only the party leader can do this".into()
+            }
+        );
+
+        // Not in a party at all.
+        assert_eq!(
+            r.handle(
+                3,
+                &Request::SetPartyLootRule {
+                    rule: WireLootRule::RoundRobin
+                }
+            )
+            .0,
+            Response::Refused {
+                reason: "you're not in a party".into()
+            }
+        );
+
+        let (resp, out) = r.handle(
+            1,
+            &Request::SetPartyLootRule {
+                rule: WireLootRule::RoundRobin,
+            },
+        );
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to, vec![1, 2]);
+        assert_eq!(
+            out[0].notice,
+            Notice::PartyLootRuleChanged {
+                party: 1,
+                rule: WireLootRule::RoundRobin,
+            }
+        );
+    }
+
+    #[test]
+    fn round_robin_attribution_rotates_through_the_party_regardless_of_who_lands_the_kill() {
+        let mut r = realm().with_enemies(one_enemy());
+        put(&mut r, 1, NEAR);
+        put(&mut r, 2, NEAR);
+        put(&mut r, 3, NEAR);
+        r.handle(1, &Request::CreateParty);
+        r.handle(1, &Request::InviteToParty { target: 2 });
+        r.handle(1, &Request::InviteToParty { target: 3 });
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::SetPartyLootRule {
+                    rule: WireLootRule::RoundRobin
+                }
+            )
+            .0,
+            Response::Ok
+        );
+
+        // Four kills, all landed by the same player: round-robin still
+        // rotates through the party's own member order [1, 2, 3, 1, ...],
+        // since the rule cares who the party is, not who swung.
+        let expect = [1u64, 2, 3, 1];
+        for want in expect {
+            let target = r
+                .spawn_npc(1, ChunkCoord::from_world(NEAR), NEAR)
+                .expect("enemy 1 exists");
+            let (resp, _) = r.handle(
+                1,
+                &Request::ResolveHit {
+                    target,
+                    damage: 999.0,
+                    range_cm: 500.0,
+                    damage_type: WireDamageType::Slash,
+                },
+            );
+            let Response::HitResolved {
+                kill: Some(outcome),
+                ..
+            } = resp
+            else {
+                panic!("expected a lethal HitResolved, got {resp:?}");
+            };
+            assert_eq!(outcome.loot_owner, WireClaimOwner::Player(want));
+        }
+    }
+
+    #[test]
+    fn leader_decides_always_attributes_loot_to_the_leader() {
+        let mut r = realm().with_enemies(one_enemy());
+        put(&mut r, 1, NEAR);
+        put(&mut r, 2, NEAR);
+        r.handle(1, &Request::CreateParty);
+        r.handle(1, &Request::InviteToParty { target: 2 });
+        assert_eq!(
+            r.handle(
+                1,
+                &Request::SetPartyLootRule {
+                    rule: WireLootRule::LeaderDecides
+                }
+            )
+            .0,
+            Response::Ok
+        );
+
+        let target = r
+            .spawn_npc(1, ChunkCoord::from_world(NEAR), NEAR)
+            .expect("enemy 1 exists");
+        let (resp, _) = r.handle(
+            2,
+            &Request::ResolveHit {
+                target,
+                damage: 999.0,
+                range_cm: 500.0,
+                damage_type: WireDamageType::Slash,
+            },
+        );
+        let Response::HitResolved {
+            kill: Some(outcome),
+            ..
+        } = resp
+        else {
+            panic!("expected a lethal HitResolved, got {resp:?}");
+        };
+        assert_eq!(outcome.loot_owner, WireClaimOwner::Player(1));
     }
 
     #[test]

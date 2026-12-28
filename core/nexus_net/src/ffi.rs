@@ -103,10 +103,18 @@ pub const NEXUS_NET_EVENT_GUILD_MEMBER_LEFT: u32 = 25;
 /// guild id, not a player id; `cell[0]` the player whose rank changed;
 /// `code` their new rank, a NEXUS_NET_GUILD_RANK_* value.
 pub const NEXUS_NET_EVENT_GUILD_RANK_CHANGED: u32 = 26;
+/// A party's loot-attribution rule changed (seen by every member):
+/// `cell[0]` the party id; `code` the new rule, a
+/// NEXUS_NET_LOOT_RULE_* value.
+pub const NEXUS_NET_EVENT_PARTY_LOOT_RULE_CHANGED: u32 = 27;
 
 pub const NEXUS_NET_GUILD_RANK_MEMBER: u32 = 0;
 pub const NEXUS_NET_GUILD_RANK_OFFICER: u32 = 1;
 pub const NEXUS_NET_GUILD_RANK_LEADER: u32 = 2;
+
+pub const NEXUS_NET_LOOT_RULE_FREE_FOR_ALL: u32 = 0;
+pub const NEXUS_NET_LOOT_RULE_ROUND_ROBIN: u32 = 1;
+pub const NEXUS_NET_LOOT_RULE_LEADER_DECIDES: u32 = 2;
 
 pub const NEXUS_NET_CLAIM_GRANTED: u32 = 0;
 pub const NEXUS_NET_CLAIM_ALREADY_YOURS: u32 = 1;
@@ -461,6 +469,15 @@ impl NexusNetEvent {
                     GuildRank::Leader => NEXUS_NET_GUILD_RANK_LEADER,
                 },
                 ..Self::new(NEXUS_NET_EVENT_GUILD_RANK_CHANGED)
+            },
+            ClientEvent::Notice(Notice::PartyLootRuleChanged { party, rule }) => Self {
+                cell: [*party as i32, 0, 0],
+                code: match rule {
+                    LootRule::FreeForAll => NEXUS_NET_LOOT_RULE_FREE_FOR_ALL,
+                    LootRule::RoundRobin => NEXUS_NET_LOOT_RULE_ROUND_ROBIN,
+                    LootRule::LeaderDecides => NEXUS_NET_LOOT_RULE_LEADER_DECIDES,
+                },
+                ..Self::new(NEXUS_NET_EVENT_PARTY_LOOT_RULE_CHANGED)
             },
             ClientEvent::Corrected { pos, vel, airborne } => Self {
                 pos: *pos,
@@ -1798,6 +1815,7 @@ mod tests {
                     xp_awarded: 25,
                     levels_gained: 0,
                     loot_table_id: "wolf_common".to_string(),
+                    loot_owner: ClaimOwner::Player(1),
                 }),
             },
         });
