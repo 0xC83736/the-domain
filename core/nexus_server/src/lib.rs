@@ -627,6 +627,23 @@ pub const DIG_YIELD_TOOL_TIER: usize = 0;
 /// `CLAIM_STAKE_COST_SHARDS` and its siblings carry).
 pub const UNCLAIMED_DIG_YIELD_FRACTION: f32 = 0.25;
 
+/// `gathering-harvesting-system.md` §8's "claimed-ground interaction"
+/// open decision — decided 29 Dec 2026, mirroring
+/// [`UNCLAIMED_DIG_YIELD_FRACTION`]'s precedent for consistency across
+/// the two "take something from the world" mechanics. A loot-table roll
+/// isn't a scalable quantity the way an ore stack's `u32` amount is
+/// (`roll_loot_drop` awards exactly one rolled item or nothing), so the
+/// translation is a coin flip rather than a smaller amount: outside a
+/// claim you're a member of, a harvest still succeeds and still consumes
+/// the target's respawn timer, but its loot roll only resolves this
+/// fraction of the time. Applies only where a harvest target actually
+/// falls inside some zone's claim-cell grid at all (see
+/// `RealmState::request_harvest`'s doc comment) — a realm with no
+/// sandbox zones, or a harvest target outside every zone's bounds, has
+/// no claim concept to apply here and always yields in full. Same
+/// placeholder-figure caveat as its sibling constant.
+pub const UNCLAIMED_HARVEST_YIELD_FRACTION: f32 = 0.25;
+
 /// A personal bag's slot count when [`RealmState::bag_of`] creates one
 /// lazily, on first use — a placeholder until a character-creation/
 /// starting-kit flow exists to size and seed it instead.
@@ -2859,16 +2876,46 @@ impl Realm for RealmState {
                 if let Some(entry) = self.harvest_instances.get_mut(target_id) {
                     entry.available_at_epoch = now_epoch + respawn_epochs;
                 }
+                // `gathering-harvesting-system.md` §8's claimed-ground
+                // decision: full yield for a claim this player is a
+                // member of; outside that (including realms/positions
+                // with no claim-cell grid at all — `find_map` falls
+                // through to `None`, treated as "no claim system here,
+                // full yield"), only `UNCLAIMED_HARVEST_YIELD_FRACTION`
+                // of harvests actually resolve their loot roll.
+                let full_yield = self
+                    .zones
+                    .iter()
+                    .find_map(|z| {
+                        let cell = z.def.cell_at(pos);
+                        z.def.contains(cell).then(|| {
+                            self.claims.may_dig_or_build(
+                                CellId::new(cell[0], cell[1], cell[2]),
+                                player,
+                                &self.social,
+                            )
+                        })
+                    })
+                    .unwrap_or(true);
+                let yields_reward = if full_yield {
+                    true
+                } else {
+                    let seed = self.loot_roll_seq;
+                    self.loot_roll_seq = self.loot_roll_seq.wrapping_add(1);
+                    roll_unit(seed) <= UNCLAIMED_HARVEST_YIELD_FRACTION
+                };
                 let mut out = vec![Outgoing {
                     to: self.audience(ChunkCoord::from_world(pos)),
                     notice: Notice::TargetHarvested {
                         target_id: target_id.clone(),
                     },
                 }];
-                if let Some(drop_notice) =
-                    self.roll_loot_drop(&loot_table_id, pos, DropSource::Harvested)
-                {
-                    out.push(drop_notice);
+                if yields_reward {
+                    if let Some(drop_notice) =
+                        self.roll_loot_drop(&loot_table_id, pos, DropSource::Harvested)
+                    {
+                        out.push(drop_notice);
+                    }
                 }
                 (Response::Ok, out)
             }
@@ -5359,6 +5406,107 @@ mod tests {
         let (ok, out) = r.handle(1, &Request::EditTerrain(dig_at_world_origin()));
         assert_eq!(ok, Response::Ok);
         assert_eq!(out.len(), 1, "no deposit at this cell, no yield drop");
+    }
+
+    /// One `ResourceNodeDef` under `"glowvine"` whose loot resolves
+    /// against `wolf_loot_table`'s `"wolf_common"` entry — `respawn_epochs`
+    /// is `0` so a test harvesting the same instance twice in the same
+    /// tick never gets refused as "hasn't respawned yet".
+    fn one_resource_node_table() -> harvest::ResourceNodeTable {
+        harvest::ResourceNodeTable::build(vec![(
+            "glowvine".to_string(),
+            harvest::ResourceNodeDef {
+                loot_table_id: "wolf_common".to_string(),
+                respawn_epochs: 0,
+                tool_tier: None,
+            },
+        )])
+        .expect("one node, no duplicates")
+    }
+
+    fn insert_harvest_node(r: &mut RealmState, target_id: &str, pos: [f32; 3]) {
+        r.harvest_instances.insert(
+            target_id.to_string(),
+            harvest::HarvestInstance {
+                kind: harvest::HarvestKind::Node,
+                catalog_id: "glowvine".to_string(),
+                pos,
+                available_at_epoch: 0,
+            },
+        );
+    }
+
+    #[test]
+    fn a_harvest_on_an_owned_claim_always_yields() {
+        let mut r = realm()
+            .with_resource_nodes(one_resource_node_table())
+            .with_loot_tables(wolf_loot_table(1.0));
+        fund(&mut r, 1, 1);
+        let (resp, _) = claim(&mut r, 1, dig_cell());
+        assert_eq!(resp, Response::ClaimCell(ClaimOutcome::Granted));
+        put(&mut r, 1, NEAR);
+        insert_harvest_node(&mut r, "node_test", NEAR);
+        let (resp, out) = r.handle(1, &Request::HarvestTarget("node_test".to_string()));
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(
+            out.len(),
+            2,
+            "TargetHarvested notice plus a guaranteed drop"
+        );
+        assert!(matches!(out[1].notice, Notice::WorldItemDropped { .. }));
+    }
+
+    #[test]
+    fn a_harvest_on_unclaimed_ground_only_sometimes_yields() {
+        let mut r = realm()
+            .with_resource_nodes(one_resource_node_table())
+            .with_loot_tables(wolf_loot_table(1.0));
+        put(&mut r, 1, NEAR);
+        // NEAR falls inside Regolith.DigSite's claim grid (cell [2, 2,
+        // 0], same as the dig-yield tests above) but nobody has staked
+        // it here, so `gathering-harvesting-system.md` §8's
+        // reduced-yield policy applies: roll a fresh, distinct instance
+        // 400 times and expect roughly a quarter — generous bounds to
+        // avoid flakiness, same style as itemization's own spread test.
+        let trials = 400;
+        let mut hits = 0;
+        for i in 0..trials {
+            let target_id = format!("node_{i}");
+            insert_harvest_node(&mut r, &target_id, NEAR);
+            let (resp, out) = r.handle(1, &Request::HarvestTarget(target_id));
+            assert_eq!(resp, Response::Ok);
+            if out
+                .iter()
+                .any(|o| matches!(o.notice, Notice::WorldItemDropped { .. }))
+            {
+                hits += 1;
+            }
+        }
+        assert!(
+            hits > 60 && hits < 140,
+            "expected roughly 100 of {trials} unclaimed harvests to yield, got {hits}"
+        );
+    }
+
+    #[test]
+    fn a_harvest_outside_every_zones_claim_grid_always_yields() {
+        let mut r = realm()
+            .with_resource_nodes(one_resource_node_table())
+            .with_loot_tables(wolf_loot_table(1.0));
+        put(&mut r, 1, FAR);
+        // FAR falls outside Regolith.DigSite's claim-cell bounds
+        // entirely, so no zone's grid covers it — §8's policy only
+        // applies where a claim concept actually exists at the harvest
+        // position; elsewhere, full yield always.
+        insert_harvest_node(&mut r, "node_far", FAR);
+        let (resp, out) = r.handle(1, &Request::HarvestTarget("node_far".to_string()));
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(
+            out.len(),
+            2,
+            "TargetHarvested notice plus a guaranteed drop"
+        );
+        assert!(matches!(out[1].notice, Notice::WorldItemDropped { .. }));
     }
 
     #[test]
