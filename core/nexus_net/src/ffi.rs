@@ -111,6 +111,11 @@ pub const NEXUS_NET_EVENT_PARTY_LOOT_RULE_CHANGED: u32 = 27;
 /// `text` the chest id. Whether anything dropped, and what, comes as a
 /// separate WORLD_ITEM_DROPPED event, same as a kill's loot roll.
 pub const NEXUS_NET_EVENT_CHEST_OPENED: u32 = 28;
+/// A harvest target (flora node or creature) was harvested (seen by
+/// everyone near enough to have seen it): `text` the target's instance
+/// id. Whether anything dropped, and what, comes as a separate
+/// WORLD_ITEM_DROPPED event, same as a chest open or a kill's loot roll.
+pub const NEXUS_NET_EVENT_TARGET_HARVESTED: u32 = 29;
 
 pub const NEXUS_NET_GUILD_RANK_MEMBER: u32 = 0;
 pub const NEXUS_NET_GUILD_RANK_OFFICER: u32 = 1;
@@ -476,6 +481,9 @@ impl NexusNetEvent {
             },
             ClientEvent::Notice(Notice::ChestOpened { chest_id }) => {
                 Self::new(NEXUS_NET_EVENT_CHEST_OPENED).with_text(chest_id)
+            }
+            ClientEvent::Notice(Notice::TargetHarvested { target_id }) => {
+                Self::new(NEXUS_NET_EVENT_TARGET_HARVESTED).with_text(target_id)
             }
             ClientEvent::Notice(Notice::PartyLootRuleChanged { party, rule }) => Self {
                 cell: [*party as i32, 0, 0],
@@ -1282,6 +1290,32 @@ pub unsafe extern "C" fn nexus_net_encode_open_chest(
     write_out(&encode(&Request::OpenChest(chest_id.to_owned())), out, cap)
 }
 
+/// Encodes a HarvestTarget request for [`nexus_net_send_request`]: harvests
+/// the placed flora node or creature named `target_id`. The server
+/// answers with a plain OK event (even if nothing dropped), or REFUSED if
+/// the target is unknown, hasn't respawned yet, or out of reach; any item
+/// it awards arrives separately as a WORLD_ITEM_DROPPED event, and every
+/// nearby client also gets a TARGET_HARVESTED event. Returns its length,
+/// or 0 if `target_id` is bad or `out` is too small.
+///
+/// # Safety
+/// `target_id` must be a NUL-terminated string; `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_harvest_target(
+    target_id: *const c_char,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let Some(target_id) = str_arg(target_id) else {
+        return 0;
+    };
+    write_out(
+        &encode(&Request::HarvestTarget(target_id.to_owned())),
+        out,
+        cap,
+    )
+}
+
 /// Records one frame of the player's input after the game moved their
 /// character with it: the requested direction in world XY (length up to
 /// 1), the frame's length in seconds, and whether jump was pressed
@@ -1932,6 +1966,30 @@ mod tests {
         );
         let n = unsafe { nexus_net_encode_set_party_loot_rule(99, out.as_mut_ptr(), out.len()) };
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn harvest_target_request_encodes_and_notice_converts() {
+        let mut out = [0u8; 64];
+        let target_id = std::ffi::CString::new("node_0").unwrap();
+        let n = unsafe {
+            nexus_net_encode_harvest_target(target_id.as_ptr(), out.as_mut_ptr(), out.len())
+        };
+        assert!(n > 0);
+        assert_eq!(
+            decode::<Request>(&out[..n]),
+            Some(Request::HarvestTarget("node_0".to_string()))
+        );
+
+        let n = unsafe {
+            nexus_net_encode_harvest_target(std::ptr::null(), out.as_mut_ptr(), out.len())
+        };
+        assert_eq!(n, 0);
+
+        let event = NexusNetEvent::from_single(&ClientEvent::Notice(Notice::TargetHarvested {
+            target_id: "node_0".to_string(),
+        }));
+        assert_eq!(event.kind, NEXUS_NET_EVENT_TARGET_HARVESTED);
     }
 
     #[test]

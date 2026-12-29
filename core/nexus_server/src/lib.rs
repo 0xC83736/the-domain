@@ -158,11 +158,16 @@
 //!   exists beside `nexus_inventory`.
 
 pub mod chest;
+pub mod harvest;
 pub mod loot;
 pub mod movement;
 pub mod terrain;
 
 pub use chest::{ChestDef, ChestTable, ChestTableError};
+pub use harvest::{
+    CreatureDef, CreatureTable, HarvestCatalogError, HarvestInstance, HarvestKind, ResourceNodeDef,
+    ResourceNodeTable,
+};
 pub use loot::{LootItemKind, LootTable, LootTableEntry, LootTableError};
 pub use movement::MoveRules;
 pub use nexus_economy::Reason;
@@ -402,6 +407,19 @@ pub struct WorldgenDef {
     /// make elsewhere in this file.
     #[serde(default)]
     pub chests: Vec<ChestContentEntry>,
+    /// Real flora-node content and placement, installed via
+    /// [`RealmState::with_resource_nodes`]/[`RealmState::populate_harvest_nodes`]
+    /// — `gathering-harvesting-system.md`'s per-realm selection surface
+    /// over the global `ResourceNodeDef`/`CreatureDef` catalog shape
+    /// (§4 there: the deliberate opposite of the skill tree's "no
+    /// selection surface at all"). Optional and independent of every
+    /// other section, same as they are of each other.
+    #[serde(default)]
+    pub nodes: Option<HarvestNodeGenDef>,
+    /// [`WorldgenDef::nodes`]'s fauna sibling, installed via
+    /// [`RealmState::with_creatures`]/[`RealmState::populate_harvest_creatures`].
+    #[serde(default)]
+    pub creatures: Option<HarvestCreatureGenDef>,
 }
 
 /// One named entry for [`WorldgenDef::loot_tables`] — `LootTable::build`
@@ -464,6 +482,51 @@ pub struct NpcGenDef {
     pub enemy_defs: Vec<nexus_combat::EnemyDef>,
     pub bounds: nexus_worldgen::AreaBounds,
     pub recipe: nexus_worldgen::SpawnTableRecipe,
+}
+
+/// One named entry for [`HarvestNodeGenDef::node_defs`] — same
+/// named-shape-over-bare-tuple reasoning as [`LootTableContentEntry`],
+/// for [`harvest::ResourceNodeTable::build`]'s own `Vec<(String,
+/// ResourceNodeDef)>`.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct HarvestNodeContentEntry {
+    pub id: String,
+    pub node: harvest::ResourceNodeDef,
+}
+
+/// [`HarvestNodeContentEntry`]'s fauna sibling, for
+/// [`harvest::CreatureTable::build`].
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct HarvestCreatureContentEntry {
+    pub id: String,
+    pub creature: harvest::CreatureDef,
+}
+
+/// The bounds and recipes [`RealmState::populate_harvest_nodes`] needs,
+/// plus the flora catalog those recipes' `node_id`s resolve against —
+/// same "install the catalog before population runs" ordering
+/// [`OreGenDef::ore_defs`] needs relative to `populate_ore_deposits`,
+/// for the identical reason: without it, a placed node's `loot_table_id`
+/// lookup would resolve against the empty [`RealmState::new`] default
+/// and every harvest would silently drop nothing. Optional, like
+/// `node_defs`' own content: a file that omits it leaves whatever
+/// [`harvest::ResourceNodeTable`] the realm already has (empty, unless
+/// something else installed one).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct HarvestNodeGenDef {
+    #[serde(default)]
+    pub node_defs: Vec<HarvestNodeContentEntry>,
+    pub bounds: nexus_worldgen::CellBounds,
+    pub recipes: Vec<nexus_worldgen::NodePlacementRecipe>,
+}
+
+/// [`HarvestNodeGenDef`]'s fauna sibling.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct HarvestCreatureGenDef {
+    #[serde(default)]
+    pub creature_defs: Vec<HarvestCreatureContentEntry>,
+    pub bounds: nexus_worldgen::AreaBounds,
+    pub recipe: nexus_worldgen::CreatureSpawnRecipe,
 }
 
 impl WorldgenDef {
@@ -582,6 +645,10 @@ pub const PICKUP_RANGE_CM: f32 = 500.0;
 /// drop are conceptually different reach checks that happen to agree by
 /// coincidence, not by one standing for the other.
 pub const OPEN_CHEST_REACH_CM: f32 = 500.0;
+/// Farthest from a placed [`harvest::HarvestInstance`]'s position a
+/// player may stand to harvest it — same "its own constant even at the
+/// same value" reasoning as [`OPEN_CHEST_REACH_CM`].
+pub const HARVEST_REACH_CM: f32 = 500.0;
 /// The stacking rule `DepositToBank`/`WithdrawFromBank` apply to every
 /// item alike — a flat placeholder, same spirit as
 /// [`CLAIM_STAKE_COST_SHARDS`], until the economy doc's itemization/
@@ -684,6 +751,23 @@ pub struct RealmState {
     /// "never opened," same shape as [`Self::loot_round_robin`] starting
     /// unconsulted rather than at an explicit zero/false entry.
     chests_opened: HashSet<String>,
+    /// What harvesting a flora node actually drops, and its respawn
+    /// timer — empty by default, same discipline as [`Self::loot_tables`]
+    /// (see [`RealmState::with_resource_nodes`]).
+    resource_nodes: harvest::ResourceNodeTable,
+    /// [`Self::resource_nodes`]'s fauna sibling (see
+    /// [`RealmState::with_creatures`]).
+    creatures: harvest::CreatureTable,
+    /// Every placed, harvestable flora node and creature in this realm,
+    /// keyed by a generated instance id (see
+    /// [`RealmState::populate_harvest_nodes`]/
+    /// [`RealmState::populate_harvest_creatures`]) — empty until one of
+    /// those installs some, same discipline as [`Self::world_item_positions`]
+    /// starting empty.
+    harvest_instances: HashMap<String, harvest::HarvestInstance>,
+    /// Monotonic counter behind every generated
+    /// [`Self::harvest_instances`] key, so two placements never collide.
+    harvest_instance_seq: u64,
     /// Players who have reported a move.
     players: HashMap<PlayerId, Player>,
     radius: u32,
@@ -881,6 +965,10 @@ impl RealmState {
             loot_roll_seq: 0,
             chests: ChestTable::default(),
             chests_opened: HashSet::new(),
+            resource_nodes: harvest::ResourceNodeTable::default(),
+            creatures: harvest::CreatureTable::default(),
+            harvest_instances: HashMap::new(),
+            harvest_instance_seq: 0,
             players: HashMap::new(),
             radius: DEFAULT_INTEREST_RADIUS,
             clock: 0.0,
@@ -980,6 +1068,23 @@ impl RealmState {
     /// open until this installs some.
     pub fn with_chests(mut self, chests: ChestTable) -> Self {
         self.chests = chests;
+        self
+    }
+
+    /// Installs this realm's flora-node catalog, replacing the empty one
+    /// [`RealmState::new`] starts with — same "content, not engineering"
+    /// reasoning as [`RealmState::with_loot_tables`]/[`RealmState::with_chests`].
+    /// Call before [`RealmState::populate_harvest_nodes`], not after,
+    /// same ordering [`RealmState::with_ore_table`] needs relative to
+    /// [`RealmState::populate_ore_deposits`].
+    pub fn with_resource_nodes(mut self, nodes: harvest::ResourceNodeTable) -> Self {
+        self.resource_nodes = nodes;
+        self
+    }
+
+    /// [`RealmState::with_resource_nodes`]'s fauna sibling.
+    pub fn with_creatures(mut self, creatures: harvest::CreatureTable) -> Self {
+        self.creatures = creatures;
         self
     }
 
@@ -1085,6 +1190,81 @@ impl RealmState {
             }
         }
         Ok(spawned)
+    }
+
+    /// Places harvestable flora-node instances from
+    /// `nexus_worldgen::harvest`'s deterministic selection
+    /// (`gathering-harvesting-system.md` §9 step 2/3), the gathering
+    /// analogue of [`RealmState::populate_ore_deposits`]. Each placement
+    /// becomes a [`harvest::HarvestInstance`] under a freshly generated
+    /// instance id, available to harvest immediately (`available_at_epoch:
+    /// 0`) — same "starts ready, not mid-cooldown" choice a fresh ore
+    /// deposit or chest already makes. Returns how many instances were
+    /// placed. A bad recipe or bounds is the caller's bug (content
+    /// authoring, not a runtime condition), same as
+    /// [`RealmState::populate_ore_deposits`].
+    pub fn populate_harvest_nodes(
+        &mut self,
+        seed: u64,
+        bounds: &nexus_worldgen::CellBounds,
+        recipes: &[nexus_worldgen::NodePlacementRecipe],
+    ) -> Result<usize, nexus_worldgen::PopulationError> {
+        let placements = nexus_worldgen::generate_node_placements(seed, bounds, recipes)?;
+        let count = placements.len();
+        for p in placements {
+            let id = format!("node_{}", self.harvest_instance_seq);
+            self.harvest_instance_seq += 1;
+            // Cell placements have no inherent world-space position (the
+            // same gap `cell_at`/`cell_centre` bridge for claims) —
+            // without a zone to resolve the cell against here, this
+            // stores the cell coordinates themselves as a placeholder
+            // position; a caller wiring a specific zone's node content
+            // is expected to resolve a real world position before
+            // installing it, the same way `EditTerrain`'s handler
+            // resolves `cell_at` rather than this module guessing one.
+            let pos = [p.cell[0] as f32, p.cell[1] as f32, p.cell[2] as f32];
+            self.harvest_instances.insert(
+                id,
+                harvest::HarvestInstance {
+                    kind: harvest::HarvestKind::Node,
+                    catalog_id: p.node_id,
+                    pos,
+                    available_at_epoch: 0,
+                },
+            );
+        }
+        Ok(count)
+    }
+
+    /// [`RealmState::populate_harvest_nodes`]'s fauna sibling, the
+    /// gathering analogue of [`RealmState::populate_npc_spawns`] — but
+    /// unlike that method, there is no tier-to-id resolution step here:
+    /// `nexus_worldgen::generate_creature_spawns` already picked the
+    /// final `creature_id` itself (that module's own doc comment
+    /// explains why), so every placement becomes an instance
+    /// unconditionally. Returns how many instances were placed.
+    pub fn populate_harvest_creatures(
+        &mut self,
+        seed: u64,
+        bounds: &nexus_worldgen::AreaBounds,
+        recipe: &nexus_worldgen::CreatureSpawnRecipe,
+    ) -> Result<usize, nexus_worldgen::PopulationError> {
+        let placements = nexus_worldgen::generate_creature_spawns(seed, bounds, recipe)?;
+        let count = placements.len();
+        for p in placements {
+            let id = format!("creature_{}", self.harvest_instance_seq);
+            self.harvest_instance_seq += 1;
+            self.harvest_instances.insert(
+                id,
+                harvest::HarvestInstance {
+                    kind: harvest::HarvestKind::Creature,
+                    catalog_id: p.creature_id,
+                    pos: p.pos,
+                    available_at_epoch: 0,
+                },
+            );
+        }
+        Ok(count)
     }
 
     /// This player's personal bag, creating one at [`DEFAULT_BAG_CAPACITY`]
@@ -2611,6 +2791,82 @@ impl Realm for RealmState {
                 }];
                 if let Some(drop_notice) =
                     self.roll_loot_drop(&loot_table_id, chest_pos, DropSource::ChestOpen)
+                {
+                    out.push(drop_notice);
+                }
+                (Response::Ok, out)
+            }
+            Request::HarvestTarget(target_id) => {
+                let Some(player_pos) = self.players.get(&player).map(|p| p.sim.position) else {
+                    return (
+                        Response::Refused {
+                            reason: "the server doesn't know where you are yet".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let Some(instance) = self.harvest_instances.get(target_id) else {
+                    return (
+                        Response::Refused {
+                            reason: format!("no such harvest target: {target_id:?}"),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let now_epoch = self.now_epoch();
+                if now_epoch < instance.available_at_epoch {
+                    return (
+                        Response::Refused {
+                            reason: "that hasn't respawned yet".into(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                if distance(player_pos, instance.pos) > HARVEST_REACH_CM {
+                    return (
+                        Response::Refused {
+                            reason: "too far from that to harvest it".into(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                let pos = instance.pos;
+                let catalog_id = instance.catalog_id.clone();
+                // Resolves the instance's catalog entry — a `ResourceNodeDef`
+                // for a node, a `CreatureDef` for a creature — same
+                // "a dangling/un-authored id is a content gap, not a
+                // load-time error" choice `loot_table_id` elsewhere in
+                // this file already makes: an un-authored entry just
+                // refuses the harvest rather than panicking.
+                let found = match instance.kind {
+                    HarvestKind::Node => self
+                        .resource_nodes
+                        .get(&catalog_id)
+                        .map(|d| (d.loot_table_id.clone(), d.respawn_epochs)),
+                    HarvestKind::Creature => self
+                        .creatures
+                        .get(&catalog_id)
+                        .map(|d| (d.loot_table_id.clone(), d.respawn_epochs)),
+                };
+                let Some((loot_table_id, respawn_epochs)) = found else {
+                    return (
+                        Response::Refused {
+                            reason: format!("no catalog entry for {catalog_id:?}"),
+                        },
+                        Vec::new(),
+                    );
+                };
+                if let Some(entry) = self.harvest_instances.get_mut(target_id) {
+                    entry.available_at_epoch = now_epoch + respawn_epochs;
+                }
+                let mut out = vec![Outgoing {
+                    to: self.audience(ChunkCoord::from_world(pos)),
+                    notice: Notice::TargetHarvested {
+                        target_id: target_id.clone(),
+                    },
+                }];
+                if let Some(drop_notice) =
+                    self.roll_loot_drop(&loot_table_id, pos, DropSource::Harvested)
                 {
                     out.push(drop_notice);
                 }

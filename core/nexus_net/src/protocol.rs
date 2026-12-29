@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 16;
+pub const PROTOCOL_VERSION: u64 = 17;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -294,6 +294,19 @@ pub enum Request {
     /// timer exists), or the sender is too far from its placed
     /// position to reach it.
     OpenChest(String),
+    /// Harvests a placed flora node or creature named `target_id`
+    /// (`gathering-harvesting-system.md` §3), rolling its loot table the
+    /// same way a kill or a chest does (`nexus_server::harvest`/
+    /// `nexus_server::loot`), answered as [`Response::Ok`] either way (a
+    /// roll that drops nothing is still a successful harvest, same as
+    /// `OpenChest` against an empty table). Whatever it drops is
+    /// announced as [`Notice::WorldItemDropped`]; the target itself is
+    /// announced depleted to nearby players as
+    /// [`Notice::TargetHarvested`], whether or not anything dropped.
+    /// Refused if `target_id` doesn't name a known harvest instance, it
+    /// hasn't respawned since its last harvest yet, or the sender is too
+    /// far from its placed position to reach it.
+    HarvestTarget(String),
 }
 
 /// One sphere edit to a sandbox zone, named by its persistence id
@@ -535,6 +548,15 @@ pub enum Notice {
     /// [`Notice::WorldItemDropped`] carries that, if there was one).
     ChestOpened {
         chest_id: String,
+    },
+    /// `target_id` was harvested (via `HarvestTarget`), sent to everyone
+    /// near enough to have seen it, so their client shows it
+    /// depleted/fled — whether or not the harvest actually dropped
+    /// anything (a separate [`Notice::WorldItemDropped`] carries that,
+    /// if there was one). Same "announced emptied regardless" shape as
+    /// [`Notice::ChestOpened`].
+    TargetHarvested {
+        target_id: String,
     },
 }
 
@@ -920,6 +942,20 @@ mod tests {
 
         let n = ServerMessage::Notice(Notice::ChestOpened {
             chest_id: "regolith_crate_1".to_string(),
+        });
+        assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+    }
+
+    #[test]
+    fn harvest_requests_and_notices_round_trip() {
+        let m = ClientMessage::Request {
+            id: 15,
+            request: Request::HarvestTarget("node_0".to_string()),
+        };
+        assert_eq!(decode::<ClientMessage>(&encode(&m)), Some(m));
+
+        let n = ServerMessage::Notice(Notice::TargetHarvested {
+            target_id: "node_0".to_string(),
         });
         assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
     }
