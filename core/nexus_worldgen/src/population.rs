@@ -56,7 +56,10 @@ pub struct CellBounds {
 }
 
 impl CellBounds {
-    fn validate(&self) -> Result<(), PopulationError> {
+    /// `pub(crate)` rather than private: `harvest::generate_node_placements`
+    /// reuses this bounds check too (gathering flora shares this type
+    /// rather than duplicating it — `gathering-harvesting-system.md` §7).
+    pub(crate) fn validate(&self) -> Result<(), PopulationError> {
         if (0..3).any(|a| self.min[a] > self.max[a]) {
             return Err(PopulationError::BadBounds(self.min, self.max));
         }
