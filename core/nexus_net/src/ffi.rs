@@ -116,6 +116,12 @@ pub const NEXUS_NET_EVENT_CHEST_OPENED: u32 = 28;
 /// id. Whether anything dropped, and what, comes as a separate
 /// WORLD_ITEM_DROPPED event, same as a chest open or a kill's loot roll.
 pub const NEXUS_NET_EVENT_TARGET_HARVESTED: u32 = 29;
+/// This realm's light-cycle phase changed (seen realm-wide): `code` the
+/// new phase, a NEXUS_NET_LIGHT_PHASE_* value.
+pub const NEXUS_NET_EVENT_LIGHT_PHASE_CHANGED: u32 = 30;
+
+pub const NEXUS_NET_LIGHT_PHASE_DAY: u32 = 0;
+pub const NEXUS_NET_LIGHT_PHASE_NIGHT: u32 = 1;
 
 pub const NEXUS_NET_GUILD_RANK_MEMBER: u32 = 0;
 pub const NEXUS_NET_GUILD_RANK_OFFICER: u32 = 1;
@@ -485,6 +491,13 @@ impl NexusNetEvent {
             ClientEvent::Notice(Notice::TargetHarvested { target_id }) => {
                 Self::new(NEXUS_NET_EVENT_TARGET_HARVESTED).with_text(target_id)
             }
+            ClientEvent::Notice(Notice::LightPhaseChanged { phase }) => Self {
+                code: match phase {
+                    LightPhase::Day => NEXUS_NET_LIGHT_PHASE_DAY,
+                    LightPhase::Night => NEXUS_NET_LIGHT_PHASE_NIGHT,
+                },
+                ..Self::new(NEXUS_NET_EVENT_LIGHT_PHASE_CHANGED)
+            },
             ClientEvent::Notice(Notice::PartyLootRuleChanged { party, rule }) => Self {
                 cell: [*party as i32, 0, 0],
                 code: match rule {
@@ -1990,6 +2003,21 @@ mod tests {
             target_id: "node_0".to_string(),
         }));
         assert_eq!(event.kind, NEXUS_NET_EVENT_TARGET_HARVESTED);
+    }
+
+    #[test]
+    fn light_phase_changed_notice_converts_with_its_code() {
+        for (phase, code) in [
+            (LightPhase::Day, NEXUS_NET_LIGHT_PHASE_DAY),
+            (LightPhase::Night, NEXUS_NET_LIGHT_PHASE_NIGHT),
+        ] {
+            let event =
+                NexusNetEvent::from_single(&ClientEvent::Notice(Notice::LightPhaseChanged {
+                    phase,
+                }));
+            assert_eq!(event.kind, NEXUS_NET_EVENT_LIGHT_PHASE_CHANGED);
+            assert_eq!(event.code, code);
+        }
     }
 
     #[test]

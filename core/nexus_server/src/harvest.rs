@@ -17,19 +17,36 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 
+/// Day or night, a realm's light-cycle phase — `verdance-realm-system.md`
+/// §5's one new temporal idea on top of this catalog. Derived from
+/// `RealmState::now_epoch()` by `RealmState::light_phase()`, never
+/// client-declared, same server-authority discipline as every other
+/// gated check in this module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub enum LightPhase {
+    Day,
+    Night,
+}
+
 /// One flora catalog entry: what harvesting it drops, and how long
 /// until it's harvestable again. `tool_tier` mirrors the mining system's
 /// own deferred tool-tier escalation (`mining-building-system.md`'s own
 /// gap, `gathering-harvesting-system.md` §8) — accepted here so a future
 /// `EquipmentComponent` store has somewhere to plug in, but nothing
 /// checks it yet (see `RealmState`'s `request_harvest` handler doc
-/// comment).
+/// comment). `active_phase` is `verdance-realm-system.md` §5's
+/// time-gating: `None` (the default) means active regardless of time —
+/// every non-Verdance node stays unaffected — `Some(phase)` means a
+/// harvest attempt is refused outside that phase, the target itself
+/// never destroyed or recreated.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct ResourceNodeDef {
     pub loot_table_id: String,
     pub respawn_epochs: u64,
     #[serde(default)]
     pub tool_tier: Option<u8>,
+    #[serde(default)]
+    pub active_phase: Option<LightPhase>,
 }
 
 /// One creature catalog entry — [`ResourceNodeDef`]'s fauna sibling.
@@ -37,10 +54,13 @@ pub struct ResourceNodeDef {
 /// type carries combat-resolve semantics (`resolve_damage_event`, armor
 /// mitigation, death/XP payout) a passive, non-lethal harvest target
 /// shouldn't inherit by accident (`gathering-harvesting-system.md` §2).
+/// `active_phase`: see [`ResourceNodeDef::active_phase`].
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct CreatureDef {
     pub loot_table_id: String,
     pub respawn_epochs: u64,
+    #[serde(default)]
+    pub active_phase: Option<LightPhase>,
 }
 
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -148,6 +168,7 @@ mod tests {
             loot_table_id: loot_table_id.to_string(),
             respawn_epochs: 10,
             tool_tier: None,
+            active_phase: None,
         }
     }
 
@@ -155,6 +176,7 @@ mod tests {
         CreatureDef {
             loot_table_id: loot_table_id.to_string(),
             respawn_epochs: 20,
+            active_phase: None,
         }
     }
 

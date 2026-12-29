@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 17;
+pub const PROTOCOL_VERSION: u64 = 18;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -106,6 +106,17 @@ pub enum LootRule {
     FreeForAll,
     RoundRobin,
     LeaderDecides,
+}
+
+/// Day or night, a realm's light-cycle phase — `verdance-realm-system.md`
+/// §5. A wire-level mirror of `nexus_server`'s own `harvest::LightPhase`,
+/// translated at the `nexus_server` boundary, same reasoning as
+/// [`LootRule`]/[`ClaimOwner`]: this crate has no dependency on
+/// `nexus_server`, so the wire type can't just be that crate's own.
+#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LightPhase {
+    Day,
+    Night,
 }
 
 /// Chosen by the client, unique per connection; echoed in the response.
@@ -558,6 +569,15 @@ pub enum Notice {
     TargetHarvested {
         target_id: String,
     },
+    /// This realm's light-cycle phase changed — `verdance-realm-system.md`
+    /// §5. Broadcast realm-wide (cheap: it fires at most twice per
+    /// `day_length_epochs`, never per-tick), purely presentational —
+    /// which targets are actually harvestable in the new phase is still
+    /// resolved authoritatively per-`HarvestTarget` request, never
+    /// something a client computes or declares for itself.
+    LightPhaseChanged {
+        phase: LightPhase,
+    },
 }
 
 /// [`MoveState::flags`]: the character is in the air (jumping or falling).
@@ -958,6 +978,14 @@ mod tests {
             target_id: "node_0".to_string(),
         });
         assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+    }
+
+    #[test]
+    fn light_phase_changed_notice_round_trips() {
+        for phase in [LightPhase::Day, LightPhase::Night] {
+            let n = ServerMessage::Notice(Notice::LightPhaseChanged { phase });
+            assert_eq!(decode::<ServerMessage>(&encode(&n)), Some(n));
+        }
     }
 
     #[test]
