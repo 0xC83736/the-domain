@@ -1,0 +1,12 @@
+{
+  "realm": "Verdance",
+  "zones": [],
+  "character": {
+    "capsule_radius": 34.0,
+    "capsule_half_height": 88.0,
+    "glide_enabled": true,
+    "glide_descent_rate": 150.0,
+    "glide_max_speed": 900.0,
+    "glide_air_control": 1.0
+  }
+}

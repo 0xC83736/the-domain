@@ -347,6 +347,30 @@ impl RealmDef {
             // hazard zones) remains design-only/deferred; this realm
             // file is scoped to hosting the PvE encounter alone.
             "Cinderreach" => Some(include_str!("../realms/Cinderreach.json")),
+            // `verdance-realm-system.md` §9 step 3: a minimal real realm,
+            // mirroring Cinderreach's own precedent above — floating
+            // islands have no sandbox/diggable terrain, so `zones` is
+            // empty and moves are plausibility-checked only (no
+            // `builtin_collision` entry below). `character.glide_*`
+            // turns on the new `MoveMode::Gliding` primitive (§3); the
+            // tuning values are placeholders, same "a real figure, not a
+            // locked one, until it's tuned against real geometry" shape
+            // §8 names for `UNCLAIMED_DIG_YIELD_FRACTION`'s own
+            // precedent. `day_length_epochs` is deliberately left at its
+            // default `0` (no day/night cycle yet): `now_epoch()`'s
+            // existing epoch unit is `CLAIM_EPOCH_SECONDS`, one real
+            // day — far too coarse to subdivide into a fast in-game
+            // day/night cycle, so picking a content value now would
+            // either do nothing (day_length_epochs=1 rounds its own
+            // half-length down to 0, making the realm permanently
+            // Night) or cycle over real days, not minutes. Resolving
+            // that needs its own clock granularity decision, not a
+            // number picked here; `active_phase`-gated gathering content
+            // (§9 step 4) stays blocked on it. Hybrid Nanite+SVO caves
+            // (§8's own open decision: islands-first) aren't modelled
+            // here either — this is the "zero zones" shape §8
+            // recommends shipping first.
+            "Verdance" => Some(include_str!("../realms/Verdance.json")),
             _ => None,
         };
         text.and_then(|t| Self::from_json(t).ok())
@@ -5563,6 +5587,34 @@ mod tests {
             "TargetHarvested notice plus a guaranteed drop"
         );
         assert!(matches!(out[1].notice, Notice::WorldItemDropped { .. }));
+    }
+
+    #[test]
+    fn verdance_builtin_realm_has_no_zones_and_glide_enabled() {
+        let def = RealmDef::builtin("Verdance");
+        assert_eq!(def.realm, "Verdance");
+        assert!(
+            def.zones.is_empty(),
+            "§9 step 3: floating islands ship with zero zones for v1, mirroring Cinderreach"
+        );
+        assert!(
+            def.character.glide_enabled,
+            "Verdance is the one realm whose character can glide"
+        );
+        assert!(def.character.glide_descent_rate > 0.0);
+        assert!(def.character.glide_max_speed > 0.0);
+        // No day/night cycle configured yet — §9 step 3's own doc
+        // comment on the `builtin` match arm explains why.
+        assert_eq!(def.day_length_epochs, 0);
+        assert_eq!(RealmState::new(def).light_phase(), None);
+    }
+
+    #[test]
+    fn verdance_has_no_builtin_collision_mesh() {
+        // No sandbox/diggable terrain exists for Verdance yet (§9 step
+        // 3: zero zones, islands-first) — unlike Regolith/Concourse,
+        // there's no `.collision.json` to load, same as Cinderreach.
+        assert!(builtin_collision("Verdance").is_none());
     }
 
     /// A realm whose `day_length_epochs` is set, so `light_phase()` is
