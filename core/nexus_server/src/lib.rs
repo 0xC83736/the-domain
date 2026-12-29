@@ -317,6 +317,14 @@ pub struct RealmDef {
     /// speeds, gravity, jump (Unreal's defaults if left out).
     #[serde(default)]
     pub character: MoveParams,
+    /// Epochs one full day/night cycle spans — `verdance-realm-system.md`
+    /// §5. `0` (the default, `#[serde(default)]`) means this realm has no
+    /// day/night cycle at all: [`RealmState::light_phase`] returns `None`
+    /// and [`harvest::ResourceNodeDef`]/[`harvest::CreatureDef`]'s
+    /// `active_phase` gate never fires, so every realm but Verdance is
+    /// unaffected by this field's mere existence.
+    #[serde(default)]
+    pub day_length_epochs: u64,
 }
 
 impl RealmDef {
@@ -347,6 +355,7 @@ impl RealmDef {
                 zones: Vec::new(),
                 movement: MoveRules::default(),
                 character: MoveParams::default(),
+                day_length_epochs: 0,
             })
     }
 }
@@ -1694,6 +1703,25 @@ impl RealmState {
         (self.clock / CLAIM_EPOCH_SECONDS) as u64
     }
 
+    /// This realm's current light-cycle phase, or `None` if it has no
+    /// day/night cycle at all (`def.day_length_epochs == 0` — every
+    /// realm but Verdance, by default). A pure function of `now_epoch`,
+    /// the same realm clock respawn bookkeeping already reads — no new
+    /// scheduled job, same "resolved lazily on access" precedent
+    /// `gathering-harvesting-system.md` §5 set for respawn, reused here
+    /// per `verdance-realm-system.md` §5.
+    fn light_phase(&self) -> Option<harvest::LightPhase> {
+        let len = self.def.day_length_epochs;
+        if len == 0 {
+            return None;
+        }
+        Some(if self.now_epoch() % len < len / 2 {
+            harvest::LightPhase::Day
+        } else {
+            harvest::LightPhase::Night
+        })
+    }
+
     /// Stakes `cell` for `owner` — an individual player (`ClaimCell`) or
     /// a party/guild (`ClaimCellFor`, once the caller has confirmed
     /// `player` is a member). Shard cost is always paid from `player`'s
@@ -2868,13 +2896,13 @@ impl Realm for RealmState {
                     HarvestKind::Node => self
                         .resource_nodes
                         .get(&catalog_id)
-                        .map(|d| (d.loot_table_id.clone(), d.respawn_epochs)),
+                        .map(|d| (d.loot_table_id.clone(), d.respawn_epochs, d.active_phase)),
                     HarvestKind::Creature => self
                         .creatures
                         .get(&catalog_id)
-                        .map(|d| (d.loot_table_id.clone(), d.respawn_epochs)),
+                        .map(|d| (d.loot_table_id.clone(), d.respawn_epochs, d.active_phase)),
                 };
-                let Some((loot_table_id, respawn_epochs)) = found else {
+                let Some((loot_table_id, respawn_epochs, active_phase)) = found else {
                     return (
                         Response::Refused {
                             reason: format!("no catalog entry for {catalog_id:?}"),
@@ -2882,6 +2910,24 @@ impl Realm for RealmState {
                         Vec::new(),
                     );
                 };
+                // `verdance-realm-system.md` §5: a catalog entry naming
+                // `active_phase` refuses a harvest outside that phase —
+                // the instance itself is never destroyed/recreated, and
+                // its respawn timer is left untouched below, since the
+                // attempt never actually happened as far as the target
+                // is concerned. A realm with no day/night cycle at all
+                // (`light_phase()` returns `None`) never enforces this,
+                // so only Verdance-shaped content is ever affected.
+                if let Some(required) = active_phase {
+                    if self.light_phase().is_some_and(|now| now != required) {
+                        return (
+                            Response::Refused {
+                                reason: "not active in this light phase".into(),
+                            },
+                            Vec::new(),
+                        );
+                    }
+                }
                 if let Some(entry) = self.harvest_instances.get_mut(target_id) {
                     entry.available_at_epoch = now_epoch + respawn_epochs;
                 }
@@ -5428,6 +5474,7 @@ mod tests {
                 loot_table_id: "wolf_common".to_string(),
                 respawn_epochs: 0,
                 tool_tier: None,
+                active_phase: None,
             },
         )])
         .expect("one node, no duplicates")
@@ -5516,6 +5563,110 @@ mod tests {
             "TargetHarvested notice plus a guaranteed drop"
         );
         assert!(matches!(out[1].notice, Notice::WorldItemDropped { .. }));
+    }
+
+    /// A realm whose `day_length_epochs` is set, so `light_phase()` is
+    /// `Some` — `verdance-realm-system.md` §5. Regolith's own realm file
+    /// never sets this (defaults to `0`), so a direct `RealmDef` tweak is
+    /// needed rather than `RealmDef::builtin` alone.
+    fn realm_with_day_length(epochs: u64) -> RealmState {
+        let mut def = RealmDef::builtin("Regolith");
+        def.day_length_epochs = epochs;
+        RealmState::new(def).with_interest_radius(2)
+    }
+
+    #[test]
+    fn light_phase_is_none_without_a_day_length_configured() {
+        // Every launch realm but Verdance: day_length_epochs defaults to
+        // 0, so the gate described below never fires for them at all.
+        let r = realm();
+        assert_eq!(r.light_phase(), None);
+    }
+
+    #[test]
+    fn light_phase_alternates_day_and_night_over_the_cycle() {
+        let mut r = realm_with_day_length(10);
+        assert_eq!(r.light_phase(), Some(harvest::LightPhase::Day));
+        r.tick(Duration::from_secs_f64(CLAIM_EPOCH_SECONDS * 5.0));
+        assert_eq!(r.light_phase(), Some(harvest::LightPhase::Night));
+        r.tick(Duration::from_secs_f64(CLAIM_EPOCH_SECONDS * 5.0));
+        assert_eq!(
+            r.light_phase(),
+            Some(harvest::LightPhase::Day),
+            "a full cycle returns to Day"
+        );
+    }
+
+    fn one_resource_node_table_with_phase(
+        active_phase: Option<harvest::LightPhase>,
+    ) -> harvest::ResourceNodeTable {
+        harvest::ResourceNodeTable::build(vec![(
+            "glowvine".to_string(),
+            harvest::ResourceNodeDef {
+                loot_table_id: "wolf_common".to_string(),
+                respawn_epochs: 0,
+                tool_tier: None,
+                active_phase,
+            },
+        )])
+        .expect("one node, no duplicates")
+    }
+
+    #[test]
+    fn active_phase_gating_refuses_a_harvest_in_the_wrong_phase() {
+        let mut r = realm_with_day_length(10)
+            .with_resource_nodes(one_resource_node_table_with_phase(Some(
+                harvest::LightPhase::Night,
+            )))
+            .with_loot_tables(wolf_loot_table(1.0));
+        put(&mut r, 1, FAR);
+        insert_harvest_node(&mut r, "node_test", FAR);
+
+        // Day (epoch 0): the node only activates at Night, so it refuses.
+        assert_eq!(r.light_phase(), Some(harvest::LightPhase::Day));
+        let (resp, out) = r.handle(1, &Request::HarvestTarget("node_test".to_string()));
+        assert_eq!(
+            resp,
+            Response::Refused {
+                reason: "not active in this light phase".into()
+            }
+        );
+        assert!(out.is_empty());
+
+        // Advance to Night: the same instance, untouched by the refused
+        // attempt above (its respawn timer never ran), now yields.
+        r.tick(Duration::from_secs_f64(CLAIM_EPOCH_SECONDS * 5.0));
+        assert_eq!(r.light_phase(), Some(harvest::LightPhase::Night));
+        let (resp, out) = r.handle(1, &Request::HarvestTarget("node_test".to_string()));
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(
+            out.len(),
+            2,
+            "TargetHarvested notice plus a guaranteed drop"
+        );
+        assert!(matches!(out[1].notice, Notice::WorldItemDropped { .. }));
+    }
+
+    #[test]
+    fn active_phase_gating_never_fires_on_a_realm_with_no_day_night_cycle() {
+        // day_length_epochs left at its default (0): light_phase() is
+        // None, so a node naming an active_phase is never blocked by it —
+        // only a realm that actually configures a cycle enforces this.
+        let mut r = realm()
+            .with_resource_nodes(one_resource_node_table_with_phase(Some(
+                harvest::LightPhase::Night,
+            )))
+            .with_loot_tables(wolf_loot_table(1.0));
+        assert_eq!(r.light_phase(), None);
+        put(&mut r, 1, FAR);
+        insert_harvest_node(&mut r, "node_test", FAR);
+        let (resp, out) = r.handle(1, &Request::HarvestTarget("node_test".to_string()));
+        assert_eq!(resp, Response::Ok);
+        assert_eq!(
+            out.len(),
+            2,
+            "TargetHarvested notice plus a guaranteed drop"
+        );
     }
 
     #[test]

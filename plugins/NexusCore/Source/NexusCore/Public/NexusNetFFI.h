@@ -155,6 +155,11 @@ extern "C"
          * kill's loot roll.
          */
         NEXUS_NET_EVENT_TARGET_HARVESTED = 29,
+        /**
+         * This realm's light-cycle phase changed (seen realm-wide):
+         * code = the new phase, a NEXUS_NET_LIGHT_PHASE_* value.
+         */
+        NEXUS_NET_EVENT_LIGHT_PHASE_CHANGED = 30,
     };
 
     enum : uint32_t
@@ -197,6 +202,12 @@ extern "C"
         NEXUS_NET_LOOT_RULE_FREE_FOR_ALL = 0,
         NEXUS_NET_LOOT_RULE_ROUND_ROBIN = 1,
         NEXUS_NET_LOOT_RULE_LEADER_DECIDES = 2,
+    };
+
+    enum : uint32_t
+    {
+        NEXUS_NET_LIGHT_PHASE_DAY = 0,
+        NEXUS_NET_LIGHT_PHASE_NIGHT = 1,
     };
 
     /** For nexus_net_encode_resolve_hit's damage_type argument. */
