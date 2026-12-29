@@ -10,7 +10,7 @@ use crate::{step, CharacterState, CollisionWorld, MoveInput, MoveMode, MoveParam
 pub struct NexusCharacterState {
     pub position: [f32; 3],
     pub velocity: [f32; 3],
-    /// 0 walking, 1 falling.
+    /// 0 walking, 1 falling, 2 gliding.
     pub mode: u8,
 }
 
@@ -21,6 +21,9 @@ pub struct NexusMoveInput {
     pub direction: [f32; 2],
     /// Non-zero when jump was pressed this tick.
     pub jump: u8,
+    /// Non-zero when jump is held this tick (gliding only — see
+    /// `MoveInput::glide_held`).
+    pub glide_held: u8,
 }
 
 /// Reads a collision document. Returns null if it is not valid; free the
@@ -105,10 +108,10 @@ pub unsafe extern "C" fn nexus_physics_step(
     let before = CharacterState {
         position: state.position,
         velocity: state.velocity,
-        mode: if state.mode == 1 {
-            MoveMode::Falling
-        } else {
-            MoveMode::Walking
+        mode: match state.mode {
+            1 => MoveMode::Falling,
+            2 => MoveMode::Gliding,
+            _ => MoveMode::Walking,
         },
     };
     let after = step(
@@ -118,6 +121,7 @@ pub unsafe extern "C" fn nexus_physics_step(
         &MoveInput {
             direction: input.direction,
             jump: input.jump != 0,
+            glide_held: input.glide_held != 0,
         },
         dt,
     );
@@ -150,6 +154,7 @@ mod tests {
             let input = NexusMoveInput {
                 direction: [1.0, 0.0],
                 jump: 0,
+                glide_held: 0,
             };
             for _ in 0..30 {
                 assert!(nexus_physics_step(

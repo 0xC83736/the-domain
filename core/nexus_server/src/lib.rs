@@ -1643,6 +1643,9 @@ impl RealmState {
                 let input = MoveInput {
                     direction: [BOT_PACE * dir[0] / len, BOT_PACE * dir[1] / len],
                     jump: false,
+                    // Bots never glide: nothing drives a bot's glide intent,
+                    // and Verdance's own realm doesn't exist yet either.
+                    glide_held: false,
                 };
                 p.sim = nexus_physics::step(world, &self.def.character, &p.sim, &input, dt);
             }
@@ -1655,7 +1658,7 @@ impl RealmState {
                 } else {
                     p.state.yaw
                 },
-                flags: if p.sim.mode == MoveMode::Falling {
+                flags: if p.sim.mode != MoveMode::Walking {
                     MOVE_AIRBORNE
                 } else {
                     0
@@ -2072,6 +2075,12 @@ impl RealmState {
             let input = MoveInput {
                 direction: f.direction(),
                 jump: f.jump,
+                // `InputFrame` has no glide bit on the wire yet — gliding
+                // is scaffolded in `nexus_physics` only so far
+                // (`verdance-realm-system.md` §9 step 1); wiring a real
+                // held-glide intent through `player_moved` is its own
+                // later step.
+                glide_held: false,
             };
             p.sim = nexus_physics::step(world, params, &p.sim, &input, dt);
         }
@@ -3021,7 +3030,7 @@ impl Realm for RealmState {
                     pos: sim.position,
                     vel: sim.velocity,
                     yaw: p.state.yaw,
-                    flags: if sim.mode == MoveMode::Falling {
+                    flags: if sim.mode != MoveMode::Walking {
                         MOVE_AIRBORNE
                     } else {
                         0
@@ -6017,6 +6026,7 @@ mod sim_tests {
             let input = MoveInput {
                 direction: f.direction(),
                 jump,
+                glide_held: false,
             };
             self.sim = nexus_physics::step(world, &self.params, &self.sim, &input, DT);
             self.frames.push(f);
@@ -6028,7 +6038,7 @@ mod sim_tests {
                     pos,
                     vel: self.sim.velocity,
                     yaw: 0.0,
-                    flags: if self.sim.mode == MoveMode::Falling {
+                    flags: if self.sim.mode != MoveMode::Walking {
                         MOVE_AIRBORNE
                     } else {
                         0

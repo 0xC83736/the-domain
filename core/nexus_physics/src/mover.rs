@@ -47,6 +47,31 @@ pub struct MoveParams {
     pub max_step_height: f32,
     /// Cosine of the steepest walkable slope.
     pub walkable_floor_z: f32,
+    /// Whether this realm's character can glide at all (Verdance; off for
+    /// every other realm by default). `verdance-realm-system.md` §3 — a
+    /// held-fall state, not a tuned `Falling` the way Regolith's jetpack
+    /// hops are, since it needs a controlled descent rate *and* full
+    /// lateral authority for as long as the hold lasts, which `Falling`'s
+    /// existing knobs can't express without making every other realm's
+    /// fall physics configurable in ways nothing else needs.
+    #[serde(default)]
+    pub glide_enabled: bool,
+    /// Clamped vertical descent speed while gliding, cm/s (positive —
+    /// subtracted from height each second, unlike `gravity_z` which is
+    /// an acceleration). Only read when `glide_enabled`.
+    #[serde(default)]
+    pub glide_descent_rate: f32,
+    /// Lateral speed cap while gliding, cm/s — can exceed `max_walk_speed`,
+    /// since a glide is meant to cover ground fast. Only read when
+    /// `glide_enabled`.
+    #[serde(default)]
+    pub glide_max_speed: f32,
+    /// Lateral steering authority while gliding, same units/shape as
+    /// `air_control` but deliberately its own field: a glide is meant to
+    /// give near-full steering, which would be a strange default to also
+    /// apply to an ordinary unheld fall. Only read when `glide_enabled`.
+    #[serde(default)]
+    pub glide_air_control: f32,
 }
 
 impl Default for MoveParams {
@@ -69,6 +94,10 @@ impl Default for MoveParams {
             terminal_velocity: 4000.0,
             max_step_height: 45.0,
             walkable_floor_z: 0.71,
+            glide_enabled: false,
+            glide_descent_rate: 0.0,
+            glide_max_speed: 0.0,
+            glide_air_control: 0.0,
         }
     }
 }
@@ -79,6 +108,9 @@ pub enum MoveMode {
     #[default]
     Walking = 0,
     Falling = 1,
+    /// A held-fall state only entered where `MoveParams::glide_enabled`
+    /// — see `verdance-realm-system.md` §3.
+    Gliding = 2,
 }
 
 /// Where a character is and how it is moving.
@@ -98,6 +130,11 @@ pub struct MoveInput {
     pub direction: [f32; 2],
     /// Jump pressed this tick.
     pub jump: bool,
+    /// Jump held this tick (as opposed to `jump`, which the mover also
+    /// reads as a fresh press to trigger a takeoff). Entering/staying in
+    /// `MoveMode::Gliding` while airborne reads this, never `jump` —
+    /// see `verdance-realm-system.md` §3.1/§3.3.
+    pub glide_held: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -170,6 +207,17 @@ pub fn step(
         m.mode = MoveMode::Falling;
         m.floor = None;
     }
+    // Gliding is a held state entered/left only from `Falling` — never
+    // trusted directly from `state.mode` or granted to a realm whose
+    // `MoveParams` doesn't allow it (`glide_enabled` false means this
+    // check can never fire, so a non-Verdance realm's character can
+    // never reach `Gliding` regardless of what `glide_held` claims).
+    // See `verdance-realm-system.md` §3.3.
+    if m.mode == MoveMode::Falling && input.glide_held && params.glide_enabled {
+        m.mode = MoveMode::Gliding;
+    } else if m.mode == MoveMode::Gliding && (!input.glide_held || !params.glide_enabled) {
+        m.mode = MoveMode::Falling;
+    }
 
     let mut remaining = dt;
     let mut iterations = 0;
@@ -186,6 +234,7 @@ pub fn step(
         let unused = match m.mode {
             MoveMode::Walking => m.walk(tick),
             MoveMode::Falling => m.fall(tick),
+            MoveMode::Gliding => m.glide(tick),
         };
         remaining += unused;
     }
@@ -279,8 +328,14 @@ impl Mover<'_> {
     }
 
     /// Unreal's `CalcVelocity` for the horizontal velocity.
-    fn calc_velocity(&mut self, dt: f32, accel: Vector, friction: f32, braking_decel: f32) {
-        let max_speed = self.p.max_walk_speed;
+    fn calc_velocity(
+        &mut self,
+        dt: f32,
+        accel: Vector,
+        friction: f32,
+        braking_decel: f32,
+        max_speed: f32,
+    ) {
         let max_input_speed = max_speed * self.analog;
         let zero_accel = accel.length_squared() < 1.0e-8;
         let over_max = self.vel.length_squared() > (max_speed * 1.01).powi(2);
@@ -365,6 +420,7 @@ impl Mover<'_> {
             accel,
             self.p.ground_friction,
             self.p.braking_deceleration_walking,
+            self.p.max_walk_speed,
         );
         let old = self.pos;
         let delta = self.vel * dt;
@@ -555,6 +611,7 @@ impl Mover<'_> {
             accel,
             self.p.falling_lateral_friction,
             self.p.braking_deceleration_falling,
+            self.p.max_walk_speed,
         );
         self.vel.z = old_vel.z;
 
@@ -573,6 +630,63 @@ impl Mover<'_> {
 
         // Slide along what was hit; the velocity follows the slide, as in
         // Unreal, so a slope can't launch the character upward.
+        let left = 1.0 - hit.fraction;
+        let slide = self.slide_vector(delta, left, hit.normal, false);
+        if left * dt > KINDA_SMALL {
+            let along = slide / (left * dt);
+            self.vel = Vector::new(along.x, along.y, along.z.min(self.vel.z.max(0.0)));
+        }
+        if let Some(h2) = self.slide(delta, left, &hit, false) {
+            if self.is_landing_spot(&h2) {
+                return self.land(0.0);
+            }
+            let into = self.vel.dot(h2.normal);
+            if into < 0.0 {
+                self.vel -= h2.normal * into;
+            }
+        }
+        0.0
+    }
+
+    /// One gliding tick; returns time left over after landing. Shares
+    /// `fall`'s structure (lateral control, sweep, slide, land-detection)
+    /// but swaps gravity-driven vertical acceleration for a clamped
+    /// descent rate and uses the glide-specific lateral cap/control
+    /// instead of `air_control`/`max_walk_speed` — `verdance-realm-system.md`
+    /// §3.2/§3.3. Entry/exit between this and `Falling` is decided by the
+    /// caller (`step`), never here.
+    fn glide(&mut self, dt: f32) -> f32 {
+        let old_vel = self.vel;
+
+        let mut accel = horizontal(self.accel);
+        if accel.length_squared() > 0.0 {
+            accel *= self.p.glide_air_control.clamp(0.0, 1.0);
+        }
+        self.vel.z = 0.0;
+        self.calc_velocity(
+            dt,
+            accel,
+            self.p.falling_lateral_friction,
+            self.p.braking_deceleration_falling,
+            self.p.glide_max_speed,
+        );
+        self.vel.z = old_vel.z;
+
+        // Clamped descent, not acceleration: ease the vertical speed
+        // toward `-glide_descent_rate` over the tick rather than snapping
+        // to it, so entering a glide still feels continuous.
+        let target_z = -self.p.glide_descent_rate.max(0.0);
+        let ease = (dt * 4.0).min(1.0);
+        self.vel.z += (target_z - self.vel.z) * ease;
+
+        let delta = (old_vel + self.vel) * 0.5 * dt;
+        let Some(hit) = self.sweep_move(delta) else {
+            return 0.0;
+        };
+        if self.is_landing_spot(&hit) {
+            return self.land(dt * (1.0 - hit.fraction));
+        }
+
         let left = 1.0 - hit.fraction;
         let slide = self.slide_vector(delta, left, hit.normal, false);
         if left * dt > KINDA_SMALL {
@@ -644,6 +758,7 @@ mod tests {
     const FORWARD: MoveInput = MoveInput {
         direction: [1.0, 0.0],
         jump: false,
+        glide_held: false,
     };
 
     #[test]
@@ -698,6 +813,7 @@ mod tests {
         let diagonal = MoveInput {
             direction: [std::f32::consts::FRAC_1_SQRT_2; 2],
             jump: false,
+            glide_held: false,
         };
         let s = run(&w, &p, standing(&p, 0.0, 0.0, 0.0), diagonal, 2.0);
         assert!(
@@ -806,6 +922,7 @@ mod tests {
             let jump = MoveInput {
                 direction: [0.0, 0.0],
                 jump: true,
+                glide_held: false,
             };
             let mut s = start;
             let mut top = s.position[2];
@@ -862,6 +979,7 @@ mod tests {
         let jump = MoveInput {
             direction: [0.0, 0.0],
             jump: true,
+            glide_held: false,
         };
         let mut s = standing(&p, 0.0, 0.0, 0.0);
         let mut top = 0.0f32;
@@ -931,5 +1049,105 @@ mod tests {
         assert!(w.is_empty());
         let s = step(&w, &p, &s, &MoveInput::default(), DT);
         assert_eq!(s.mode, MoveMode::Falling);
+    }
+
+    const GLIDE: MoveInput = MoveInput {
+        direction: [1.0, 0.0],
+        jump: false,
+        glide_held: true,
+    };
+
+    fn glide_params() -> MoveParams {
+        MoveParams {
+            glide_enabled: true,
+            glide_descent_rate: 200.0,
+            glide_max_speed: 900.0,
+            glide_air_control: 1.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn glides_only_from_falling_and_only_when_glide_enabled() {
+        // A platform 300 cm up, ending at x = 200 (same ledge as
+        // `walks_off_a_ledge_and_falls`).
+        let shelf = r#",{"actor":"Shelf","box":{"centre":[-800,0,150],"half":[1000,1000,150]}}"#;
+        let w = CollisionWorld::from_json(&floor_json(shelf)).unwrap();
+        let p = glide_params();
+
+        // Standing on the platform: glide_held does nothing while grounded.
+        let s = run(&w, &p, standing(&p, 0.0, 0.0, 300.0), GLIDE, 0.1);
+        assert_eq!(s.mode, MoveMode::Walking, "{s:?}");
+
+        // Without glide_enabled, walking off the ledge while holding glide
+        // never leaves Falling.
+        let np = MoveParams::default();
+        let s = run(&w, &np, standing(&np, 0.0, 0.0, 300.0), GLIDE, 0.6);
+        assert_eq!(s.mode, MoveMode::Falling, "{s:?}");
+    }
+
+    #[test]
+    fn glide_held_in_midair_enters_and_releasing_it_returns_to_falling() {
+        let shelf = r#",{"actor":"Shelf","box":{"centre":[-800,0,150],"half":[1000,1000,150]}}"#;
+        let w = CollisionWorld::from_json(&floor_json(shelf)).unwrap();
+        let p = glide_params();
+
+        // Walk off the ledge while holding glide: Falling becomes Gliding.
+        let s = run(&w, &p, standing(&p, 0.0, 0.0, 300.0), GLIDE, 0.6);
+        assert_eq!(s.mode, MoveMode::Gliding, "{s:?}");
+
+        // Releasing glide_held mid-air returns to ordinary Falling, not
+        // Walking, since there is no floor underneath.
+        let s = step(&w, &p, &s, &MoveInput::default(), DT);
+        assert_eq!(s.mode, MoveMode::Falling, "{s:?}");
+    }
+
+    #[test]
+    fn glide_descent_rate_is_clamped_and_lateral_speed_caps_at_glide_max_speed() {
+        // Open air, far above any floor.
+        let w = CollisionWorld::from_json(&floor_json("")).unwrap();
+        let p = glide_params();
+        let s0 = CharacterState {
+            position: [0.0, 0.0, 100_000.0],
+            mode: MoveMode::Gliding,
+            ..Default::default()
+        };
+        let s = run(&w, &p, s0, GLIDE, 4.0);
+        assert_eq!(s.mode, MoveMode::Gliding, "{s:?}");
+        assert!(
+            (s.velocity[2] - -p.glide_descent_rate).abs() < 1.0,
+            "descent settled at {}, expected {}",
+            s.velocity[2],
+            -p.glide_descent_rate
+        );
+        let lateral = s.velocity[0].hypot(s.velocity[1]);
+        assert!(
+            (lateral - p.glide_max_speed).abs() < 1.0,
+            "lateral speed {lateral}, expected {}",
+            p.glide_max_speed
+        );
+    }
+
+    #[test]
+    fn gliding_into_the_floor_lands_like_falling() {
+        let w = CollisionWorld::from_json(&floor_json("")).unwrap();
+        let p = glide_params();
+        let s0 = CharacterState {
+            position: [0.0, 0.0, 2000.0],
+            mode: MoveMode::Gliding,
+            ..Default::default()
+        };
+        // No lateral input: a straight-down glide onto the floor, so the
+        // lateral cap (tested separately above) doesn't carry it past the
+        // (finite) floor's edge before it lands.
+        let straight_down = MoveInput {
+            direction: [0.0, 0.0],
+            jump: false,
+            glide_held: true,
+        };
+        let s = run(&w, &p, s0, straight_down, 15.0);
+        assert_eq!(s.mode, MoveMode::Walking, "{s:?}");
+        let feet = s.position[2] - p.capsule_half_height;
+        assert!((feet - 2.15).abs() < 0.6, "feet at {feet}");
     }
 }
