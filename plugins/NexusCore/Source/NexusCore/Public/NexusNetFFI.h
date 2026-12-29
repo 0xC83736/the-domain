@@ -147,6 +147,14 @@ extern "C"
          * loot roll.
          */
         NEXUS_NET_EVENT_CHEST_OPENED = 28,
+        /**
+         * A harvest target (flora node or creature) was harvested (seen
+         * by everyone near enough to have seen it): text = the target's
+         * instance id. Whether anything dropped, and what, comes as a
+         * separate WORLD_ITEM_DROPPED event, same as a chest open or a
+         * kill's loot roll.
+         */
+        NEXUS_NET_EVENT_TARGET_HARVESTED = 29,
     };
 
     enum : uint32_t
@@ -273,7 +281,8 @@ extern "C"
          * UTF-8, NUL-terminated (cut short if needed). CONNECTED: the
          * realm. DISCONNECTED and REFUSED: the reason. CELL_CLAIMED and
          * CLAIM_RELEASED: the zone. HIT_RESOLVED (lethal only): the loot
-         * table id. CHEST_OPENED: the chest id.
+         * table id. CHEST_OPENED: the chest id. TARGET_HARVESTED: the
+         * harvest target's instance id.
          */
         char text[NEXUS_NET_TEXT_BYTES];
     };
@@ -430,6 +439,17 @@ extern "C"
      * length, 0 if chest_id is bad or out is too small.
      */
     size_t nexus_net_encode_open_chest(const char* chest_id, uint8_t* out, size_t cap);
+
+    /**
+     * Encodes a HarvestTarget request: harvests the placed flora node or
+     * creature named target_id. The server answers with a plain OK event
+     * (even if nothing dropped), or REFUSED if the target is unknown,
+     * hasn't respawned yet, or out of reach; any item it awards arrives
+     * separately as a WORLD_ITEM_DROPPED event, and every nearby client
+     * also gets a TARGET_HARVESTED event. Returns its length, 0 if
+     * target_id is bad or out is too small.
+     */
+    size_t nexus_net_encode_harvest_target(const char* target_id, uint8_t* out, size_t cap);
 
     /**
      * Records one frame of input after the character moved with it: the

@@ -124,6 +124,10 @@ pub enum DropSource {
     CraftingOverflow,
     /// A mining-system dig yield (mining-building-system.md §3/§11).
     Mined,
+    /// A gathering-system harvest — a flora node or a creature
+    /// (`gathering-harvesting-system.md` §3). Metadata only, same as
+    /// every other variant here: this crate never branches on it.
+    Harvested,
 }
 
 /// Who may pick up a fresh drop, and until when (design doc §4.2).

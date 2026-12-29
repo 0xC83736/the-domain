@@ -29,7 +29,13 @@
 //!                  real item/enemy instead of silently yielding or
 //!                  spawning nothing. `loot_tables`/`chests` are
 //!                  installed independently via `RealmState::with_loot_tables`/
-//!                  `with_chests`
+//!                  `with_chests`. `nodes`/`creatures`
+//!                  (gathering-harvesting-system.md) follow the identical
+//!                  pattern: each section's own `node_defs`/`creature_defs`
+//!                  (if any) install via `RealmState::with_resource_nodes`/
+//!                  `with_creatures` before that section's placements run,
+//!                  so a harvest resolves to a real loot table instead of
+//!                  silently finding no catalog entry
 //! --skill-tree-file F  optional override of the global skill tree
 //!                  (JSON, a bare array of `nexus_progression::SkillNodeDef`
 //!                  — see `nexus_server::builtin_skill_tree`). Unlike
@@ -61,8 +67,9 @@ use nexus_claims::OreTable;
 use nexus_combat::EnemyTable;
 use nexus_net::{NetServer, DEV_KEY};
 use nexus_server::{
-    builtin_collision, chest::ChestTable, default_data_dir, loot::LootTable, CollisionWorld,
-    RealmDef, RealmState, WorldgenDef, DEFAULT_INTEREST_RADIUS,
+    builtin_collision, chest::ChestTable, default_data_dir, harvest::CreatureTable,
+    harvest::ResourceNodeTable, loot::LootTable, CollisionWorld, RealmDef, RealmState, WorldgenDef,
+    DEFAULT_INTEREST_RADIUS,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -266,6 +273,48 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("--worldgen-file: chests: {e}"))?,
             );
             println!("nexus_server: worldgen placed {n} chest(s)");
+        }
+        if let Some(nodes) = &wg.nodes {
+            if !nodes.node_defs.is_empty() {
+                let n = nodes.node_defs.len();
+                realm = realm.with_resource_nodes(
+                    ResourceNodeTable::build(
+                        nodes
+                            .node_defs
+                            .iter()
+                            .cloned()
+                            .map(|e| (e.id, e.node))
+                            .collect(),
+                    )
+                    .map_err(|e| format!("--worldgen-file: node_defs: {e}"))?,
+                );
+                println!("nexus_server: worldgen installed {n} resource node definition(s)");
+            }
+            let n = realm
+                .populate_harvest_nodes(wg.seed, &nodes.bounds, &nodes.recipes)
+                .map_err(|e| format!("--worldgen-file: node recipes: {e}"))?;
+            println!("nexus_server: worldgen placed {n} harvest node(s)");
+        }
+        if let Some(creatures) = &wg.creatures {
+            if !creatures.creature_defs.is_empty() {
+                let n = creatures.creature_defs.len();
+                realm = realm.with_creatures(
+                    CreatureTable::build(
+                        creatures
+                            .creature_defs
+                            .iter()
+                            .cloned()
+                            .map(|e| (e.id, e.creature))
+                            .collect(),
+                    )
+                    .map_err(|e| format!("--worldgen-file: creature_defs: {e}"))?,
+                );
+                println!("nexus_server: worldgen installed {n} creature definition(s)");
+            }
+            let n = realm
+                .populate_harvest_creatures(wg.seed, &creatures.bounds, &creatures.recipe)
+                .map_err(|e| format!("--worldgen-file: creature recipe: {e}"))?;
+            println!("nexus_server: worldgen placed {n} harvest creature(s)");
         }
     }
     let mut realm = realm.with_bots(bots, centre);
