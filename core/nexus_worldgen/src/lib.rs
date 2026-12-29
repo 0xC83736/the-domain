@@ -29,11 +29,21 @@
 //!   gap this crate was blocking, closed as a pure selection algorithm the
 //!   caller feeds into `nexus_claims::ClaimStore::register_deposit` and
 //!   `nexus_server::RealmState::spawn_npc`.
+//! - [`harvest`]: `gathering-harvesting-system.md`'s per-realm half —
+//!   deterministic flora-node and creature-spawn selection, same
+//!   catalog-agnostic discipline as [`population`]. The catalog types
+//!   (`ResourceNodeDef`/`CreatureDef`) this module's opaque ids resolve
+//!   against live in `nexus_server`, same split as `OreDef`/`EnemyDef`.
 
+pub mod harvest;
 pub mod manifest;
 pub mod population;
 pub mod terrain;
 
+pub use harvest::{
+    generate_creature_spawns, generate_node_placements, CreatureSpawnPlacement,
+    CreatureSpawnRecipe, NodePlacement, NodePlacementRecipe,
+};
 pub use manifest::{
     AtmosphereKind, AuthoringTier, BiomePaletteDef, FastTravelPointDef, HazardZoneDef,
     ManifestError, PhysicsProfileDef, PopulationTableRef, RealmManifestDef,
