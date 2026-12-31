@@ -20,10 +20,15 @@
 //! caller resolves a pool id to a real table before calling in.
 //!
 //! Module map:
-//! - [`manifest`]: `RealmManifestDef` and the realm-identity data it carries.
+//! - [`manifest`]: `RealmManifestDef` and the realm-identity data it carries,
+//!   now including [`manifest::BiomeMaterialRule`] — a height/slope → UE5
+//!   material-slot rule (`cinderreach-terrain-texture-generation.md` §5),
+//!   deliberately data-only: no per-voxel material channel exists anywhere
+//!   in `nexus_world`, and this doesn't add one (see that doc's §3 for why).
 //! - [`terrain`]: recipe-driven heightfield + feature-stamp generation,
 //!   writing into the same `nexus_world::Zone` storage a hand-authored
-//!   realm already uses.
+//!   realm already uses. [`terrain::TerrainRecipe::volcanic_caldera`] is
+//!   Cinderreach's recipe — ridged terrain plus three caldera bowls.
 //! - [`population`]: deterministic ore-vein and NPC-spawn-point selection
 //!   over a realm's cells/area — the long-standing "ore-yield chokepoint"
 //!   gap this crate was blocking, closed as a pure selection algorithm the
@@ -45,8 +50,9 @@ pub use harvest::{
     CreatureSpawnRecipe, NodePlacement, NodePlacementRecipe,
 };
 pub use manifest::{
-    AtmosphereKind, AuthoringTier, BiomePaletteDef, FastTravelPointDef, HazardZoneDef,
-    ManifestError, PhysicsProfileDef, PopulationTableRef, RealmManifestDef,
+    AtmosphereKind, AuthoringTier, BiomeMaterialRule, BiomePaletteDef, FastTravelPointDef,
+    HazardZoneDef, ManifestError, MaterialHeightBand, MaterialRuleError, PhysicsProfileDef,
+    PopulationTableRef, RealmManifestDef,
 };
 pub use population::{
     generate_ore_deposits, generate_spawn_points, AreaBounds, CellBounds, OreDepositPlacement,
