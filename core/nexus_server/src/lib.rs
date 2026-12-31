@@ -175,7 +175,8 @@ pub use nexus_physics::{CollisionWorld, MoveParams};
 
 use nexus_claims::{CellId, ClaimError, ClaimStore, OreTable, DEFAULT_UPKEEP_GRACE_EPOCHS};
 use nexus_combat::{
-    CombatError, CombatStore, EnemyId, EnemyTable, HitContext, NpcInstanceId, WeaponHit,
+    detection_profile_for_enemy, resolve_detection_check, CombatError, CombatStore, EnemyId,
+    EnemyTable, HitContext, NpcInstanceId, StealthProfile, WeaponHit,
 };
 use nexus_economy::{EconomyError, Ledger};
 use nexus_equipment::{
@@ -818,6 +819,15 @@ pub struct RealmState {
     /// Monotonic counter behind every generated
     /// [`Self::harvest_instances`] key, so two placements never collide.
     harvest_instance_seq: u64,
+    /// Which player, if any, each NPC instance is currently aggroed onto
+    /// (`stealth-detection-system.md` §5's `resolve_detection_check`,
+    /// wired in at ADR-029). Absent from the map means idle/patrol — no
+    /// separate `BehaviorTier` state machine exists yet (see this
+    /// module's doc comment on [`Self::update_npc_aggro`] for what that
+    /// means today). Ephemeral, like [`Self::players`]: not persisted,
+    /// rebuilt from nothing (empty) on restart, same as every spawned
+    /// [`NpcInstance`][nexus_combat::NpcInstance] itself already is.
+    npc_targets: HashMap<NpcInstanceId, PlayerId>,
     /// Players who have reported a move.
     players: HashMap<PlayerId, Player>,
     radius: u32,
@@ -1019,6 +1029,7 @@ impl RealmState {
             creatures: harvest::CreatureTable::default(),
             harvest_instances: HashMap::new(),
             harvest_instance_seq: 0,
+            npc_targets: HashMap::new(),
             players: HashMap::new(),
             radius: DEFAULT_INTEREST_RADIUS,
             clock: 0.0,
@@ -1954,6 +1965,99 @@ impl RealmState {
             _ => (String::new(), [0; 3]),
         });
         entered
+    }
+
+    /// Checks every spawned NPC instance near `player`'s current position
+    /// — or, if already aggroed on `player`, regardless of distance, so
+    /// walking far enough away to leave the AOI radius still de-aggroes
+    /// it rather than leaving it stuck — against [`resolve_detection_check`]
+    /// (`stealth-detection-system.md` §5, wired in at ADR-029 to drive
+    /// `combat-npc-encounter-system.md` §3's Idle/Patrol→Aggro transition)
+    /// and updates [`Self::npc_targets`] accordingly, returning any
+    /// `NpcAggroed`/`NpcLostAggro` notices this produced. Called from
+    /// [`Self::player_moved`] — there's no NPC AI tick loop yet, so this
+    /// runs only when a player's own position changes, never on a timer
+    /// and never for any other player's movement.
+    ///
+    /// Known v1 limitations, named rather than silently accepted
+    /// (matching this project's "say what's deliberately not built"
+    /// discipline — see ADR-028's stealth scaffold and ADR-029 itself):
+    /// - An NPC already aggroed onto some player is never offered a
+    ///   different target: only the player it's aggroed on can trigger
+    ///   its de-aggro check (by moving again). A second player wandering
+    ///   into range doesn't contest or refresh that aggro, and an NPC
+    ///   whose target disconnects without moving again stays aggroed
+    ///   forever (no player-left hook exists yet either).
+    /// - Every player presents [`StealthProfile::UNSTEALTHED`] to every
+    ///   NPC: no `Player` field yet carries a real stealth profile,
+    ///   because no equipment-component store exists to derive
+    ///   `movement_stealth_mult`/`equipment_stealth_mult`/`noise_spike`
+    ///   from (`stealth-detection-system.md`'s own open decisions). Every
+    ///   player looks identical to every NPC today.
+    /// - NPCs are omnidirectional observers: [`detection_profile_for_enemy`]
+    ///   sets `sight_cone_angle: 0.0` (content-authored facing isn't
+    ///   modeled yet), so the `observer_forward` passed here is an
+    ///   arbitrary non-zero vector, never actually consulted by
+    ///   [`resolve_detection_check`].
+    /// - `current_tick` is `self.clock` (continuous seconds) truncated to
+    ///   `u64`, not a real per-tick counter — harmless today, since
+    ///   `StealthProfile::UNSTEALTHED` has no `temporary_override` or
+    ///   `noise_spike` for a tick value to ever matter against, but worth
+    ///   revisiting once either exists on a real player stealth profile.
+    fn update_npc_aggro(&mut self, player: PlayerId) -> Vec<Outgoing> {
+        let Some(p) = self.players.get(&player) else {
+            return Vec::new();
+        };
+        let pos = p.sim.position;
+        let chunk = p.chunk;
+        let radius = self.radius;
+        let current_tick = self.clock as u64;
+        let enemies = self.combat.enemies();
+        let mut out = Vec::new();
+        for npc in self.combat.instances() {
+            let aggroed_on_this_player = self.npc_targets.get(&npc.instance_id) == Some(&player);
+            // AOI-scoped for a fresh aggro (avoids scanning every NPC in
+            // the realm on every move), but an NPC already aggroed on
+            // this player is always re-checked regardless of distance —
+            // otherwise walking far enough away to leave the interest
+            // radius would leave it stuck aggroed forever instead of
+            // de-aggroing.
+            if !aggroed_on_this_player && !npc.chunk.within(chunk, radius) {
+                continue;
+            }
+            let Some(detection) = detection_profile_for_enemy(enemies, npc.enemy_id) else {
+                continue;
+            };
+            let detected = resolve_detection_check(
+                &detection,
+                npc.pos,
+                [1.0, 0.0, 0.0],
+                &StealthProfile::UNSTEALTHED,
+                pos,
+                current_tick,
+            );
+            if detected && !self.npc_targets.contains_key(&npc.instance_id) {
+                self.npc_targets.insert(npc.instance_id, player);
+                out.push(Outgoing {
+                    to: self.audience(npc.chunk),
+                    notice: Notice::NpcAggroed {
+                        instance: npc.instance_id,
+                        enemy_id: npc.enemy_id,
+                        target: player,
+                    },
+                });
+            } else if !detected && aggroed_on_this_player {
+                self.npc_targets.remove(&npc.instance_id);
+                out.push(Outgoing {
+                    to: self.audience(npc.chunk),
+                    notice: Notice::NpcLostAggro {
+                        instance: npc.instance_id,
+                        enemy_id: npc.enemy_id,
+                    },
+                });
+            }
+        }
+        out
     }
 
     fn edit_terrain(&mut self, player: PlayerId, edit: &TerrainEdit) -> (Response, Vec<Outgoing>) {
@@ -3001,6 +3105,7 @@ impl Realm for RealmState {
         }
     }
 
+
     fn tick(&mut self, dt: Duration) {
         let dt = dt.as_secs_f32();
         self.clock += f64::from(dt);
@@ -3035,7 +3140,9 @@ impl Realm for RealmState {
                     budget: 0.0,
                 },
             );
-            return Ok(self.entered(player, None, now));
+            let mut out = self.entered(player, None, now);
+            out.extend(self.update_npc_aggro(player));
+            return Ok(out);
         };
         let before = p.chunk;
 
@@ -3080,7 +3187,9 @@ impl Realm for RealmState {
                 p.accepted_at = self.clock;
                 p.chunk = ChunkCoord::from_world(accepted.pos);
                 self.players.insert(player, p);
-                Ok(self.entered(player, Some(before), p.chunk))
+                let mut out = self.entered(player, Some(before), p.chunk);
+                out.extend(self.update_npc_aggro(player));
+                Ok(out)
             }
             Err(sim) => {
                 self.corrections += 1;
@@ -3519,6 +3628,48 @@ mod tests {
         );
         // Not lethal: no despawn notice goes out.
         assert!(out.is_empty());
+    }
+
+    /// `update_npc_aggro` (ADR-029): a player walking into and back out
+    /// of an NPC's `aggro_range_cm` aggroes and de-aggroes it, driven
+    /// purely by the player's own moves (no AI tick loop exists yet).
+    #[test]
+    fn moving_into_an_npcs_detection_radius_aggroes_it_and_moving_back_out_deaggroes_it() {
+        let mut r = realm().with_enemies(one_enemy());
+        let npc = r
+            .spawn_npc(1, ChunkCoord::from_world(NEAR), NEAR)
+            .expect("enemy 1 exists");
+
+        // Placed far away first: outside the 1000cm aggro_range_cm, so
+        // no aggro notice yet.
+        let out = put(&mut r, 1, FAR);
+        assert!(!out
+            .iter()
+            .any(|o| matches!(o.notice, Notice::NpcAggroed { .. })));
+
+        // Walks to 500cm from the NPC — inside its aggro_range_cm.
+        let out = put(&mut r, 1, [500.0, 0.0, 0.0]);
+        assert!(out.iter().any(|o| matches!(
+            o.notice,
+            Notice::NpcAggroed { instance, enemy_id: 1, target: 1 } if instance == npc
+        )));
+
+        // A second move while still in range doesn't re-fire the notice
+        // (already aggroed on this exact player).
+        let out = put(&mut r, 1, [600.0, 0.0, 0.0]);
+        assert!(!out
+            .iter()
+            .any(|o| matches!(o.notice, Notice::NpcAggroed { .. })));
+
+        // Walks back out of range: the same move de-aggroes it. (A long
+        // tick first, so the implausibly large jump back to FAR is
+        // accepted rather than refused as a teleport.)
+        r.tick(Duration::from_secs(1_000));
+        let out = put(&mut r, 1, FAR);
+        assert!(out.iter().any(|o| matches!(
+            o.notice,
+            Notice::NpcLostAggro { instance, enemy_id: 1 } if instance == npc
+        )));
     }
 
     #[test]

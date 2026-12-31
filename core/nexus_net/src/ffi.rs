@@ -119,6 +119,14 @@ pub const NEXUS_NET_EVENT_TARGET_HARVESTED: u32 = 29;
 /// This realm's light-cycle phase changed (seen realm-wide): `code` the
 /// new phase, a NEXUS_NET_LIGHT_PHASE_* value.
 pub const NEXUS_NET_EVENT_LIGHT_PHASE_CHANGED: u32 = 30;
+/// An NPC instance aggroed onto a player (seen by anyone near it):
+/// `player` the NPC instance id, `cell[0]` the enemy id, `cell[1]` the
+/// target player's id (truncated to i32, same convention
+/// PARTY_JOINED/PARTY_LEFT already use for a player id in `cell`).
+pub const NEXUS_NET_EVENT_NPC_AGGROED: u32 = 31;
+/// The opposite of NPC_AGGROED (seen by anyone near it): `player` the
+/// NPC instance id, `code` the enemy id.
+pub const NEXUS_NET_EVENT_NPC_LOST_AGGRO: u32 = 32;
 
 pub const NEXUS_NET_LIGHT_PHASE_DAY: u32 = 0;
 pub const NEXUS_NET_LIGHT_PHASE_NIGHT: u32 = 1;
@@ -506,6 +514,20 @@ impl NexusNetEvent {
                     LootRule::LeaderDecides => NEXUS_NET_LOOT_RULE_LEADER_DECIDES,
                 },
                 ..Self::new(NEXUS_NET_EVENT_PARTY_LOOT_RULE_CHANGED)
+            },
+            ClientEvent::Notice(Notice::NpcAggroed {
+                instance,
+                enemy_id,
+                target,
+            }) => Self {
+                player: *instance,
+                cell: [*enemy_id as i32, *target as i32, 0],
+                ..Self::new(NEXUS_NET_EVENT_NPC_AGGROED)
+            },
+            ClientEvent::Notice(Notice::NpcLostAggro { instance, enemy_id }) => Self {
+                player: *instance,
+                code: *enemy_id,
+                ..Self::new(NEXUS_NET_EVENT_NPC_LOST_AGGRO)
             },
             ClientEvent::Corrected { pos, vel, airborne } => Self {
                 pos: *pos,

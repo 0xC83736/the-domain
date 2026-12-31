@@ -178,6 +178,14 @@ impl CombatStore {
         self.instances.len()
     }
 
+    /// Every spawned NPC instance — the read `nexus_server`'s AOI-scoped
+    /// aggro check (ADR-029) needs to scan instances near a moved
+    /// player without a second, duplicate index of its own. No ordering
+    /// guarantee, same as `HashMap::values`.
+    pub fn instances(&self) -> impl Iterator<Item = &NpcInstance> {
+        self.instances.values()
+    }
+
     /// Not a chokepoint in the same sense as damage/kill resolution —
     /// spawn-density *enforcement* belongs to the shared spatial
     /// partition (design doc §4, "Spawn density"), which this crate
