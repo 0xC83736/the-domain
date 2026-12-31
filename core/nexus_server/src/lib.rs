@@ -661,6 +661,31 @@ pub const DIG_YIELD_TOOL_TIER: usize = 0;
 /// `CLAIM_STAKE_COST_SHARDS` and its siblings carry).
 pub const UNCLAIMED_DIG_YIELD_FRACTION: f32 = 0.25;
 
+/// `combat-npc-encounter-system.md` §9's "respawn timers" open decision
+/// — decided 31 Dec 2026: flat, not scaled with how many players are in
+/// the realm. `self.players.len()` is already available if scaling is
+/// wanted later; flat is the simpler default when nothing yet pushes
+/// toward the other option, same reasoning `UNCLAIMED_DIG_YIELD_FRACTION`
+/// and its siblings already use for an untested placeholder figure.
+/// Measured in real seconds against [`RealmState`]'s own continuous
+/// `clock`, not [`CLAIM_EPOCH_SECONDS`] (far too coarse — that unit is
+/// one real day, explicitly already flagged elsewhere as unsuitable for
+/// anything game-paced).
+pub const NPC_RESPAWN_SECONDS: f64 = 30.0;
+
+/// A kill queued to reappear as a fresh spawn once [`NPC_RESPAWN_SECONDS`]
+/// has passed — tracked only in `nexus_server` (ephemeral, not
+/// persisted, same as [`RealmState::npc_targets`]), not in `nexus_combat`:
+/// a respawn is a brand-new [`NpcInstanceId`], never the dead one come
+/// back, so there's no instance-level state for the crate itself to own.
+#[derive(Debug, Clone, Copy)]
+struct PendingRespawn {
+    enemy_id: EnemyId,
+    chunk: ChunkCoord,
+    pos: [f32; 3],
+    respawn_at: f64,
+}
+
 /// `gathering-harvesting-system.md` §8's "claimed-ground interaction"
 /// open decision — decided 29 Dec 2026, mirroring
 /// [`UNCLAIMED_DIG_YIELD_FRACTION`]'s precedent for consistency across
@@ -828,6 +853,10 @@ pub struct RealmState {
     /// rebuilt from nothing (empty) on restart, same as every spawned
     /// [`NpcInstance`][nexus_combat::NpcInstance] itself already is.
     npc_targets: HashMap<NpcInstanceId, PlayerId>,
+    /// Kills waiting to reappear as a fresh spawn (`combat-npc-encounter-system.md`
+    /// §9's respawn-timer open decision, settled at [`NPC_RESPAWN_SECONDS`]).
+    /// Drained in [`Self::tick`]. Ephemeral, same as [`Self::npc_targets`].
+    npc_respawns: Vec<PendingRespawn>,
     /// Players who have reported a move.
     players: HashMap<PlayerId, Player>,
     radius: u32,
@@ -1030,6 +1059,7 @@ impl RealmState {
             harvest_instances: HashMap::new(),
             harvest_instance_seq: 0,
             npc_targets: HashMap::new(),
+            npc_respawns: Vec::new(),
             players: HashMap::new(),
             radius: DEFAULT_INTEREST_RADIUS,
             clock: 0.0,
@@ -2060,6 +2090,28 @@ impl RealmState {
         out
     }
 
+    /// Spawns every queued [`PendingRespawn`] whose [`NPC_RESPAWN_SECONDS`]
+    /// has elapsed, as a brand-new instance at the same spot the kill
+    /// happened — never the dead instance id come back (see
+    /// [`PendingRespawn`]'s own doc comment). No notice goes out: the
+    /// original spawn never broadcast one either (nothing yet syncs NPC
+    /// existence/position to clients at all — a pre-existing gap this
+    /// doesn't widen), so a respawn is exactly as "visible" as any other
+    /// spawn is today. A spawn that fails (the realm's enemy table no
+    /// longer has this `enemy_id` — can't happen from a live kill, since
+    /// the id just came from one, but `with_enemies` could in principle
+    /// swap tables between a kill and its respawn) is silently dropped
+    /// rather than retried forever.
+    fn respawn_due_npcs(&mut self) {
+        let now = self.clock;
+        let (due, pending): (Vec<_>, Vec<_>) =
+            self.npc_respawns.drain(..).partition(|r| r.respawn_at <= now);
+        self.npc_respawns = pending;
+        for r in due {
+            let _ = self.spawn_npc(r.enemy_id, r.chunk, r.pos);
+        }
+    }
+
     fn edit_terrain(&mut self, player: PlayerId, edit: &TerrainEdit) -> (Response, Vec<Outgoing>) {
         let refuse = |reason: String| (Response::Refused { reason }, Vec::new());
         let Some(zi) = self.zones.iter().position(|z| z.def.id == edit.zone) else {
@@ -2496,6 +2548,23 @@ impl Realm for RealmState {
                                     );
                                 }
                             }
+                        }
+                        // A kill means this instance is gone for good
+                        // (`resolve_damage_event`/`resolve_kill` already
+                        // removed it from `nexus_combat`'s own store) —
+                        // any stale aggro entry for it would otherwise
+                        // never be cleared (its instance id can never
+                        // match again), and it's queued to reappear as a
+                        // fresh spawn once `NPC_RESPAWN_SECONDS` passes
+                        // (`combat-npc-encounter-system.md` §9, ADR-029).
+                        if let Some(k) = &receipt.kill {
+                            self.npc_targets.remove(target);
+                            self.npc_respawns.push(PendingRespawn {
+                                enemy_id: k.enemy_id,
+                                chunk: ChunkCoord::from_world(target_pos),
+                                pos: target_pos,
+                                respawn_at: self.clock + NPC_RESPAWN_SECONDS,
+                            });
                         }
                         let kill = receipt.kill.map(|k| {
                             let loot_owner = self.loot_owner_for(player);
@@ -3113,6 +3182,7 @@ impl Realm for RealmState {
             p.budget = (p.budget + dt).min(1.0);
         }
         self.move_bots(dt);
+        self.respawn_due_npcs();
     }
 
     fn player_moved(
@@ -3670,6 +3740,67 @@ mod tests {
             o.notice,
             Notice::NpcLostAggro { instance, enemy_id: 1 } if instance == npc
         )));
+    }
+
+    /// The farming loop this PR's respawn timer exists for: aggro the
+    /// enemy, kill it, wait out `NPC_RESPAWN_SECONDS`, and confirm a
+    /// fresh instance has taken its place and can be aggroed again —
+    /// not just a one-shot kill. Also exercises the `npc_targets`
+    /// cleanup this PR added: a stale aggro entry for the dead instance
+    /// would otherwise never clear.
+    #[test]
+    fn a_killed_npc_respawns_and_can_be_farmed_again() {
+        let mut r = realm().with_enemies(one_enemy());
+        let first = r
+            .spawn_npc(1, ChunkCoord::from_world(NEAR), NEAR)
+            .expect("enemy 1 exists");
+
+        // Aggro it.
+        put(&mut r, 1, FAR);
+        let out = put(&mut r, 1, [500.0, 0.0, 0.0]);
+        assert!(out.iter().any(|o| matches!(
+            o.notice,
+            Notice::NpcAggroed { instance, .. } if instance == first
+        )));
+
+        // Kill it.
+        let (resp, out) = r.handle(
+            1,
+            &Request::ResolveHit {
+                target: first,
+                damage: 999.0,
+                range_cm: 1_500.0,
+                damage_type: WireDamageType::Slash,
+            },
+        );
+        assert!(matches!(resp, Response::HitResolved { kill: Some(_), .. }));
+        assert!(out
+            .iter()
+            .any(|o| matches!(o.notice, Notice::NpcKilled { instance, .. } if instance == first)));
+        assert_eq!(r.npc_instance_count(), 0, "the dead instance is gone");
+
+        // Not respawned yet — still gone a moment after the kill.
+        r.tick(Duration::from_millis(1));
+        assert_eq!(r.npc_instance_count(), 0);
+
+        // Wait out the respawn timer: a fresh instance should appear.
+        r.tick(Duration::from_secs_f64(NPC_RESPAWN_SECONDS));
+        assert_eq!(
+            r.npc_instance_count(),
+            1,
+            "a fresh instance should have respawned"
+        );
+
+        // The respawned instance can be aggroed again, same as the
+        // original — this is what makes it actually farmable. (A long
+        // tick first, so the big jump back to FAR is accepted rather
+        // than refused as a teleport, same as the de-aggro test above.)
+        r.tick(Duration::from_secs(1_000));
+        put(&mut r, 1, FAR);
+        let out = put(&mut r, 1, [500.0, 0.0, 0.0]);
+        assert!(out
+            .iter()
+            .any(|o| matches!(o.notice, Notice::NpcAggroed { enemy_id: 1, .. })));
     }
 
     #[test]

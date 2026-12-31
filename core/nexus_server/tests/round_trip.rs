@@ -5,8 +5,10 @@
 //! holding the zone; with collision, input that doesn't match the reported
 //! position is corrected.
 
+use nexus_combat::{BehaviorTier, EnemyArchetype, EnemyDef, EnemyTable, NpcInstanceId};
 use nexus_net::*;
-use nexus_server::{CollisionWorld, MoveRules, RealmDef, RealmState, Reason};
+use nexus_server::{CollisionWorld, MoveRules, RealmDef, RealmState, Reason, NPC_RESPAWN_SECONDS};
+use nexus_world::ChunkCoord;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -54,6 +56,83 @@ impl TestServer {
             },
             false,
             grants,
+        )
+    }
+
+    /// A Regolith server with a 2-chunk interest radius and one real,
+    /// farmable NPC already spawned (an unarmored grunt, `aggro_range_cm`
+    /// 1000, 50 health — same shape as `nexus_server`'s own in-crate
+    /// `one_enemy()` test helper, which is private to that crate so this
+    /// duplicates its shape here). Players may move as fast as they
+    /// like. Returns the spawned instance's id alongside the server.
+    fn start_with_enemy(spawn_pos: [f32; 3]) -> (Self, NpcInstanceId) {
+        let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let mut server = NetServer::bind(local, local, DEV_KEY, 8).unwrap();
+        let addr = server.public_addr();
+        let mut def = RealmDef::builtin("Regolith");
+        def.movement = MoveRules {
+            max_speed_cm_s: 1.0e9,
+            max_rise_cm_s: 1.0e9,
+            max_fall_cm_s: 1.0e9,
+            max_elapsed_s: 1.0,
+            ..MoveRules::default()
+        };
+        let mut realm = RealmState::new(def)
+            .with_interest_radius(2)
+            .with_enemies(
+                EnemyTable::build(vec![EnemyDef {
+                    enemy_id: 1,
+                    archetype: EnemyArchetype::Grunt,
+                    tier: 1,
+                    max_health: 50.0,
+                    armor: nexus_equipment::ArmorStatBlock {
+                        physical_resist_slash: 0.0,
+                        physical_resist_pierce: 0.0,
+                        physical_resist_blunt: 0.0,
+                        elemental_resist_fire: 0.0,
+                        elemental_resist_frost: 0.0,
+                        elemental_resist_shock: 0.0,
+                        elemental_resist_arcane: 0.0,
+                        elemental_resist_radiation: 0.0,
+                        env_protection_cold: 0.0,
+                        env_protection_heat: 0.0,
+                        env_protection_vacuum: 0.0,
+                        env_protection_toxin: 0.0,
+                        env_protection_radiation: 0.0,
+                        encumbrance: 0.0,
+                        mobility_mult: 1.0,
+                        stealth_mult: 1.0,
+                    },
+                    behavior: BehaviorTier::Aggro,
+                    aggro_range_cm: 1_000.0,
+                    flees_below_health: None,
+                    loot_table_id: "wolf_common".to_string(),
+                    xp_award: 25,
+                    quest_kill_tags: Vec::new(),
+                }])
+                .expect("one enemy, no duplicates"),
+            );
+        let npc = realm
+            .spawn_npc(1, ChunkCoord::from_world(spawn_pos), spawn_pos)
+            .expect("enemy 1 exists");
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let mut last = Instant::now();
+            while !flag.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                server.update(now - last, &mut realm).unwrap();
+                last = now;
+                std::thread::sleep(STEP);
+            }
+        });
+        (
+            Self {
+                addr,
+                stop,
+                thread: Some(thread),
+            },
+            npc,
         )
     }
 
@@ -692,4 +771,81 @@ fn a_move_its_input_does_not_explain_is_corrected() {
     assert!(!corrected.is_empty(), "{events:?}");
     // Put back near where she stood (the client adds what it has moved since).
     assert!((corrected[0][2] - standing[2]).abs() < 5.0, "{corrected:?}");
+}
+
+/// The full farm loop over a real network connection: aggro a real
+/// spawned NPC by walking into its `aggro_range_cm`, land a lethal hit
+/// on it, then wait past [`NPC_RESPAWN_SECONDS`] and confirm a fresh
+/// instance has taken its place and can be aggroed again — proving
+/// ADR-029's aggro wiring and this PR's respawn timer work together end
+/// to end, over the wire, the way a real client would see them. Slow
+/// (~30 real seconds) by nature: the respawn timer is measured against
+/// the server's real clock, same as any other tick-driven timer here.
+#[test]
+fn an_npc_can_be_aggroed_killed_and_farmed_again_after_it_respawns() {
+    let spawn_pos = [0.0, 0.0, 0.0];
+    let (server, first) = TestServer::start_with_enemy(spawn_pos);
+    let mut alice = connect(server.addr, 1, &DEV_KEY);
+    welcomed(&mut alice);
+
+    // Far away first: no aggro yet.
+    let far = [160_000.0, 0.0, 0.0];
+    let events = stand_at(&mut alice, far);
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, ClientEvent::Notice(Notice::NpcAggroed { .. }))));
+
+    // Walks within the grunt's 1000cm aggro_range_cm.
+    let events = stand_at(&mut alice, [500.0, 0.0, 0.0]);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            ClientEvent::Notice(Notice::NpcAggroed { instance, enemy_id: 1, target: 1 })
+                if *instance == first
+        )),
+        "{events:?}"
+    );
+
+    // Lands a lethal hit on it; `request_then` keeps the NpcKilled
+    // notice even if it arrives in the same batch as the response
+    // (unlike `request`/`wait_for`, which would discard it).
+    let response = request_then(
+        &mut alice,
+        Request::ResolveHit {
+            target: first,
+            damage: 999.0,
+            range_cm: 1_500.0,
+            damage_type: DamageType::Slash,
+        },
+        |e| matches!(e, ClientEvent::Notice(Notice::NpcKilled { instance, .. }) if *instance == first),
+    );
+    assert!(
+        matches!(response, Response::HitResolved { kill: Some(_), .. }),
+        "{response:?}"
+    );
+
+    // Waits out the respawn timer. Keeps polling the connection the
+    // whole time (via `listen`, same as elsewhere in this file) rather
+    // than a single real sleep — the netcode.io session times out after
+    // `TIMEOUT_SECONDS` (15s) without packets, which a respawn timer
+    // this long would otherwise trip.
+    listen(
+        &mut alice,
+        (NPC_RESPAWN_SECONDS * 1_000.0) as u64 + 500,
+    );
+
+    // Walks away and back in, same as the original aggro — proving the
+    // respawned instance is a real, freshly farmable NPC, not a one-shot
+    // kill. (A fresh instance id, never the dead one — see
+    // `PendingRespawn`'s doc comment in `nexus_server`.)
+    stand_at(&mut alice, far);
+    let events = stand_at(&mut alice, [500.0, 0.0, 0.0]);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            ClientEvent::Notice(Notice::NpcAggroed { instance, enemy_id: 1, .. })
+                if *instance != first
+        )),
+        "{events:?}"
+    );
 }
