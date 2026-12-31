@@ -6278,6 +6278,16 @@ mod tests {
             Some("quaternius_easy_enemy_pack"),
             "ADR-032: Cinder Wretch's catalogued placeholder model"
         );
+        let slag_warden = npcs
+            .enemy_defs
+            .iter()
+            .find(|e| e.enemy_id == 202)
+            .expect("Slag Warden is enemy_id 202");
+        assert_eq!(
+            slag_warden.visual_asset.as_deref(),
+            Some("sketchfab_rock_elemental_adam"),
+            "ADR-034: Slag Warden's catalogued placeholder model"
+        );
 
         let mut r = realm().with_enemies(
             EnemyTable::build(npcs.enemy_defs.clone()).expect("no duplicate enemy_id"),
