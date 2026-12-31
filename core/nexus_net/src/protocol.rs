@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 20;
+pub const PROTOCOL_VERSION: u64 = 21;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -318,6 +318,23 @@ pub enum Request {
     /// hasn't respawned since its last harvest yet, or the sender is too
     /// far from its placed position to reach it.
     HarvestTarget(String),
+    /// Marks a named fast-travel point in the sender's realm as
+    /// discovered (`nexus_server::fast_travel`, ADR-035), answered as
+    /// [`Response::Ok`]. Refused if the name isn't a known point in this
+    /// realm, or the sender is too far from its placed position to
+    /// reach it. Already-discovered is **not** a refusal (unlike
+    /// [`Request::OpenChest`]'s one-shot chest) — re-discovering a point
+    /// you already know about is simply a no-op success, since there's
+    /// no scarce resource a second discovery would double-spend.
+    DiscoverFastTravelPoint(String),
+    /// Travels the sender instantly to a named fast-travel point in
+    /// their own realm, answered as [`Response::FastTraveled`] with
+    /// their new position (so the client can place them there without
+    /// waiting on a snapshot). Refused if the name isn't a known point
+    /// in this realm, or — unless that point is the realm's primary
+    /// entry, always a valid destination — the sender hasn't
+    /// discovered it yet via [`Request::DiscoverFastTravelPoint`].
+    FastTravelTo(String),
 }
 
 /// One sphere edit to a sandbox zone, named by its persistence id
@@ -407,6 +424,11 @@ pub enum Response {
     /// Answers CreateGuild: the new guild's id.
     GuildCreated {
         guild: GuildId,
+    },
+    /// Answers FastTravelTo: where the sender now is, so the client can
+    /// place them there without waiting on a snapshot.
+    FastTraveled {
+        pos: [f32; 3],
     },
 }
 

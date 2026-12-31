@@ -158,12 +158,14 @@
 //!   exists beside `nexus_inventory`.
 
 pub mod chest;
+pub mod fast_travel;
 pub mod harvest;
 pub mod loot;
 pub mod movement;
 pub mod terrain;
 
 pub use chest::{ChestDef, ChestTable, ChestTableError};
+pub use fast_travel::{FastTravelPointDef, FastTravelTable, FastTravelTableError};
 pub use harvest::{
     CreatureDef, CreatureTable, HarvestCatalogError, HarvestInstance, HarvestKind, ResourceNodeDef,
     ResourceNodeTable,
@@ -455,6 +457,22 @@ pub struct WorldgenDef {
     /// [`RealmState::with_creatures`]/[`RealmState::populate_harvest_creatures`].
     #[serde(default)]
     pub creatures: Option<HarvestCreatureGenDef>,
+    /// Real fast-travel point placements, installed via
+    /// [`RealmState::with_fast_travel_points`] (`fast_travel` module,
+    /// ADR-035) — same independent, optional-section discipline as
+    /// every other field here.
+    #[serde(default)]
+    pub fast_travel_points: Vec<FastTravelContentEntry>,
+}
+
+/// One named entry for [`WorldgenDef::fast_travel_points`] — same
+/// named-tuple shape [`ChestContentEntry`]/[`LootTableContentEntry`]
+/// already give worldgen-file authors, for the same reason (a bare
+/// 2-element array is easy to miswrite).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct FastTravelContentEntry {
+    pub name: String,
+    pub point: fast_travel::FastTravelPointDef,
 }
 
 /// One named entry for [`WorldgenDef::loot_tables`] — `LootTable::build`
@@ -760,6 +778,12 @@ pub const OPEN_CHEST_REACH_CM: f32 = 500.0;
 /// player may stand to harvest it — same "its own constant even at the
 /// same value" reasoning as [`OPEN_CHEST_REACH_CM`].
 pub const HARVEST_REACH_CM: f32 = 500.0;
+/// Farthest from a [`fast_travel::FastTravelPointDef`]'s position a
+/// player may stand to discover it (`Request::DiscoverFastTravelPoint`,
+/// ADR-035) — own constant even at the same value, same "a separate
+/// reach check that happens to agree by coincidence" reasoning as
+/// [`OPEN_CHEST_REACH_CM`].
+pub const FAST_TRAVEL_DISCOVERY_RADIUS_CM: f32 = 500.0;
 /// The stacking rule `DepositToBank`/`WithdrawFromBank` apply to every
 /// item alike — a flat placeholder, same spirit as
 /// [`CLAIM_STAKE_COST_SHARDS`], until the economy doc's itemization/
@@ -862,6 +886,16 @@ pub struct RealmState {
     /// "never opened," same shape as [`Self::loot_round_robin`] starting
     /// unconsulted rather than at an explicit zero/false entry.
     chests_opened: HashSet<String>,
+    /// Every named fast-travel point this realm knows about — empty by
+    /// default, same discipline as [`Self::loot_tables`] (see
+    /// [`RealmState::with_fast_travel_points`], `fast_travel` module,
+    /// ADR-035).
+    fast_travel_points: FastTravelTable,
+    /// Which fast-travel points each player has discovered, by name —
+    /// absent/empty means none yet, same shape as [`Self::chests_opened`].
+    /// Ephemeral, same as [`Self::players`]: not persisted, rebuilt from
+    /// nothing on restart (see `fast_travel`'s own module doc).
+    discovered_fast_travel: HashMap<PlayerId, HashSet<String>>,
     /// What harvesting a flora node actually drops, and its respawn
     /// timer — empty by default, same discipline as [`Self::loot_tables`]
     /// (see [`RealmState::with_resource_nodes`]).
@@ -1089,6 +1123,8 @@ impl RealmState {
             loot_roll_seq: 0,
             chests: ChestTable::default(),
             chests_opened: HashSet::new(),
+            fast_travel_points: FastTravelTable::default(),
+            discovered_fast_travel: HashMap::new(),
             resource_nodes: harvest::ResourceNodeTable::default(),
             creatures: harvest::CreatureTable::default(),
             harvest_instances: HashMap::new(),
@@ -1197,6 +1233,15 @@ impl RealmState {
         self
     }
 
+    /// Installs this realm's fast-travel points, replacing the empty one
+    /// [`RealmState::new`] starts with — same "content, not engineering"
+    /// reasoning as [`RealmState::with_chests`] (`fast_travel` module,
+    /// ADR-035).
+    pub fn with_fast_travel_points(mut self, points: FastTravelTable) -> Self {
+        self.fast_travel_points = points;
+        self
+    }
+
     /// Installs this realm's flora-node catalog, replacing the empty one
     /// [`RealmState::new`] starts with — same "content, not engineering"
     /// reasoning as [`RealmState::with_loot_tables`]/[`RealmState::with_chests`].
@@ -1298,9 +1343,13 @@ impl RealmState {
     /// whose tier has no enemy in this realm's table is silently skipped
     /// — a content gap (no enemy authored at that tier yet), not a
     /// caller bug, same spirit as an empty enemy table starting empty
-    /// rather than erroring ([`RealmState::new`]). Returns how many NPCs
-    /// were actually spawned (placements skipped for a missing tier
-    /// don't count).
+    /// rather than erroring ([`RealmState::new`]). **ADR-035**: a
+    /// placement inside any fast-travel point's `safe_radius_cm`
+    /// (`fast_travel::FastTravelTable::safe_zones`) is skipped too, the
+    /// same "a content gap, not a caller bug" way — a scattered outpost
+    /// only reads as a safe haven if hostile NPCs genuinely never spawn
+    /// near it. Returns how many NPCs were actually spawned (placements
+    /// skipped for a missing tier or a safe zone don't count).
     pub fn populate_npc_spawns(
         &mut self,
         seed: u64,
@@ -1308,8 +1357,19 @@ impl RealmState {
         recipe: &nexus_worldgen::SpawnTableRecipe,
     ) -> Result<usize, nexus_worldgen::PopulationError> {
         let placements = nexus_worldgen::generate_spawn_points(seed, bounds, recipe)?;
+        let safe_zones: Vec<([f32; 3], f32)> = self
+            .fast_travel_points
+            .safe_zones()
+            .map(|(pos, radius)| (*pos, radius))
+            .collect();
         let mut spawned = 0;
         for p in placements {
+            if safe_zones
+                .iter()
+                .any(|(center, radius)| distance(p.pos, *center) <= *radius)
+            {
+                continue;
+            }
             let mut candidates = self.combat.enemies().ids_at_tier(p.tier);
             candidates.sort();
             if candidates.is_empty() {
@@ -3215,6 +3275,82 @@ impl Realm for RealmState {
                     }
                 }
                 (Response::Ok, out)
+            }
+            Request::DiscoverFastTravelPoint(name) => {
+                let Some(player_pos) = self.players.get(&player).map(|p| p.sim.position) else {
+                    return (
+                        Response::Refused {
+                            reason: "the server doesn't know where you are yet".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let Some(point) = self.fast_travel_points.get(name) else {
+                    return (
+                        Response::Refused {
+                            reason: format!("no such fast-travel point: {name:?}"),
+                        },
+                        Vec::new(),
+                    );
+                };
+                if distance(player_pos, point.pos) > FAST_TRAVEL_DISCOVERY_RADIUS_CM {
+                    return (
+                        Response::Refused {
+                            reason: "too far from that point to discover it".into(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                self.discovered_fast_travel
+                    .entry(player)
+                    .or_default()
+                    .insert(name.clone());
+                (Response::Ok, Vec::new())
+            }
+            Request::FastTravelTo(name) => {
+                let Some(point) = self.fast_travel_points.get(name) else {
+                    return (
+                        Response::Refused {
+                            reason: format!("no such fast-travel point: {name:?}"),
+                        },
+                        Vec::new(),
+                    );
+                };
+                if !point.is_primary_entry
+                    && !self
+                        .discovered_fast_travel
+                        .get(&player)
+                        .is_some_and(|d| d.contains(name))
+                {
+                    return (
+                        Response::Refused {
+                            reason: "you haven't discovered that point yet".into(),
+                        },
+                        Vec::new(),
+                    );
+                }
+                let Some(mut p) = self.players.get(&player).copied() else {
+                    return (
+                        Response::Refused {
+                            reason: "the server doesn't know where you are yet".into(),
+                        },
+                        Vec::new(),
+                    );
+                };
+                let before = p.chunk;
+                let dest = point.pos;
+                p.state = MoveState {
+                    pos: dest,
+                    vel: [0.0, 0.0, 0.0],
+                    yaw: p.state.yaw,
+                    flags: 0,
+                };
+                p.sim = character_from(&p.state);
+                p.chunk = ChunkCoord::from_world(dest);
+                let now = p.chunk;
+                self.players.insert(player, p);
+                let out = self.entered(player, Some(before), now);
+                (Response::FastTraveled { pos: dest }, out)
             }
         }
     }
@@ -6428,6 +6564,62 @@ mod tests {
         {
             assert_eq!(*item_instance_id, 60002);
         }
+
+        // ADR-035: Cinderreach's arrival portal and first safe-haven
+        // outpost.
+        assert_eq!(
+            wg.fast_travel_points.len(),
+            2,
+            "Cinderford (primary entry) and Ashfall Outpost"
+        );
+        let cinderford = wg
+            .fast_travel_points
+            .iter()
+            .find(|e| e.name == "Cinderford")
+            .expect("Cinderford is named in the shipped file")
+            .point
+            .clone();
+        assert!(cinderford.is_primary_entry);
+        let outpost = wg
+            .fast_travel_points
+            .iter()
+            .find(|e| e.name == "Ashfall Outpost")
+            .expect("Ashfall Outpost is named in the shipped file")
+            .point
+            .clone();
+        assert!(!outpost.is_primary_entry);
+        assert!(outpost.safe_radius_cm > 0.0, "it's a safe haven");
+        assert_eq!(
+            outpost.visual_asset.as_deref(),
+            Some("quaternius_ultimate_modular_ruins_pack"),
+            "ADR-035: Ashfall Outpost's catalogued placeholder structure"
+        );
+
+        let fast_travel = FastTravelTable::build(
+            wg.fast_travel_points
+                .iter()
+                .cloned()
+                .map(|e| (e.name, e.point))
+                .collect(),
+        )
+        .expect("no duplicate names");
+        r = r.with_fast_travel_points(fast_travel);
+        put(&mut r, 1, [0.0, 0.0, 0.0]);
+        let (resp, _) = r.handle(1, &Request::FastTravelTo("Cinderford".to_string()));
+        assert_eq!(resp, Response::FastTraveled { pos: cinderford.pos });
+        let (resp, _) = r.handle(1, &Request::FastTravelTo("Ashfall Outpost".to_string()));
+        assert!(
+            matches!(resp, Response::Refused { .. }),
+            "not discovered yet"
+        );
+        put(&mut r, 1, outpost.pos);
+        let (resp, _) = r.handle(
+            1,
+            &Request::DiscoverFastTravelPoint("Ashfall Outpost".to_string()),
+        );
+        assert_eq!(resp, Response::Ok);
+        let (resp, _) = r.handle(1, &Request::FastTravelTo("Ashfall Outpost".to_string()));
+        assert_eq!(resp, Response::FastTraveled { pos: outpost.pos });
     }
 
     #[test]
@@ -6516,6 +6708,169 @@ mod tests {
             [1, 2].into_iter().collect(),
             "both same-tier enemies should be reachable, not just the lowest id"
         );
+    }
+
+    fn one_fast_travel_point() -> FastTravelTable {
+        FastTravelTable::build(vec![(
+            "Ashfall Outpost".to_string(),
+            FastTravelPointDef {
+                pos: NEAR,
+                is_primary_entry: false,
+                safe_radius_cm: 0.0,
+                visual_asset: None,
+            },
+        )])
+        .expect("one point")
+    }
+
+    fn two_fast_travel_points() -> FastTravelTable {
+        FastTravelTable::build(vec![
+            (
+                "Cinderford".to_string(),
+                FastTravelPointDef {
+                    pos: NEAR,
+                    is_primary_entry: true,
+                    safe_radius_cm: 0.0,
+                    visual_asset: None,
+                },
+            ),
+            (
+                "Ashfall Outpost".to_string(),
+                FastTravelPointDef {
+                    pos: FAR,
+                    is_primary_entry: false,
+                    safe_radius_cm: 0.0,
+                    visual_asset: None,
+                },
+            ),
+        ])
+        .expect("two distinct names")
+    }
+
+    #[test]
+    fn discovering_a_fast_travel_point_requires_reach() {
+        // ADR-035.
+        let mut r = realm().with_fast_travel_points(one_fast_travel_point());
+        put(&mut r, 1, FAR);
+        let (resp, _) = r.handle(
+            1,
+            &Request::DiscoverFastTravelPoint("Ashfall Outpost".to_string()),
+        );
+        assert!(
+            matches!(resp, Response::Refused { .. }),
+            "too far from the point to discover it"
+        );
+
+        put(&mut r, 1, NEAR);
+        let (resp, _) = r.handle(
+            1,
+            &Request::DiscoverFastTravelPoint("Ashfall Outpost".to_string()),
+        );
+        assert_eq!(resp, Response::Ok);
+
+        // Re-discovering an already-known point is a no-op success, not
+        // a refusal (unlike a chest, which opens only once).
+        let (resp, _) = r.handle(
+            1,
+            &Request::DiscoverFastTravelPoint("Ashfall Outpost".to_string()),
+        );
+        assert_eq!(resp, Response::Ok);
+    }
+
+    #[test]
+    fn discovering_an_unknown_fast_travel_point_is_refused() {
+        let mut r = realm().with_fast_travel_points(one_fast_travel_point());
+        put(&mut r, 1, NEAR);
+        let (resp, _) = r.handle(
+            1,
+            &Request::DiscoverFastTravelPoint("Nowhere".to_string()),
+        );
+        assert!(matches!(resp, Response::Refused { .. }));
+    }
+
+    #[test]
+    fn fast_traveling_to_the_primary_entry_needs_no_prior_discovery() {
+        // ADR-035: a realm's primary entry is always a valid
+        // destination, from anywhere, with no discovery step.
+        let mut r = realm().with_fast_travel_points(two_fast_travel_points());
+        put(&mut r, 1, FAR);
+        let (resp, _) = r.handle(1, &Request::FastTravelTo("Cinderford".to_string()));
+        assert_eq!(resp, Response::FastTraveled { pos: NEAR });
+    }
+
+    #[test]
+    fn fast_traveling_to_a_non_primary_point_requires_prior_discovery() {
+        let mut r = realm().with_fast_travel_points(two_fast_travel_points());
+        put(&mut r, 1, NEAR);
+
+        let (resp, _) = r.handle(1, &Request::FastTravelTo("Ashfall Outpost".to_string()));
+        assert!(
+            matches!(resp, Response::Refused { .. }),
+            "not discovered yet"
+        );
+
+        put(&mut r, 1, FAR);
+        let (resp, _) = r.handle(
+            1,
+            &Request::DiscoverFastTravelPoint("Ashfall Outpost".to_string()),
+        );
+        assert_eq!(resp, Response::Ok);
+
+        let (resp, _) = r.handle(1, &Request::FastTravelTo("Ashfall Outpost".to_string()));
+        assert_eq!(resp, Response::FastTraveled { pos: FAR });
+    }
+
+    #[test]
+    fn fast_traveling_to_an_unknown_point_is_refused() {
+        let mut r = realm().with_fast_travel_points(two_fast_travel_points());
+        put(&mut r, 1, NEAR);
+        let (resp, _) = r.handle(1, &Request::FastTravelTo("Nowhere".to_string()));
+        assert!(matches!(resp, Response::Refused { .. }));
+    }
+
+    #[test]
+    fn populate_npc_spawns_skips_placements_inside_a_safe_haven_radius() {
+        // ADR-035: an outpost's safe_radius_cm should keep hostile NPCs
+        // from ever spawning near it.
+        const OUTPOST: [f32; 3] = [10_000.0, 10_000.0, 0.0];
+        let safe_point = FastTravelTable::build(vec![(
+            "Ashfall Outpost".to_string(),
+            FastTravelPointDef {
+                pos: OUTPOST,
+                is_primary_entry: false,
+                safe_radius_cm: 3_000.0,
+                visual_asset: None,
+            },
+        )])
+        .expect("one point");
+
+        let mut r = realm()
+            .with_enemies(one_enemy())
+            .with_fast_travel_points(safe_point);
+        let bounds = nexus_worldgen::AreaBounds {
+            min_xy: [0.0, 0.0],
+            max_xy: [20_000.0, 20_000.0],
+            height: 0.0,
+        };
+        let recipe = nexus_worldgen::SpawnTableRecipe {
+            tier_weights: vec![(1, 1.0)],
+            grid_cell_size: 500.0,
+            density: 1.0,
+        };
+        r.populate_npc_spawns(7, &bounds, &recipe)
+            .expect("valid recipe and bounds");
+
+        assert!(
+            r.combat.instances().count() > 0,
+            "the recipe should still spawn plenty of NPCs outside the safe zone"
+        );
+        for npc in r.combat.instances() {
+            assert!(
+                distance(npc.pos, OUTPOST) > 3_000.0,
+                "no NPC should spawn inside the outpost's safe radius, got {:?}",
+                npc.pos
+            );
+        }
     }
 
     #[test]

@@ -127,6 +127,9 @@ pub const NEXUS_NET_EVENT_NPC_AGGROED: u32 = 31;
 /// The opposite of NPC_AGGROED (seen by anyone near it): `player` the
 /// NPC instance id, `code` the enemy id.
 pub const NEXUS_NET_EVENT_NPC_LOST_AGGRO: u32 = 32;
+/// Answers a `FastTravelTo` request (ADR-035): `pos` the sender's new
+/// position.
+pub const NEXUS_NET_EVENT_FAST_TRAVELED: u32 = 33;
 
 pub const NEXUS_NET_LIGHT_PHASE_DAY: u32 = 0;
 pub const NEXUS_NET_LIGHT_PHASE_NIGHT: u32 = 1;
@@ -528,6 +531,14 @@ impl NexusNetEvent {
                 player: *instance,
                 code: *enemy_id,
                 ..Self::new(NEXUS_NET_EVENT_NPC_LOST_AGGRO)
+            },
+            ClientEvent::Response {
+                id,
+                response: Response::FastTraveled { pos },
+            } => Self {
+                request_id: *id,
+                pos: *pos,
+                ..Self::new(NEXUS_NET_EVENT_FAST_TRAVELED)
             },
             ClientEvent::Corrected { pos, vel, airborne } => Self {
                 pos: *pos,
@@ -1392,6 +1403,52 @@ pub unsafe extern "C" fn nexus_net_encode_harvest_target(
         out,
         cap,
     )
+}
+
+/// Encodes a DiscoverFastTravelPoint request for
+/// [`nexus_net_send_request`]: marks the fast-travel point named `name`
+/// as discovered. The server answers with a plain OK event whether or
+/// not it was already discovered, or REFUSED if `name` is unknown in
+/// this realm or out of reach. Returns its length, or 0 if `name` is bad
+/// or `out` is too small.
+///
+/// # Safety
+/// `name` must be a NUL-terminated string; `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_discover_fast_travel_point(
+    name: *const c_char,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let Some(name) = str_arg(name) else {
+        return 0;
+    };
+    write_out(
+        &encode(&Request::DiscoverFastTravelPoint(name.to_owned())),
+        out,
+        cap,
+    )
+}
+
+/// Encodes a FastTravelTo request for [`nexus_net_send_request`]: travels
+/// instantly to the fast-travel point named `name`. The server answers
+/// with a FAST_TRAVELED event carrying the sender's new position, or
+/// REFUSED if `name` is unknown in this realm or hasn't been discovered
+/// yet (unless it's the realm's always-available primary entry). Returns
+/// its length, or 0 if `name` is bad or `out` is too small.
+///
+/// # Safety
+/// `name` must be a NUL-terminated string; `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_fast_travel_to(
+    name: *const c_char,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    let Some(name) = str_arg(name) else {
+        return 0;
+    };
+    write_out(&encode(&Request::FastTravelTo(name.to_owned())), out, cap)
 }
 
 /// Records one frame of the player's input after the game moved their

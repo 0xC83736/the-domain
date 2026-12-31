@@ -174,6 +174,11 @@ extern "C"
          * enemy id.
          */
         NEXUS_NET_EVENT_NPC_LOST_AGGRO = 32,
+        /**
+         * Answers a FastTravelTo request (ADR-035): pos = the sender's
+         * new position.
+         */
+        NEXUS_NET_EVENT_FAST_TRAVELED = 33,
     };
 
     enum : uint32_t
@@ -494,6 +499,25 @@ extern "C"
      * target_id is bad or out is too small.
      */
     size_t nexus_net_encode_harvest_target(const char* target_id, uint8_t* out, size_t cap);
+
+    /**
+     * Encodes a DiscoverFastTravelPoint request: marks the fast-travel
+     * point named name as discovered. The server answers with a plain OK
+     * event whether or not it was already discovered, or REFUSED if name
+     * is unknown in this realm or out of reach. Returns its length, 0 if
+     * name is bad or out is too small.
+     */
+    size_t nexus_net_encode_discover_fast_travel_point(const char* name, uint8_t* out, size_t cap);
+
+    /**
+     * Encodes a FastTravelTo request: travels instantly to the
+     * fast-travel point named name. The server answers with a
+     * FAST_TRAVELED event carrying the sender's new position, or REFUSED
+     * if name is unknown in this realm or hasn't been discovered yet
+     * (unless it's the realm's always-available primary entry). Returns
+     * its length, 0 if name is bad or out is too small.
+     */
+    size_t nexus_net_encode_fast_travel_to(const char* name, uint8_t* out, size_t cap);
 
     /**
      * Records one frame of input after the character moved with it: the
