@@ -372,6 +372,7 @@ mod tests {
             loot_table_id: "wolf_common".to_string(),
             xp_award: 25,
             quest_kill_tags: vec!["wolf".to_string()],
+            visual_asset: None,
         }
     }
 

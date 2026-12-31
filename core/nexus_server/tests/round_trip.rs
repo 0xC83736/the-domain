@@ -109,6 +109,7 @@ impl TestServer {
                     loot_table_id: "wolf_common".to_string(),
                     xp_award: 25,
                     quest_kill_tags: Vec::new(),
+                    visual_asset: None,
                 }])
                 .expect("one enemy, no duplicates"),
             );

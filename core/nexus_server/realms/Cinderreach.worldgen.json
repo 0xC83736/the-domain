@@ -30,7 +30,8 @@
         "flees_below_health": null,
         "loot_table_id": "ember_rally_common",
         "xp_award": 22,
-        "quest_kill_tags": ["cinder_wretch", "ember_rally"]
+        "quest_kill_tags": ["cinder_wretch", "ember_rally"],
+        "visual_asset": "quaternius_easy_enemy_pack"
       },
       {
         "enemy_id": 202,

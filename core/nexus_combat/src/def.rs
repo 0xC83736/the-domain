@@ -80,6 +80,17 @@ pub struct EnemyDef {
     /// What a `KillCount` objective (`quest-experience-leveling-system.md`
     /// §3) matches against, via `nexus_quests::QuestStore::report_kill_progress`.
     pub quest_kill_tags: Vec<String>,
+    /// A stable reference into the project's asset catalogue
+    /// (`docs/assets/asset-catalogue.csv`) naming which catalogued model
+    /// this enemy should render as — e.g. `"quaternius_easy_enemy_pack"`.
+    /// Never sent over the wire (only `enemy_id` reaches a client, via
+    /// `NpcSnapshot`, ADR-031); this is authoring metadata for whoever
+    /// builds the UE5-side NPC actor/DataTable, the same role
+    /// `loot_table_id`/`quest_kill_tags` already play for their own
+    /// downstream systems. `None` means no asset has been selected yet
+    /// (ADR-032).
+    #[serde(default)]
+    pub visual_asset: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -181,6 +192,7 @@ mod tests {
             loot_table_id: "wolf_common".to_string(),
             xp_award: 25,
             quest_kill_tags: vec!["wolf".to_string()],
+            visual_asset: None,
         }
     }
 

@@ -3723,6 +3723,7 @@ mod tests {
             loot_table_id: "wolf_common".to_string(),
             xp_award: 25,
             quest_kill_tags: Vec::new(),
+            visual_asset: None,
         }])
         .expect("one enemy, no duplicates")
     }
@@ -4162,6 +4163,7 @@ mod tests {
             loot_table_id: "wolf_common".to_string(),
             xp_award: 25,
             quest_kill_tags: vec!["wolf".to_string()],
+            visual_asset: None,
         }])
         .expect("one enemy, no duplicates")
     }
@@ -6257,6 +6259,16 @@ mod tests {
             npcs.enemy_defs.len(),
             2,
             "Cinder Wretch (tier 1), Slag Warden (tier 2)"
+        );
+        let cinder_wretch = npcs
+            .enemy_defs
+            .iter()
+            .find(|e| e.enemy_id == 201)
+            .expect("Cinder Wretch is enemy_id 201");
+        assert_eq!(
+            cinder_wretch.visual_asset.as_deref(),
+            Some("quaternius_easy_enemy_pack"),
+            "ADR-032: Cinder Wretch's catalogued placeholder model"
         );
 
         let mut r = realm().with_enemies(
