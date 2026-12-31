@@ -61,7 +61,8 @@
         "flees_below_health": null,
         "loot_table_id": "ember_rally_elite",
         "xp_award": 65,
-        "quest_kill_tags": ["slag_warden", "ember_rally"]
+        "quest_kill_tags": ["slag_warden", "ember_rally"],
+        "visual_asset": "sketchfab_rock_elemental_adam"
       }
     ],
     "bounds": { "min_xy": [-3000.0, -3000.0], "max_xy": [3000.0, 3000.0], "height": 500.0 },
