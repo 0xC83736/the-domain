@@ -67,9 +67,9 @@ use nexus_claims::OreTable;
 use nexus_combat::EnemyTable;
 use nexus_net::{NetServer, DEV_KEY};
 use nexus_server::{
-    builtin_collision, chest::ChestTable, default_data_dir, harvest::CreatureTable,
-    harvest::ResourceNodeTable, loot::LootTable, CollisionWorld, RealmDef, RealmState, WorldgenDef,
-    DEFAULT_INTEREST_RADIUS,
+    builtin_collision, chest::ChestTable, default_data_dir, fast_travel::FastTravelTable,
+    harvest::CreatureTable, harvest::ResourceNodeTable, loot::LootTable, CollisionWorld, RealmDef,
+    RealmState, WorldgenDef, DEFAULT_INTEREST_RADIUS,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -273,6 +273,20 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("--worldgen-file: chests: {e}"))?,
             );
             println!("nexus_server: worldgen placed {n} chest(s)");
+        }
+        if !wg.fast_travel_points.is_empty() {
+            let n = wg.fast_travel_points.len();
+            realm = realm.with_fast_travel_points(
+                FastTravelTable::build(
+                    wg.fast_travel_points
+                        .iter()
+                        .cloned()
+                        .map(|e| (e.name, e.point))
+                        .collect(),
+                )
+                .map_err(|e| format!("--worldgen-file: fast_travel_points: {e}"))?,
+            );
+            println!("nexus_server: worldgen placed {n} fast-travel point(s)");
         }
         if let Some(nodes) = &wg.nodes {
             if !nodes.node_defs.is_empty() {
