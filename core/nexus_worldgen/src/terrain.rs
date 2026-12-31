@@ -73,6 +73,48 @@ impl TerrainRecipe {
         }
     }
 
+    /// Cinderreach's volcanic terrain
+    /// (`cinderreach-terrain-texture-generation.md` §4): a ridged, jagged
+    /// heightfield (not rolling hills) with three caldera bowls, sized and
+    /// placed as fractions of the zone's horizontal extent so the recipe
+    /// looks right at any `ZoneConfig` size rather than being tuned to one
+    /// fixed footprint.
+    ///
+    /// `dims_xy_cells` is the zone's horizontal extent in cells
+    /// (`ZoneConfig.chunks[0]/[1] * CHUNK_SIZE`) this recipe will actually
+    /// be generated against. Note, same as every other [`FeatureStamp`]:
+    /// despite the `_cm`-suffixed field names, [`Self::heights`] consumes
+    /// `center_xy_cm`/`radius_cm` directly as cell indices (it never
+    /// divides by `voxel_size`), so this method does too — it isn't a new
+    /// unit convention, just matching the one the existing crater math
+    /// already uses.
+    pub fn volcanic_caldera(octaves: u32, dims_xy_cells: [f32; 2]) -> Self {
+        let [w, h] = dims_xy_cells;
+        let span = w.min(h);
+        let caldera = |fx: f32, fy: f32, radius_frac: f32, depth_frac: f32| FeatureStamp::Crater {
+            center_xy_cm: [w * fx, h * fy],
+            radius_cm: span * radius_frac,
+            depth_cm: span * depth_frac,
+        };
+        Self {
+            base_height_frac: 0.45,
+            amplitude_frac: 0.35,
+            scale: 36.0,
+            octaves,
+            ridged: true,
+            features: vec![
+                // Primary caldera, dead centre — the deepest, widest bowl,
+                // meant to line up with the realm manifest's central
+                // lava-hazard field (`HazardZoneDef`).
+                caldera(0.5, 0.5, 0.22, 0.9),
+                // Two smaller secondary vents off-centre, for silhouette
+                // variety rather than gameplay hazards of their own.
+                caldera(0.22, 0.3, 0.1, 0.6),
+                caldera(0.78, 0.65, 0.12, 0.65),
+            ],
+        }
+    }
+
     fn validate(&self) -> Result<(), WorldgenError> {
         let fracs = [self.base_height_frac, self.amplitude_frac];
         if fracs
@@ -248,6 +290,75 @@ mod tests {
             bad.generate(cfg(1)).unwrap_err(),
             WorldgenError::BadFraction([0.4, 1.5])
         );
+    }
+
+    #[test]
+    fn volcanic_caldera_is_ridged_with_three_calderas() {
+        let recipe = TerrainRecipe::volcanic_caldera(4, [64.0, 64.0]);
+        assert!(recipe.ridged);
+        assert_eq!(recipe.features.len(), 3);
+        for f in &recipe.features {
+            let FeatureStamp::Crater {
+                center_xy_cm,
+                radius_cm,
+                depth_cm,
+            } = f;
+            assert!(center_xy_cm[0] >= 0.0 && center_xy_cm[0] <= 64.0);
+            assert!(center_xy_cm[1] >= 0.0 && center_xy_cm[1] <= 64.0);
+            assert!(*radius_cm > 0.0);
+            assert!(*depth_cm > 0.0);
+        }
+    }
+
+    #[test]
+    fn volcanic_caldera_calderas_scale_with_zone_size() {
+        let small = TerrainRecipe::volcanic_caldera(4, [64.0, 64.0]);
+        let big = TerrainRecipe::volcanic_caldera(4, [128.0, 128.0]);
+        let FeatureStamp::Crater {
+            radius_cm: small_r, ..
+        } = small.features[0];
+        let FeatureStamp::Crater { radius_cm: big_r, .. } = big.features[0];
+        assert!(big_r > small_r, "caldera radius should grow with zone size");
+        // Primary caldera stays centred regardless of zone size.
+        let FeatureStamp::Crater {
+            center_xy_cm: small_c,
+            ..
+        } = small.features[0];
+        let FeatureStamp::Crater { center_xy_cm: big_c, .. } = big.features[0];
+        assert_eq!(small_c, [32.0, 32.0]);
+        assert_eq!(big_c, [64.0, 64.0]);
+    }
+
+    #[test]
+    fn volcanic_caldera_generates_a_valid_deterministic_zone() {
+        let recipe = TerrainRecipe::volcanic_caldera(4, [64.0, 64.0]);
+        let a = recipe.generate(cfg(42)).unwrap();
+        let b = recipe.generate(cfg(42)).unwrap();
+        let d = a.dims();
+        for z in 0..=d[2] {
+            for y in 0..=d[1] {
+                for x in 0..=d[0] {
+                    assert_eq!(a.density(x, y, z).to_bits(), b.density(x, y, z).to_bits());
+                }
+            }
+        }
+        // The primary caldera carves down near the zone centre.
+        assert!(a.density(32, 32, 20) <= 0.0);
+    }
+
+    #[test]
+    fn volcanic_caldera_differs_from_rolling_hills() {
+        let volcanic = TerrainRecipe::volcanic_caldera(4, [64.0, 64.0])
+            .generate(cfg(5))
+            .unwrap();
+        let hills = TerrainRecipe::rolling_hills(4).generate(cfg(5)).unwrap();
+        let d = volcanic.dims();
+        let differs = (0..=d[0]).any(|x| {
+            (0..=d[1]).any(|y| {
+                (0..=d[2]).any(|z| volcanic.density(x, y, z) != hills.density(x, y, z))
+            })
+        });
+        assert!(differs);
     }
 
     #[test]
