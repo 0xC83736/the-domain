@@ -13,8 +13,9 @@
 //!   chokepoint was always `register_deposit` itself — what was missing
 //!   was something to call it with real, procedurally chosen data), and
 //! - turns a [`SpawnPlacement`]'s `tier` into a real `EnemyId` picked
-//!   from the realm's `enemy_pool` at that tier, and calls
-//!   `RealmState::spawn_npc`.
+//!   from the realm's enemy table at that tier (using `variant_roll` to
+//!   choose among same-tier candidates when there's more than one,
+//!   ADR-033), and calls `RealmState::spawn_npc`.
 //!
 //! Loot-table and quest placement (also named in design doc §4) are
 //! **not** implemented here: `PopulationTableRef::loot_pool` and
@@ -265,6 +266,15 @@ impl SpawnTableRecipe {
 pub struct SpawnPlacement {
     pub pos: [f32; 3],
     pub tier: u8,
+    /// A deterministic `0.0..=1.0` roll, independent of `tier`'s own
+    /// roll, for the caller to pick *which* enemy at this tier spawns
+    /// here — this crate never depends on `nexus_combat` and has no
+    /// idea how many enemies share a tier (`ids_at_tier`, over there),
+    /// so it can't make that pick itself. Same role `tier` plays for
+    /// `nexus_server::RealmState::populate_npc_spawns`: an opaque,
+    /// seed-deterministic value this crate hands over, resolved against
+    /// real content one layer up.
+    pub variant_roll: f32,
 }
 
 /// Deterministically picks NPC spawn points across `bounds` per
@@ -294,11 +304,13 @@ pub fn generate_spawn_points(
             let tier_roll = value_noise(seed.wrapping_add(1), gx as f32, gy as f32) * 0.5 + 0.5;
             let jitter_x = value_noise(seed.wrapping_add(2), gx as f32, gy as f32) * 0.5 + 0.5;
             let jitter_y = value_noise(seed.wrapping_add(3), gx as f32, gy as f32) * 0.5 + 0.5;
+            let variant_roll = value_noise(seed.wrapping_add(4), gx as f32, gy as f32) * 0.5 + 0.5;
             let x = bounds.min_xy[0] + (gx as f32 + jitter_x) * recipe.grid_cell_size;
             let y = bounds.min_xy[1] + (gy as f32 + jitter_y) * recipe.grid_cell_size;
             out.push(SpawnPlacement {
                 pos: [x, y, bounds.height],
                 tier: recipe.tier_at(tier_roll),
+                variant_roll,
             });
         }
     }
