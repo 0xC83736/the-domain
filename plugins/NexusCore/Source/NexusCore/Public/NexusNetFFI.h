@@ -334,6 +334,25 @@ extern "C"
         uint64_t look;
     };
 
+    /**
+     * An NPC near this one, as of the last snapshot. Unlike
+     * NexusNetRemotePlayer, its position is not interpolated: NPCs have no
+     * per-tick AI movement yet (v1), so a position is either constant or an
+     * intentional teleport (e.g. on respawn), and interpolating either would
+     * be smoothing that isn't motion. Added for ADR-031's NPC visibility
+     * work; the UE5-side actor/mesh to render one of these is a separate,
+     * still-unstarted step (needs a live Editor session).
+     */
+    struct NexusNetNpc
+    {
+        uint64_t instance;
+        uint32_t enemy_id;
+        /** World position, cm. */
+        float pos[3];
+        /** 0..1, current health over max health. */
+        float health_fraction;
+    };
+
     /** DEVELOPMENT ONLY: a ticket for a server started with --dev. Returns its length, 0 on failure. */
     size_t nexus_net_dev_ticket(uint64_t player, const char* address, uint8_t* out, size_t cap);
 
@@ -497,6 +516,13 @@ extern "C"
      * poll, into out, ordered by id. Returns how many there are in all.
      */
     size_t nexus_net_remote_players(const NexusNetClient* client, NexusNetRemotePlayer* out, size_t cap);
+
+    /**
+     * Copies up to cap of the NPCs near this one, as of the last snapshot
+     * (not interpolated — see NexusNetNpc), into out, ordered by instance
+     * id. Returns how many there are in all.
+     */
+    size_t nexus_net_remote_npcs(const NexusNetClient* client, NexusNetNpc* out, size_t cap);
 
     /** Exchanges packets, then copies up to cap events into out; returns how many. */
     size_t nexus_net_poll_events(NexusNetClient* client, float dt_seconds, NexusNetEvent* out, size_t cap);

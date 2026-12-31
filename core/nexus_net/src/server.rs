@@ -18,6 +18,10 @@ pub struct Outgoing {
     pub notice: Notice,
 }
 
+/// What [`Realm::snapshots`] returns for one viewer: who they are, and
+/// the other players and NPCs they should see this tick.
+pub type ViewerSnapshots = (PlayerId, Vec<PlayerSnapshot>, Vec<NpcSnapshot>);
+
 /// One move a player reported: where their game put them, and the input
 /// that got them there (ADR-012).
 #[derive(Clone, Copy, Debug)]
@@ -57,11 +61,11 @@ pub trait Realm {
         Ok(Vec::new())
     }
 
-    /// The other players each player should see this tick (once per
-    /// update, after every message), and notices to send first (e.g. looks
-    /// the snapshots name that a player hasn't had). Players left out get
-    /// no snapshot.
-    fn snapshots(&mut self) -> (Vec<(PlayerId, Vec<PlayerSnapshot>)>, Vec<Outgoing>) {
+    /// The other players and NPCs each player should see this tick (once
+    /// per update, after every message), and notices to send first (e.g.
+    /// looks the snapshots name that a player hasn't had). Players left
+    /// out get no snapshot.
+    fn snapshots(&mut self) -> (Vec<ViewerSnapshots>, Vec<Outgoing>) {
         (Vec::new(), Vec::new())
     }
 
@@ -218,10 +222,10 @@ impl NetServer {
 
         let (snapshots, notices) = realm.snapshots();
         self.send_all(notices);
-        for (player, players) in snapshots {
+        for (player, players, npcs) in snapshots {
             if self.server.is_connected(player) {
                 let time = self.clock;
-                let snapshot = ServerMessage::Snapshot { time, players };
+                let snapshot = ServerMessage::Snapshot { time, players, npcs };
                 self.server
                     .send_message(player, CHANNEL_SNAPSHOTS, encode(&snapshot));
             }

@@ -814,6 +814,49 @@ pub unsafe extern "C" fn nexus_net_remote_players(
     players.len()
 }
 
+/// An NPC near this player, where the game should show it now —
+/// closes `combat-npc-encounter-system.md` §6's push side (see
+/// [`crate::protocol::NpcSnapshot`]'s own doc comment for why this
+/// isn't interpolated the way [`NexusNetRemotePlayer`] is).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NexusNetNpc {
+    pub instance: u64,
+    pub enemy_id: u32,
+    pub pos: [f32; 3],
+    /// Current health / max health, already clamped to `0.0..=1.0`.
+    pub health_fraction: f32,
+}
+
+/// Copies up to `cap` of the NPCs near this one, as of the last
+/// [`nexus_net_poll_events`], into `out`, ordered by instance id.
+/// Returns how many there are in all (which may be more than `cap`).
+///
+/// # Safety
+/// `client` must be a live client (or null); `out` must hold `cap` entries.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_remote_npcs(
+    client: *const NexusNetClient,
+    out: *mut NexusNetNpc,
+    cap: usize,
+) -> usize {
+    let Some(c) = client.as_ref() else {
+        return 0;
+    };
+    let npcs = c.client.remote_npcs();
+    if !out.is_null() {
+        for (i, n) in npcs.iter().take(cap).enumerate() {
+            out.add(i).write(NexusNetNpc {
+                instance: n.instance,
+                enemy_id: n.enemy_id,
+                pos: n.pos,
+                health_fraction: n.health_fraction,
+            });
+        }
+    }
+    npcs.len()
+}
+
 /// Encodes a SetLook request carrying `len` bytes of appearance block into
 /// `out`; returns its length, 0 on failure (null, or over MAX_LOOK_BYTES).
 ///

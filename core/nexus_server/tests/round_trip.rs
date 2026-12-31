@@ -850,3 +850,49 @@ fn an_npc_can_be_aggroed_killed_and_farmed_again_after_it_respawns() {
         "{events:?}"
     );
 }
+
+/// Closes `combat-npc-encounter-system.md` §6's push side over a real
+/// network connection: a spawned NPC's existence, position and health
+/// fraction now actually reach a connected client via the snapshot
+/// channel, not just the in-process `RealmState::snapshots()` unit
+/// test. Nothing had ever broadcast NPC state to clients before this
+/// (ADR-029/ADR-030 both named the gap and deliberately left it alone).
+#[test]
+fn a_spawned_npc_is_visible_over_the_wire_and_its_health_fraction_updates() {
+    let spawn_pos = [0.0, 0.0, 0.0];
+    let (server, npc) = TestServer::start_with_enemy(spawn_pos);
+    let mut alice = connect(server.addr, 1, &DEV_KEY);
+    welcomed(&mut alice);
+
+    // Far away: the NPC exists, but out of AOI range, so it's absent.
+    stand_at(&mut alice, [160_000.0, 0.0, 0.0]);
+    assert!(alice.remote_npcs().is_empty());
+
+    // Walks over: the NPC shows up with full health.
+    stand_at(&mut alice, spawn_pos);
+    let seen = alice.remote_npcs().to_vec();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].instance, npc);
+    assert_eq!(seen[0].enemy_id, 1);
+    assert_eq!(seen[0].pos, spawn_pos);
+    assert_eq!(seen[0].health_fraction, 1.0);
+
+    // Damages it, short of a kill: the client sees the fraction drop,
+    // not a raw health number (it has no field for one).
+    let response = request(
+        &mut alice,
+        Request::ResolveHit {
+            target: npc,
+            damage: 25.0,
+            range_cm: 1_500.0,
+            damage_type: DamageType::Slash,
+        },
+    );
+    assert!(
+        matches!(response, Response::HitResolved { kill: None, .. }),
+        "{response:?}"
+    );
+    stand_at(&mut alice, spawn_pos);
+    let seen = alice.remote_npcs().to_vec();
+    assert_eq!(seen[0].health_fraction, 0.5, "{seen:?}");
+}

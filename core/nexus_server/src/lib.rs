@@ -202,8 +202,9 @@ use nexus_inventory::{
 use nexus_net::{
     look_hash, CellRef, ClaimGroup as WireClaimGroup, ClaimOutcome, ClaimOwner as WireClaimOwner,
     DamageType as WireDamageType, GuildRank as WireGuildRank, KillOutcome,
-    LootRule as WireLootRule, MoveReport, MoveState, Notice, Outgoing, PlayerId, PlayerSnapshot,
-    Realm, Request, Response, TerrainEdit, MAX_LOOK_BYTES, MOVE_AIRBORNE, ZONE_EDITS_PER_NOTICE,
+    LootRule as WireLootRule, MoveReport, MoveState, Notice, NpcSnapshot, Outgoing, PlayerId,
+    PlayerSnapshot, Realm, Request, Response, TerrainEdit, ViewerSnapshots, MAX_LOOK_BYTES,
+    MOVE_AIRBORNE, ZONE_EDITS_PER_NOTICE,
 };
 use nexus_physics::{CharacterState, MoveInput, MoveMode};
 use nexus_progression::{ProgressionStore, SkillTreeTable};
@@ -3328,10 +3329,37 @@ impl Realm for RealmState {
         }
     }
 
-    fn snapshots(&mut self) -> (Vec<(PlayerId, Vec<PlayerSnapshot>)>, Vec<Outgoing>) {
+    fn snapshots(&mut self) -> (Vec<ViewerSnapshots>, Vec<Outgoing>) {
         let mut ids: Vec<_> = self.players.keys().copied().collect();
         ids.sort_unstable();
         let mut notices = Vec::new();
+
+        // Built once, not per-viewer: every spawned NPC, sorted by
+        // instance id (`CombatStore::instances()` makes no ordering
+        // promise of its own — `NexusNetNpc`'s doc comment on the FFI
+        // side promises instance-id order, so this is where that's
+        // actually made true). Closes `combat-npc-encounter-system.md`
+        // §6's push side: NPC existence/position was never broadcast to
+        // any client before this (ADR-029/ADR-030 both named it and
+        // deliberately left it alone).
+        let mut all_npcs: Vec<_> = self
+            .combat
+            .instances()
+            .map(|n| {
+                let max_health = self.combat.enemies().get(n.enemy_id).map_or(1.0, |d| d.max_health);
+                (
+                    n.chunk,
+                    NpcSnapshot {
+                        instance: n.instance_id,
+                        enemy_id: n.enemy_id,
+                        pos: n.pos,
+                        health_fraction: (n.health / max_health).clamp(0.0, 1.0),
+                    },
+                )
+            })
+            .collect();
+        all_npcs.sort_by_key(|(_, n)| n.instance);
+
         let snapshots = ids
             .iter()
             .map(|viewer| {
@@ -3361,7 +3389,12 @@ impl Realm for RealmState {
                         });
                     }
                 }
-                (*viewer, seen)
+                let npcs: Vec<_> = all_npcs
+                    .iter()
+                    .filter(|(chunk, _)| chunk.within(at, self.radius))
+                    .map(|(_, n)| *n)
+                    .collect();
+                (*viewer, seen, npcs)
             })
             .collect();
         (snapshots, notices)
@@ -3373,6 +3406,17 @@ impl Realm for RealmState {
         self.looks_sent.remove(&player);
         self.synced.remove(&player);
         self.last_edit.remove(&player);
+        // Closes a limitation ADR-029 named but didn't fix: without
+        // this, an NPC aggroed on a player who disconnects without
+        // moving again stayed aggroed on them forever (nothing else
+        // ever clears `npc_targets` for a target that's merely gone,
+        // only for one that's been killed — see `ResolveHit`'s kill
+        // handling). No `NpcLostAggro` notice goes out for it: this
+        // method, like `tick()`, has no way to carry outgoing notices
+        // (`fn player_left(&mut self, _: PlayerId)` returns nothing) —
+        // the same pre-existing gap ADR-029's own doc comment already
+        // named for `tick()`, just reached from a different direction.
+        self.npc_targets.retain(|_, target| *target != player);
     }
 }
 
@@ -4786,13 +4830,79 @@ mod tests {
             .snapshots()
             .0
             .into_iter()
-            .map(|(v, s)| (v, s.iter().map(|p| p.player).collect()))
+            .map(|(v, s, _)| (v, s.iter().map(|p| p.player).collect()))
             .collect();
         assert_eq!(snaps[&1], vec![2]);
         assert_eq!(snaps[&2], vec![1]);
         assert!(snaps[&3].is_empty());
         r.player_left(2);
-        assert!(r.snapshots().0.iter().all(|(v, s)| *v != 2 && s.is_empty()));
+        assert!(r.snapshots().0.iter().all(|(v, s, _)| *v != 2 && s.is_empty()));
+    }
+
+    /// `snapshots()`'s NPC half: closes `combat-npc-encounter-system.md`
+    /// §6's push side (NPC existence/position was never broadcast to any
+    /// client before this). Same AOI-filtering shape as the player half
+    /// above, plus the health-fraction conversion.
+    #[test]
+    fn players_see_only_the_npcs_near_them_with_a_correct_health_fraction() {
+        let mut r = realm().with_enemies(one_enemy());
+        put(&mut r, 1, NEAR);
+        put(&mut r, 2, FAR);
+        let near_npc = r
+            .spawn_npc(1, ChunkCoord::from_world(NEAR), NEAR)
+            .expect("enemy 1 exists");
+        let far_npc = r
+            .spawn_npc(1, ChunkCoord::from_world(FAR), FAR)
+            .expect("enemy 1 exists");
+
+        let seen_by_1 = r
+            .snapshots()
+            .0
+            .into_iter()
+            .find(|(v, _, _)| *v == 1)
+            .unwrap()
+            .2;
+        assert_eq!(seen_by_1.len(), 1, "{seen_by_1:?}");
+        assert_eq!(seen_by_1[0].instance, near_npc);
+        assert_eq!(seen_by_1[0].enemy_id, 1);
+        assert_eq!(seen_by_1[0].pos, NEAR);
+        // one_enemy()'s max_health is 50.0: full health -> fraction 1.0.
+        assert_eq!(seen_by_1[0].health_fraction, 1.0);
+
+        // Damage it, short of a kill, and confirm the fraction drops —
+        // the client never sees raw health, only this.
+        let (resp, _) = r.handle(
+            1,
+            &Request::ResolveHit {
+                target: near_npc,
+                damage: 25.0,
+                range_cm: 1_500.0,
+                damage_type: WireDamageType::Slash,
+            },
+        );
+        assert!(matches!(resp, Response::HitResolved { kill: None, .. }), "{resp:?}");
+        let seen_by_1 = r
+            .snapshots()
+            .0
+            .into_iter()
+            .find(|(v, _, _)| *v == 1)
+            .unwrap()
+            .2;
+        assert_eq!(seen_by_1[0].health_fraction, 0.5);
+
+        // Player 2 stands right where far_npc was spawned: sees that
+        // one (same AOI radius the player-visibility half of this
+        // chokepoint already enforces) but not the one next to player 1,
+        // far across the map.
+        let seen_by_2 = r
+            .snapshots()
+            .0
+            .into_iter()
+            .find(|(v, _, _)| *v == 2)
+            .unwrap()
+            .2;
+        assert_eq!(seen_by_2.len(), 1, "{seen_by_2:?}");
+        assert_eq!(seen_by_2[0].instance, far_npc);
     }
 
     #[test]
@@ -4811,7 +4921,7 @@ mod tests {
         let hash = look_hash(b"red suit");
 
         let (snaps, notices) = r.snapshots();
-        let to_1: Vec<_> = snaps.iter().find(|(v, _)| *v == 1).unwrap().1.clone();
+        let to_1: Vec<_> = snaps.iter().find(|(v, _, _)| *v == 1).unwrap().1.clone();
         assert_eq!(to_1[0].look, hash);
         // Viewer 1 gets the block once; 2 sees 1, who has no look; 3 sees nobody.
         assert_eq!(
@@ -4844,7 +4954,7 @@ mod tests {
             r.snapshots()
                 .0
                 .into_iter()
-                .find(|(v, _)| *v == 1)
+                .find(|(v, _, _)| *v == 1)
                 .unwrap()
                 .1
         };
