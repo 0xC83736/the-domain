@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 18;
+pub const PROTOCOL_VERSION: u64 = 19;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -577,6 +577,28 @@ pub enum Notice {
     /// something a client computes or declares for itself.
     LightPhaseChanged {
         phase: LightPhase,
+    },
+    /// An NPC instance detected `target` and aggroed onto them
+    /// (`stealth-detection-system.md` §5's `resolve_detection_check`,
+    /// via `nexus_server`'s wiring at ADR-029), sent to everyone near
+    /// enough to have seen it — same audience reasoning as
+    /// [`Notice::NpcKilled`]. Purely presentational: the server's own
+    /// per-instance aggro bookkeeping is already authoritative the
+    /// moment it decides this, the same way `ResolveHit`'s damage
+    /// resolution is authoritative before any notice goes out.
+    NpcAggroed {
+        instance: NpcInstanceId,
+        enemy_id: EnemyId,
+        target: PlayerId,
+    },
+    /// The opposite of [`Notice::NpcAggroed`]: the instance lost its
+    /// target (moved out of detection range — ADR-029's current
+    /// limitation: only re-checked when the target player moves, not on
+    /// every tick or every other nearby player's move) and returned to
+    /// its idle/patrol state. Sent to the same audience.
+    NpcLostAggro {
+        instance: NpcInstanceId,
+        enemy_id: EnemyId,
     },
 }
 

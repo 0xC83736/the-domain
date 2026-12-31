@@ -160,6 +160,20 @@ extern "C"
          * code = the new phase, a NEXUS_NET_LIGHT_PHASE_* value.
          */
         NEXUS_NET_EVENT_LIGHT_PHASE_CHANGED = 30,
+        /**
+         * An NPC instance aggroed onto a player (seen by everyone near
+         * enough to have seen it): player = the NPC instance id,
+         * cell[0] = the enemy id, cell[1] = the target player's id
+         * (truncated to int32, same convention PARTY_JOINED/PARTY_LEFT
+         * already use for a player id in cell).
+         */
+        NEXUS_NET_EVENT_NPC_AGGROED = 31,
+        /**
+         * The opposite of NPC_AGGROED (seen by everyone near enough to
+         * have seen it): player = the NPC instance id, code = the
+         * enemy id.
+         */
+        NEXUS_NET_EVENT_NPC_LOST_AGGRO = 32,
     };
 
     enum : uint32_t
