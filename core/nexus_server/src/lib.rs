@@ -662,22 +662,56 @@ pub const DIG_YIELD_TOOL_TIER: usize = 0;
 pub const UNCLAIMED_DIG_YIELD_FRACTION: f32 = 0.25;
 
 /// `combat-npc-encounter-system.md` §9's "respawn timers" open decision
-/// — decided 31 Dec 2026: flat, not scaled with how many players are in
-/// the realm. `self.players.len()` is already available if scaling is
-/// wanted later; flat is the simpler default when nothing yet pushes
-/// toward the other option, same reasoning `UNCLAIMED_DIG_YIELD_FRACTION`
-/// and its siblings already use for an untested placeholder figure.
-/// Measured in real seconds against [`RealmState`]'s own continuous
-/// `clock`, not [`CLAIM_EPOCH_SECONDS`] (far too coarse — that unit is
-/// one real day, explicitly already flagged elsewhere as unsuitable for
-/// anything game-paced).
-pub const NPC_RESPAWN_SECONDS: f64 = 30.0;
+/// — decided 31 Dec 2026: flat bounds, not scaled with how many players
+/// are in the realm. `self.players.len()` is already available if
+/// scaling is wanted later; flat is the simpler default when nothing yet
+/// pushes toward the other option, same reasoning
+/// `UNCLAIMED_DIG_YIELD_FRACTION` and its siblings already use for an
+/// untested placeholder figure. Widened from a single flat 30s (this
+/// ADR's original shipped value) to a jittered 5..20s range the same
+/// day, so simultaneously-killed NPCs don't all pop back in lockstep —
+/// see [`roll_respawn_delay`]. Measured in real seconds against
+/// [`RealmState`]'s own continuous `clock`, not [`CLAIM_EPOCH_SECONDS`]
+/// (far too coarse — that unit is one real day, explicitly already
+/// flagged elsewhere as unsuitable for anything game-paced).
+pub const NPC_RESPAWN_SECONDS_MIN: f64 = 5.0;
+pub const NPC_RESPAWN_SECONDS_MAX: f64 = 20.0;
 
-/// A kill queued to reappear as a fresh spawn once [`NPC_RESPAWN_SECONDS`]
-/// has passed — tracked only in `nexus_server` (ephemeral, not
-/// persisted, same as [`RealmState::npc_targets`]), not in `nexus_combat`:
-/// a respawn is a brand-new [`NpcInstanceId`], never the dead one come
-/// back, so there's no instance-level state for the crate itself to own.
+/// A small, dependency-free splitmix64-style hash — deterministic,
+/// well-distributed, good enough for "pick a number in this range"
+/// without pulling in the `rand` crate for one scalar. Mirrors
+/// `nexus_equipment::itemization::hash_u64`/`roll_unit` exactly (that
+/// module's own doc comment explains why this project rolls its own
+/// rather than taking a `rand` dependency); duplicated here rather than
+/// made `pub` there, since itemization rolling and respawn timing are
+/// unrelated concerns that happen to want the same small utility.
+fn hash_u64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// A deterministic respawn delay in [`NPC_RESPAWN_SECONDS_MIN`],
+/// [`NPC_RESPAWN_SECONDS_MAX`]) from `seed` — same `seed` always yields
+/// the same delay (useful for tests), different seeds spread out
+/// respawns that would otherwise land on the same tick. Callers seed
+/// with the dead instance's id combined with the kill's clock time, so
+/// two kills never roll the same delay even if a future change ever
+/// reused an instance id (today's instance ids never repeat at all —
+/// see [`PendingRespawn`]'s own doc comment).
+fn roll_respawn_delay(seed: u64) -> f64 {
+    let unit = (hash_u64(seed) >> 11) as f64 / (1u64 << 53) as f64;
+    NPC_RESPAWN_SECONDS_MIN + unit * (NPC_RESPAWN_SECONDS_MAX - NPC_RESPAWN_SECONDS_MIN)
+}
+
+/// A kill queued to reappear as a fresh spawn once its rolled
+/// [`roll_respawn_delay`] has passed — tracked only in `nexus_server`
+/// (ephemeral, not persisted, same as [`RealmState::npc_targets`]), not
+/// in `nexus_combat`: a respawn is a brand-new [`NpcInstanceId`], never
+/// the dead one come back, so there's no instance-level state for the
+/// crate itself to own.
 #[derive(Debug, Clone, Copy)]
 struct PendingRespawn {
     enemy_id: EnemyId,
@@ -854,7 +888,7 @@ pub struct RealmState {
     /// [`NpcInstance`][nexus_combat::NpcInstance] itself already is.
     npc_targets: HashMap<NpcInstanceId, PlayerId>,
     /// Kills waiting to reappear as a fresh spawn (`combat-npc-encounter-system.md`
-    /// §9's respawn-timer open decision, settled at [`NPC_RESPAWN_SECONDS`]).
+    /// §9's respawn-timer open decision, settled at [`NPC_RESPAWN_SECONDS_MIN`]/[`NPC_RESPAWN_SECONDS_MAX`]).
     /// Drained in [`Self::tick`]. Ephemeral, same as [`Self::npc_targets`].
     npc_respawns: Vec<PendingRespawn>,
     /// Players who have reported a move.
@@ -2090,7 +2124,7 @@ impl RealmState {
         out
     }
 
-    /// Spawns every queued [`PendingRespawn`] whose [`NPC_RESPAWN_SECONDS`]
+    /// Spawns every queued [`PendingRespawn`] whose rolled respawn delay
     /// has elapsed, as a brand-new instance at the same spot the kill
     /// happened — never the dead instance id come back (see
     /// [`PendingRespawn`]'s own doc comment). No notice goes out: the
@@ -2555,15 +2589,17 @@ impl Realm for RealmState {
                         // any stale aggro entry for it would otherwise
                         // never be cleared (its instance id can never
                         // match again), and it's queued to reappear as a
-                        // fresh spawn once `NPC_RESPAWN_SECONDS` passes
-                        // (`combat-npc-encounter-system.md` §9, ADR-029).
+                        // fresh spawn once a jittered delay passes (see
+                        // `roll_respawn_delay`; `combat-npc-encounter-
+                        // system.md` §9, ADR-029/ADR-030).
                         if let Some(k) = &receipt.kill {
                             self.npc_targets.remove(target);
+                            let seed = target.wrapping_add(self.clock.to_bits());
                             self.npc_respawns.push(PendingRespawn {
                                 enemy_id: k.enemy_id,
                                 chunk: ChunkCoord::from_world(target_pos),
                                 pos: target_pos,
-                                respawn_at: self.clock + NPC_RESPAWN_SECONDS,
+                                respawn_at: self.clock + roll_respawn_delay(seed),
                             });
                         }
                         let kill = receipt.kill.map(|k| {
@@ -3743,7 +3779,7 @@ mod tests {
     }
 
     /// The farming loop this PR's respawn timer exists for: aggro the
-    /// enemy, kill it, wait out `NPC_RESPAWN_SECONDS`, and confirm a
+    /// enemy, kill it, wait out the respawn delay, and confirm a
     /// fresh instance has taken its place and can be aggroed again —
     /// not just a one-shot kill. Also exercises the `npc_targets`
     /// cleanup this PR added: a stale aggro entry for the dead instance
@@ -3784,7 +3820,9 @@ mod tests {
         assert_eq!(r.npc_instance_count(), 0);
 
         // Wait out the respawn timer: a fresh instance should appear.
-        r.tick(Duration::from_secs_f64(NPC_RESPAWN_SECONDS));
+        // Worst case: the delay is jittered in [NPC_RESPAWN_SECONDS_MIN,
+        // NPC_RESPAWN_SECONDS_MAX), so wait out the max to be sure.
+        r.tick(Duration::from_secs_f64(NPC_RESPAWN_SECONDS_MAX));
         assert_eq!(
             r.npc_instance_count(),
             1,

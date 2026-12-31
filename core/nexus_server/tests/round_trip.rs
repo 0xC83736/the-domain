@@ -7,7 +7,7 @@
 
 use nexus_combat::{BehaviorTier, EnemyArchetype, EnemyDef, EnemyTable, NpcInstanceId};
 use nexus_net::*;
-use nexus_server::{CollisionWorld, MoveRules, RealmDef, RealmState, Reason, NPC_RESPAWN_SECONDS};
+use nexus_server::{CollisionWorld, MoveRules, RealmDef, RealmState, Reason, NPC_RESPAWN_SECONDS_MAX};
 use nexus_world::ChunkCoord;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -775,11 +775,12 @@ fn a_move_its_input_does_not_explain_is_corrected() {
 
 /// The full farm loop over a real network connection: aggro a real
 /// spawned NPC by walking into its `aggro_range_cm`, land a lethal hit
-/// on it, then wait past [`NPC_RESPAWN_SECONDS`] and confirm a fresh
+/// on it, then wait past [`NPC_RESPAWN_SECONDS_MAX`] (the worst case for
+/// a jittered delay) and confirm a fresh
 /// instance has taken its place and can be aggroed again — proving
 /// ADR-029's aggro wiring and this PR's respawn timer work together end
 /// to end, over the wire, the way a real client would see them. Slow
-/// (~30 real seconds) by nature: the respawn timer is measured against
+/// (~20 real seconds, worst case) by nature: the respawn delay is measured against
 /// the server's real clock, same as any other tick-driven timer here.
 #[test]
 fn an_npc_can_be_aggroed_killed_and_farmed_again_after_it_respawns() {
@@ -831,7 +832,7 @@ fn an_npc_can_be_aggroed_killed_and_farmed_again_after_it_respawns() {
     // this long would otherwise trip.
     listen(
         &mut alice,
-        (NPC_RESPAWN_SECONDS * 1_000.0) as u64 + 500,
+        (NPC_RESPAWN_SECONDS_MAX * 1_000.0) as u64 + 500,
     );
 
     // Walks away and back in, same as the original aggro — proving the

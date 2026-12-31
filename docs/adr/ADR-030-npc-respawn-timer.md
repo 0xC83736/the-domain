@@ -129,3 +129,24 @@ workspace-dependency ones.
   related but separable decision with its own alternatives worth
   recording on their own terms, even though it touches the same
   `ResolveHit` handler.
+
+## Addendum, 2026-12-31 (same day): jittered instead of flat
+Widened `NPC_RESPAWN_SECONDS` (a single flat 30s) into
+`NPC_RESPAWN_SECONDS_MIN`/`NPC_RESPAWN_SECONDS_MAX` (5s..20s), so
+several NPCs killed around the same moment don't all pop back in
+lockstep. Rolled via a new `roll_respawn_delay(seed)`, seeded per-kill
+from the dead instance's id combined with the kill's clock time —
+deterministic for a given seed (so a test can reason about it), but
+different across kills even if the same enemy is farmed repeatedly in
+quick succession.
+
+Followed the same no-`rand`-crate discipline `nexus_equipment::itemization`
+already established for rarity/affix rolling: a small, dependency-free
+splitmix64-style hash (`nexus_server::hash_u64`, mirroring that module's
+own `hash_u64`/`roll_unit` exactly) scaled into the target range, rather
+than adding the `rand` crate for one scalar. Duplicated rather than
+shared across crates, since itemization rolling and respawn timing are
+unrelated concerns that happen to want the same small utility — the two
+existing tests (the in-process unit test and the real-network
+round-trip test) were updated to wait out `NPC_RESPAWN_SECONDS_MAX`
+(the worst case) rather than an exact value, and both still pass.
