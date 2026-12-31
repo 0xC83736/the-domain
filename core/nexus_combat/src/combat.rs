@@ -621,6 +621,7 @@ mod tests {
             stamina_or_resource_cost: 0.0,
             stability: 0.7,
             handling: 0.65,
+            noise_emission: 0.5,
         };
         let hit = WeaponHit::from_stats(&stats);
         assert_eq!(
@@ -658,6 +659,7 @@ mod tests {
                 stamina_or_resource_cost: 0.0,
                 stability: 0.6,
                 handling: 0.7,
+                noise_emission: 0.5,
             },
             slot_layout: vec![],
             archetype: "Rifle".to_string(),

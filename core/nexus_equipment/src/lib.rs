@@ -60,6 +60,7 @@ mod tests {
                 stamina_or_resource_cost: 0.0,
                 stability: 0.5,
                 handling: 0.6,
+                noise_emission: 0.4,
             },
             slot_layout: vec![],
             archetype: "SMG".to_string(),

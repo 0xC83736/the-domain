@@ -50,6 +50,14 @@ pub struct WeaponStatBlock {
     pub stamina_or_resource_cost: f32,
     pub stability: f32,
     pub handling: f32,
+    /// How detectable firing this weapon makes the shooter, for the
+    /// brief post-fire window `stealth-detection-system.md` §3
+    /// describes — not a loudness unit in meters/decibels, just a
+    /// scalar `StealthProfile::trigger_fire_noise_spike` feeds in
+    /// directly. A `Suppressor` mod (an existing `Muzzle`-slot mod,
+    /// weapon doc §3.1) lowers it via a `stat_deltas` entry like any
+    /// other field — no new mod shape needed.
+    pub noise_emission: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -86,6 +94,7 @@ pub enum WeaponStatField {
     StaminaOrResourceCost,
     Stability,
     Handling,
+    NoiseEmission,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -160,6 +169,7 @@ fn apply_field(stats: &mut WeaponStatBlock, field: WeaponStatField, modifier: Mo
         WeaponStatField::StaminaOrResourceCost => &mut stats.stamina_or_resource_cost,
         WeaponStatField::Stability => &mut stats.stability,
         WeaponStatField::Handling => &mut stats.handling,
+        WeaponStatField::NoiseEmission => &mut stats.noise_emission,
     };
     *target = apply_modifiers(*target, std::iter::once(modifier));
 }
@@ -229,6 +239,7 @@ mod tests {
                 stamina_or_resource_cost: 0.0,
                 stability: 0.6,
                 handling: 0.7,
+                noise_emission: 0.5,
             },
             slot_layout: vec![
                 ModSlot {

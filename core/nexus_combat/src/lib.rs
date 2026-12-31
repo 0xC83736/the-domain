@@ -16,6 +16,7 @@
 mod combat;
 mod def;
 mod ledger;
+mod stealth;
 
 pub use combat::{
     CombatError, CombatStore, DamageReceipt, HitContext, KillReceipt, NpcInstance, PlayerId,
@@ -23,6 +24,10 @@ pub use combat::{
 };
 pub use def::{BehaviorTier, DamageType, EnemyArchetype, EnemyDef, EnemyTable, NpcTableError};
 pub use ledger::{CombatChain, CombatEvent, CombatEventKind, CombatEventPayload};
+pub use stealth::{
+    detection_profile_for_enemy, resolve_detection_check, DetectionProfile, StealthProfile,
+    VisionModifierKind,
+};
 /// Re-exported so a caller resolving armor/weapon stats elsewhere doesn't
 /// need a separate `nexus_equipment` import just to build an `EnemyDef`
 /// or call [`WeaponHit::from_stats`].
