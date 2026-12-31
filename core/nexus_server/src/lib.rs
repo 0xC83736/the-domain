@@ -1285,17 +1285,22 @@ impl RealmState {
 
     /// Spawns NPCs from `nexus_worldgen`'s deterministic spawn-point
     /// selection (design doc §4; PR #65), resolving each placement's
-    /// opaque `tier` to a real `EnemyId` via `EnemyTable::ids_at_tier`
-    /// — the lowest-numbered matching id, so repeated calls against the
-    /// same enemy table and seed spawn the same enemies (`generate_spawn_points`
-    /// is already seed-deterministic; this keeps the resolution step
-    /// that way too, rather than picking at random). A placement whose
-    /// tier has no enemy in this realm's table is silently skipped —
-    /// a content gap (no enemy authored at that tier yet), not a caller
-    /// bug, same spirit as an empty enemy table starting empty rather
-    /// than erroring ([`RealmState::new`]). Returns how many NPCs were
-    /// actually spawned (placements skipped for a missing tier don't
-    /// count).
+    /// opaque `tier` to a real `EnemyId` via `EnemyTable::ids_at_tier`.
+    /// **ADR-033**: when more than one enemy shares a tier, `p.variant_roll`
+    /// (also seed-deterministic, so repeated calls against the same
+    /// table/seed still spawn the same enemies) picks uniformly among
+    /// them, sorted by id first so the roll-to-candidate mapping itself
+    /// doesn't depend on the table's internal (unspecified) iteration
+    /// order. Before ADR-033 this always took the lowest-numbered id,
+    /// making every other same-tier enemy unreachable content; every
+    /// enemy a tier's `tier_weights` can select is now actually
+    /// spawnable, given more than one is authored there. A placement
+    /// whose tier has no enemy in this realm's table is silently skipped
+    /// — a content gap (no enemy authored at that tier yet), not a
+    /// caller bug, same spirit as an empty enemy table starting empty
+    /// rather than erroring ([`RealmState::new`]). Returns how many NPCs
+    /// were actually spawned (placements skipped for a missing tier
+    /// don't count).
     pub fn populate_npc_spawns(
         &mut self,
         seed: u64,
@@ -1307,9 +1312,12 @@ impl RealmState {
         for p in placements {
             let mut candidates = self.combat.enemies().ids_at_tier(p.tier);
             candidates.sort();
-            let Some(&enemy_id) = candidates.first() else {
+            if candidates.is_empty() {
                 continue;
-            };
+            }
+            let idx = ((p.variant_roll * candidates.len() as f32) as usize)
+                .min(candidates.len() - 1);
+            let enemy_id = candidates[idx];
             let chunk = ChunkCoord::from_world(p.pos);
             if self.spawn_npc(enemy_id, chunk, p.pos).is_ok() {
                 spawned += 1;
@@ -6436,6 +6444,68 @@ mod tests {
             "expected at least one tier-1 placement to spawn"
         );
         assert_eq!(r.npc_instance_count(), spawned);
+    }
+
+    #[test]
+    fn populate_npc_spawns_reaches_every_enemy_sharing_a_tier() {
+        // ADR-033: before this, `populate_npc_spawns` always took the
+        // lowest-numbered id at a tier, so a second same-tier enemy was
+        // unreachable content. With two tier-1 enemies and a big enough
+        // area to roll many independent placements, both ids should
+        // actually get spawned.
+        let two_tier1_enemies = EnemyTable::build(vec![
+            nexus_combat::EnemyDef {
+                enemy_id: 1,
+                archetype: nexus_combat::EnemyArchetype::Grunt,
+                tier: 1,
+                max_health: 50.0,
+                armor: unarmored(),
+                behavior: nexus_combat::BehaviorTier::Aggro,
+                aggro_range_cm: 1_000.0,
+                flees_below_health: None,
+                loot_table_id: "wolf_common".to_string(),
+                xp_award: 25,
+                quest_kill_tags: Vec::new(),
+                visual_asset: None,
+            },
+            nexus_combat::EnemyDef {
+                enemy_id: 2,
+                archetype: nexus_combat::EnemyArchetype::Grunt,
+                tier: 1,
+                max_health: 50.0,
+                armor: unarmored(),
+                behavior: nexus_combat::BehaviorTier::Aggro,
+                aggro_range_cm: 1_000.0,
+                flees_below_health: None,
+                loot_table_id: "wolf_common".to_string(),
+                xp_award: 25,
+                quest_kill_tags: Vec::new(),
+                visual_asset: None,
+            },
+        ])
+        .expect("two distinct ids, no duplicates");
+
+        let mut r = realm().with_enemies(two_tier1_enemies);
+        let bounds = nexus_worldgen::AreaBounds {
+            min_xy: [0.0, 0.0],
+            max_xy: [20_000.0, 20_000.0],
+            height: 0.0,
+        };
+        let recipe = nexus_worldgen::SpawnTableRecipe {
+            tier_weights: vec![(1, 1.0)],
+            grid_cell_size: 500.0,
+            density: 1.0, // every grid cell gets a candidate point
+        };
+        r.populate_npc_spawns(7, &bounds, &recipe)
+            .expect("valid recipe and bounds");
+
+        let enemy_ids_seen: std::collections::HashSet<_> =
+            r.combat.instances().map(|n| n.enemy_id).collect();
+        assert_eq!(
+            enemy_ids_seen,
+            [1, 2].into_iter().collect(),
+            "both same-tier enemies should be reachable, not just the lowest id"
+        );
     }
 
     #[test]
