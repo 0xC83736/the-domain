@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 19;
+pub const PROTOCOL_VERSION: u64 = 20;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -658,6 +658,32 @@ pub struct PlayerSnapshot {
     pub look: u64,
 }
 
+/// One NPC near this player, in a [`ServerMessage::Snapshot`] —
+/// closes `combat-npc-encounter-system.md` §6's "push NPC positions/
+/// health-bar-visible-fraction for rendering" push side (nothing had
+/// ever broadcast NPC existence to clients before this; ADR-029 and
+/// ADR-030 both named it as a pre-existing gap they deliberately
+/// didn't widen).
+///
+/// Unlike [`PlayerSnapshot`], a client has no reason to interpolate
+/// this between snapshots: no NPC AI tick loop exists yet
+/// (`combat-npc-encounter-system.md` §3), so a spawned NPC's `pos`
+/// never changes on its own — it only ever appears, holds still, and
+/// eventually disappears (on death) or jumps straight to a new spot
+/// (on respawn, ADR-030). Smoothing a value that's either constant or
+/// an intentional teleport would be smoothing noise, not motion.
+#[derive(Encode, Decode, Clone, Copy, Debug, PartialEq)]
+pub struct NpcSnapshot {
+    pub instance: NpcInstanceId,
+    pub enemy_id: EnemyId,
+    pub pos: [f32; 3],
+    /// Current health over max health, already clamped to `0.0..=1.0`
+    /// server-side — the client never computes or sees raw health
+    /// numbers, only this fraction, matching every other "client only
+    /// displays a server-pushed value" boundary in this project.
+    pub health_fraction: f32,
+}
+
 #[derive(Encode, Decode, Clone, Debug, PartialEq)]
 pub enum ClientMessage {
     Request {
@@ -701,11 +727,13 @@ pub enum ServerMessage {
         seq: u32,
         state: MoveState,
     },
-    /// Unreliable, every server tick: the other players near this one, at
-    /// server time `time` (seconds). Anyone not listed is out of range.
+    /// Unreliable, every server tick: the other players and NPCs near
+    /// this one, at server time `time` (seconds). Anyone/anything not
+    /// listed is out of range.
     Snapshot {
         time: f64,
         players: Vec<PlayerSnapshot>,
+        npcs: Vec<NpcSnapshot>,
     },
 }
 
@@ -750,6 +778,12 @@ mod tests {
                 },
                 look: 42,
             }],
+            npcs: vec![NpcSnapshot {
+                instance: 5,
+                enemy_id: 1,
+                pos: [10.0, 20.0, 30.0],
+                health_fraction: 0.5,
+            }],
         };
         assert_eq!(decode::<ServerMessage>(&encode(&s)), Some(s));
     }
@@ -768,7 +802,11 @@ mod tests {
                 look: look_hash(&[i as u8]),
             })
             .collect();
-        let bytes = encode(&ServerMessage::Snapshot { time: 1.0, players });
+        let bytes = encode(&ServerMessage::Snapshot {
+            time: 1.0,
+            players,
+            npcs: Vec::new(),
+        });
         assert!(bytes.len() < 4000, "{} bytes", bytes.len());
     }
 

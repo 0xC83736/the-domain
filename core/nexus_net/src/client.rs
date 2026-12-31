@@ -61,6 +61,13 @@ pub struct NetClient {
     /// (seq, position) of recent moves, oldest first.
     sent: VecDeque<(u32, [f32; 3])>,
     remotes: RemoteView,
+    /// The last snapshot's NPCs, unlike `remotes` not interpolated —
+    /// see [`NpcSnapshot`]'s own doc comment for why. Replaced whole on
+    /// every newer snapshot; an out-of-order (stale) unreliable packet
+    /// is ignored via `remote_npcs_time`, the same staleness guard
+    /// `RemoteView::push` applies to `remotes` internally.
+    remote_npcs: Vec<NpcSnapshot>,
+    remote_npcs_time: f64,
     looks: HashMap<u64, Vec<u8>>,
     look_order: VecDeque<u64>,
     /// Recent input frames, newest last, and the number of the next one.
@@ -90,6 +97,8 @@ impl NetClient {
             next_seq: 1,
             sent: VecDeque::new(),
             remotes: RemoteView::default(),
+            remote_npcs: Vec::new(),
+            remote_npcs_time: f64::NEG_INFINITY,
             looks: HashMap::new(),
             look_order: VecDeque::new(),
             inputs: VecDeque::new(),
@@ -197,6 +206,12 @@ impl NetClient {
         self.remotes.sample()
     }
 
+    /// The NPCs in range, as of the last snapshot — not interpolated
+    /// (see [`NpcSnapshot`]'s own doc comment for why).
+    pub fn remote_npcs(&self) -> &[NpcSnapshot] {
+        &self.remote_npcs
+    }
+
     /// Exchanges packets and returns what happened. `dt` is the time since
     /// the last update.
     pub fn update(&mut self, dt: Duration) -> Vec<ClientEvent> {
@@ -239,8 +254,12 @@ impl NetClient {
 
         while let Some(bytes) = self.client.receive_message(CHANNEL_SNAPSHOTS) {
             match decode::<ServerMessage>(&bytes) {
-                Some(ServerMessage::Snapshot { time, players }) => {
-                    self.remotes.push(time, &players)
+                Some(ServerMessage::Snapshot { time, players, npcs }) => {
+                    self.remotes.push(time, &players);
+                    if time > self.remote_npcs_time {
+                        self.remote_npcs_time = time;
+                        self.remote_npcs = npcs;
+                    }
                 }
                 _ => failure = Some("the server sent a message this client can't read".into()),
             }
