@@ -37,6 +37,9 @@ public class NexusCore : ModuleRules
             "HTTP",
         });
 
+        // The UI's fonts and icons are loose files (NexusUIStyle.h): stage them with a packaged game.
+        RuntimeDependencies.Add("$(PluginDir)/Resources/UI/...", StagedFileType.NonUFS);
+
         // Rust FFI library path — built via cargo before UE compilation (see
         // build.bat). The Cargo workspace root is the repo root (one level
         // above plugins/), not core/, so cargo's output lands in

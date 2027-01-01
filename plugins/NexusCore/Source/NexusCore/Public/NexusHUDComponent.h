@@ -8,6 +8,7 @@ class SWidget;
 class UInputAction;
 class UInputMappingContext;
 class ULocalPlayer;
+class UNexusItemDefinition;
 
 /** A key hint in the HUD's corner, e.g. "P  Avatar". */
 USTRUCT(BlueprintType)
@@ -23,9 +24,8 @@ struct NEXUSCORE_API FNexusHUDHint
 };
 
 /**
- * One of the four generic ability slots on the five-slot hotbar — the
- * fifth slot is always the terrain tool (GetHotbarText/IsToolEquipped),
- * since that one already has real gameplay behind it.
+ * One of up to four ability slots on the hotbar, after the terrain
+ * tool's and the weapon's, which have gameplay behind them already.
  */
 USTRUCT(BlueprintType)
 struct NEXUSCORE_API FNexusAbilitySlot
@@ -66,25 +66,27 @@ struct NEXUSCORE_API FNexusMinimapBlip
  * controlled player shows it. It draws:
  *  - a crosshair in the middle, coloured by what the terrain tool points at
  *    (cyan: you can dig or build there; red: you can't; white: anything else);
- *  - a compass strip along the top (0 degrees of yaw is north);
- *  - where you are in the top-left corner ("Regolith · Dig Site");
+ *  - a compass ruler along the top (0 degrees of yaw is north), with
+ *    where you are under it ("REGOLITH · DIG SITE");
  *  - the brush size and dig/build keys while aiming at ground you can edit;
- *  - a hotbar slot at the bottom for the terrain tool, lit while it is
- *    equipped, with the key that equips it, alongside four generic
- *    ability slots (AbilitySlots) completing the five-slot hotbar;
- *  - a health bar in the bottom-left corner (Health01);
- *  - an objective line under the location readout (ObjectiveText),
+ *  - a hotbar of round slots at the bottom: the terrain tool, the weapon
+ *    and any AbilitySlots, each with its key and lit while in use, then
+ *    the weapon's ammunition (UNexusWeaponHUDComponent);
+ *  - a health bar in the bottom-left corner (Health01), and while the
+ *    player burns a glow round the edges of the view (Burning01);
+ *  - the tracked objective in the top-left corner (ObjectiveText),
  *    with an optional progress bar (ObjectiveProgress01);
- *  - a minimap in the top-right corner: a north-up ring with this
+ *  - a minimap in the bottom-right corner: a north-up ring with this
  *    player's heading and nearby players' blips (GetMinimapBlips);
- *  - the wallet's Shards balance under the minimap (ShardsBalance);
+ *  - the wallet's Shards balance in the top-right corner (ShardsBalance);
  *  - a contextual interact prompt just below the crosshair
  *    (InteractPromptText), one callout shared by every interaction;
  *  - key hints in the bottom-right corner (Hints).
  *
  * Key names come from Controls, the player's mapping context, so they match
- * the real bindings. The HUD hides while the avatar editor or the pause
- * menu is open.
+ * the real bindings. The HUD hides while the avatar editor, the pause
+ * menu or a full-screen panel is open. The look follows the First-Person
+ * HUD board: bare bars and rings, no boxes.
  */
 UCLASS(ClassGroup = (Nexus), meta = (BlueprintSpawnableComponent))
 class NEXUSCORE_API UNexusHUDComponent : public UActorComponent
@@ -113,13 +115,17 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
     TObjectPtr<UInputAction> EquipAction;
 
+    /** Named on the weapon's hotbar slot. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
+    TObjectPtr<UInputAction> WeaponAction;
+
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
     FLinearColor EditableColor = FLinearColor(0.13f, 0.83f, 0.93f);
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
     FLinearColor ForbiddenColor = FLinearColor(1.f, 0.25f, 0.2f);
 
-    /** Slots 2-5 of the hotbar, left to right next to the terrain tool's slot. Up to four are drawn; the rest are ignored. */
+    /** Hotbar slots after the terrain tool's and the weapon's. Up to four are drawn; the rest are ignored. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
     TArray<FNexusAbilitySlot> AbilitySlots;
 
@@ -127,7 +133,11 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD", meta = (ClampMin = "0", ClampMax = "1"))
     float Health01 = 1.f;
 
-    /** Shown under the location readout; empty hides the whole objective tracker. */
+    /** 0..1: how much of the burning effect to draw. UNexusHealthComponent sets this and Health01. */
+    UPROPERTY(BlueprintReadWrite, Category = "HUD")
+    float Burning01 = 0.f;
+
+    /** The tracked objective; empty hides the whole tracker. The quest journal fills it from the active quest. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
     FText ObjectiveText;
 
@@ -181,6 +191,13 @@ public:
     /** The terrain tool's hotbar slot: its key and name, e.g. "1   Terrain Tool". Empty without a tool. */
     UFUNCTION(BlueprintPure, Category = "HUD")
     FText GetHotbarText() const;
+
+    /** The weapon's hotbar slot, e.g. "2   M1911 Pistol"; empty (and hidden) with no weapon equipped or in the bag. */
+    UFUNCTION(BlueprintPure, Category = "HUD")
+    FText GetWeaponSlotText() const;
+
+    /** The equipped weapon, else the first one in the bag that could be; null with neither. */
+    const UNexusItemDefinition* GetWeaponSlotItem() const;
 
     /** Whether the hotbar slot is lit: the terrain tool is equipped. */
     UFUNCTION(BlueprintPure, Category = "HUD")

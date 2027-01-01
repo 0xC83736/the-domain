@@ -101,6 +101,9 @@ public:
     UFUNCTION(BlueprintCallable, Category = "Avatar")
     void CloseEditor();
 
+    /** Swings the editor's camera around the avatar; does nothing while the editor is closed. */
+    void TurnEditorView(float Degrees);
+
     UFUNCTION(BlueprintCallable, Category = "Avatar")
     void ToggleEditor();
 

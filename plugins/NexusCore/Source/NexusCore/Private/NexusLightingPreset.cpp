@@ -100,15 +100,18 @@ APostProcessVolume* FindOrSpawnUnboundVolume(UWorld* World)
     APostProcessVolume* Volume = World->SpawnActor<APostProcessVolume>(FVector::ZeroVector, FRotator::ZeroRotator, Params);
     if (Volume)
     {
-        Volume->bUnbound = true;
 #if WITH_EDITOR
         if (!World->IsGameWorld())
         {
             Volume->SetActorLabel(TEXT("PostProcess"));
             Volume->SetFolderPath(TEXT("Lighting"));
+            // Must happen before bUnbound is set: APostProcessVolume refuses
+            // to change this flag on an unbound volume (asserts in
+            // AActor::SetIsSpatiallyLoaded).
             Volume->SetIsSpatiallyLoaded(false);
         }
 #endif
+        Volume->bUnbound = true;
     }
     return Volume;
 }

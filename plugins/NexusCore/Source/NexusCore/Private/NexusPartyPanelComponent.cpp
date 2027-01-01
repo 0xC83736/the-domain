@@ -5,96 +5,68 @@
 #include "Engine/World.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
-#include "NexusAvatarComponent.h"
-#include "NexusPauseMenuComponent.h"
-#include "Styling/CoreStyle.h"
-#include "Widgets/Layout/SBorder.h"
-#include "Widgets/Layout/SBox.h"
-#include "Widgets/SBoxPanel.h"
-#include "Widgets/SOverlay.h"
-#include "Widgets/Text/STextBlock.h"
+#include "NexusUIWidgets.h"
 
 #define LOCTEXT_NAMESPACE "NexusHUD"
 
 namespace
 {
-const FLinearColor HudText(0.9f, 0.94f, 1.f, 0.9f);
-const FLinearColor HudShadow(0.f, 0.f, 0.f, 0.7f);
+using namespace NexusUI;
+using FSelf = TWeakObjectPtr<UNexusPartyPanelComponent>;
 constexpr int32 MaxPartyRows = 6;
 
-TSharedRef<SWidget> HudBar(FVector2D Size, TAttribute<float> Fraction, TAttribute<FLinearColor> Color)
-{
-    return SNew(SOverlay)
-        + SOverlay::Slot()
-        [
-            SNew(SBox).WidthOverride(Size.X).HeightOverride(Size.Y)
-            [
-                SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
-                .BorderBackgroundColor(FLinearColor(0.f, 0.f, 0.f, 0.45f))
-            ]
-        ]
-        + SOverlay::Slot().HAlign(HAlign_Left)
-        [
-            SNew(SBox).HeightOverride(Size.Y)
-            .WidthOverride_Lambda([Size, Fraction]() { return Size.X * FMath::Clamp(Fraction.Get(), 0.f, 1.f); })
-            [
-                SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush")).BorderBackgroundColor_Lambda([Color]() {
-                    return FSlateColor(Color.Get());
-                })
-            ]
-        ];
-}
+FLinearColor Indigo() { return Hex(TEXT("a5b4fc")); }
 
 /** One fixed party row; collapses entirely when Members has nothing at Index. */
-TSharedRef<SWidget> PartyRow(TWeakObjectPtr<UNexusPartyPanelComponent> Self, int32 Index)
+TSharedRef<SWidget> PartyRow(FSelf Self, int32 Index)
 {
-    auto Member = [Self, Index]() -> const FNexusPartyMember* {
-        return Self.IsValid() && Self->Members.IsValidIndex(Index) ? &Self->Members[Index] : nullptr;
-    };
-    return SNew(SBox)
-        .Visibility_Lambda([Member]() { return Member() ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
-        .Padding(FMargin(0.f, 2.f))
+    auto Member = [Self, Index]() -> const FNexusPartyMember* { return Self.IsValid() && Self->Members.IsValidIndex(Index) ? &Self->Members[Index] : nullptr; };
+    auto IsSelf = [Member]() { return Member() && Member()->bLocalPlayer; };
+    return SNew(SHorizontalBox)
+        .Visibility_Lambda([Member]() { return DrawnIf(Member() != nullptr); })
+        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.f, 6.f, 8.f, 0.f)
         [
-            SNew(SBorder)
-            .BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
-            .BorderBackgroundColor_Lambda([Member]() {
-                const FNexusPartyMember* M = Member();
-                return M && M->bLocalPlayer ? FLinearColor(0.13f, 0.83f, 0.93f, 0.12f) : FLinearColor(0.f, 0.f, 0.f, 0.3f);
-            })
-            .Padding(FMargin(8.f, 4.f))
+            SNew(SOverlay)
+            + SOverlay::Slot()
+            [
+                SNew(SBorder).BorderImage(Rounded(13.f))
+                .BorderBackgroundColor_Lambda([IsSelf]() { return FSlateColor(IsSelf() ? Indigo().CopyWithNewOpacity(0.2f) : FLinearColor(1.f, 1.f, 1.f, 0.06f)); })
+            ]
+            + SOverlay::Slot()
+            [
+                SNew(SRing).Size(26.f).Thickness(1.5f).Color_Lambda([IsSelf]() { return IsSelf() ? Indigo() : FLinearColor(1.f, 1.f, 1.f, 0.2f); })
+            ]
+            + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center)
+            [
+                Txt(TAttribute<FText>::CreateLambda([Member]() { return Member() ? FText::FromString(Member()->DisplayName.ToString().Left(1).ToUpper()) : FText::GetEmpty(); }), 11.f, FSlateColor(Ink()), true)
+            ]
+        ]
+        + SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center).Padding(0.f, 6.f, 0.f, 0.f)
+        [
+            SNew(SVerticalBox)
+            + SVerticalBox::Slot().AutoHeight()
             [
                 SNew(SHorizontalBox)
-                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.f, 0.f, 6.f, 0.f)
+                + SHorizontalBox::Slot().AutoWidth()
                 [
-                    SNew(STextBlock)
-                    .Visibility_Lambda([Member]() { const FNexusPartyMember* M = Member(); return M && M->bLeader ? EVisibility::Visible : EVisibility::Collapsed; })
-                    .Text(FText::FromString(TEXT("\u2605"))) // a plain star glyph, not an asset icon
-                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 12))
-                    .ColorAndOpacity(FLinearColor(0.96f, 0.76f, 0.26f, 0.95f))
+                    Txt(TAttribute<FText>::CreateLambda([Member]() { return Member() ? Member()->DisplayName : FText::GetEmpty(); }), 10.5f,
+                        TAttribute<FSlateColor>::CreateLambda([IsSelf]() { return FSlateColor(IsSelf() ? Ink() : Hex(TEXT("dce3eb"))); }))
                 ]
-                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(5.f, 0.f, 0.f, 0.f)
                 [
-                    SNew(SBox).WidthOverride(96.f)
+                    SNew(SBox).Visibility_Lambda([Member]() { return DrawnIf(Member() && Member()->bLeader); })
                     [
-                        SNew(STextBlock)
-                        .Text_Lambda([Member]() { const FNexusPartyMember* M = Member(); return M ? M->DisplayName : FText::GetEmpty(); })
-                        .Font(FCoreStyle::GetDefaultFontStyle("Regular", 12))
-                        .ColorAndOpacity(HudText)
-                        .ShadowOffset(FVector2D(1.f, 1.f))
-                        .ShadowColorAndOpacity(HudShadow)
+                        SNew(SHorizontalBox)
+                        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)[Icon(TEXT("star"), 9.f, FSlateColor(Indigo()))]
+                        + SHorizontalBox::Slot().AutoWidth().Padding(3.f, 0.f, 0.f, 0.f)[Txt(LOCTEXT("Leader", "Leader"), 10.f, FSlateColor(Indigo()))]
                     ]
                 ]
-                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8.f, 0.f, 0.f, 0.f)
-                [
-                    HudBar(FVector2D(90.f, 8.f),
-                           TAttribute<float>::CreateLambda([Member]() { const FNexusPartyMember* M = Member(); return M ? M->Health01 : 1.f; }),
-                           TAttribute<FLinearColor>::CreateLambda([Member]() {
-                               const float H = Member() ? Member()->Health01 : 1.f;
-                               return H > 0.5f ? FLinearColor(0.2f, 0.85f, 0.55f, 0.95f)
-                                               : FMath::Lerp(FLinearColor(0.9f, 0.3f, 0.25f, 0.95f),
-                                                              FLinearColor(0.95f, 0.75f, 0.2f, 0.95f), H / 0.5f);
-                           }))
-                ]
+            ]
+            + SVerticalBox::Slot().AutoHeight().Padding(0.f, 3.f, 0.f, 0.f)
+            [
+                SNew(SBar).Height(3.f)
+                .Fraction_Lambda([Member]() { return Member() ? Member()->Health01 : 1.f; })
+                .Color_Lambda([Member]() { return Member() && Member()->Health01 <= 0.3f ? Red() : Hex(TEXT("6ee7b7")); })
             ]
         ];
 }
@@ -114,26 +86,7 @@ bool UNexusPartyPanelComponent::IsLocalPlayerPawn() const
 
 bool UNexusPartyPanelComponent::IsHUDVisible() const
 {
-    if (!IsLocalPlayerPawn() || Members.Num() == 0)
-    {
-        return false;
-    }
-    const AActor* Owner = GetOwner();
-    if (const UNexusAvatarComponent* Avatar = Owner->FindComponentByClass<UNexusAvatarComponent>())
-    {
-        if (Avatar->IsEditorOpen())
-        {
-            return false;
-        }
-    }
-    if (const UNexusPauseMenuComponent* Pause = Owner->FindComponentByClass<UNexusPauseMenuComponent>())
-    {
-        if (Pause->IsOpen())
-        {
-            return false;
-        }
-    }
-    return true;
+    return IsLocalPlayerPawn() && Members.Num() > 0 && IsHUDShown(GetOwner());
 }
 
 FText UNexusPartyPanelComponent::GetLootRuleText() const
@@ -165,46 +118,41 @@ void UNexusPartyPanelComponent::TickComponent(float DeltaTime, ELevelTick TickTy
         return;
     }
 
-    TWeakObjectPtr<UNexusPartyPanelComponent> Self(this);
-    auto Visible = [Self]() {
-        return Self.IsValid() && Self->IsHUDVisible() ? EVisibility::HitTestInvisible : EVisibility::Collapsed;
-    };
-
-    TSharedRef<SVerticalBox> Rows = SNew(SVerticalBox);
+    FSelf Self(this);
+    TSharedRef<SVerticalBox> Rows = SNew(SVerticalBox)
+        + SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 2.f)
+        [
+            SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().FillWidth(1.f)
+            [
+                Txt(TAttribute<FText>::CreateLambda([Self]() { return FText::Format(LOCTEXT("PartyCount", "PARTY ({0}/{1})"), Self.IsValid() ? Self->Members.Num() : 0, MaxPartyRows); }),
+                    9.5f, FSlateColor(Indigo()), true)
+            ]
+            + SHorizontalBox::Slot().AutoWidth()
+            [
+                Txt(TAttribute<FText>::CreateLambda([Self]() { return Self.IsValid() ? Self->GetLootRuleText() : FText::GetEmpty(); }), 9.f, FSlateColor(Muted()))
+            ]
+        ];
     for (int32 I = 0; I < MaxPartyRows; ++I)
     {
-        Rows->AddSlot().AutoHeight()
-        [
-            PartyRow(Self, I)
-        ];
+        Rows->AddSlot().AutoHeight()[PartyRow(Self, I)];
     }
 
-    Widget = SNew(SOverlay)
-        .Visibility_Lambda(Visible)
-        + SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Top).Padding(24.f, 90.f, 0.f, 0.f)
-        [
-            SNew(SVerticalBox)
-            + SVerticalBox::Slot().AutoHeight()
+    Widget = SNew(SBox).Visibility_Lambda([Self]() { return DrawnIf(Self.IsValid() && Self->IsHUDVisible()); })
+    [
+        HudLayer(Self,
+            SNew(SOverlay)
+            + SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Top).Padding(32.f, 128.f, 0.f, 0.f)
             [
-                Rows
-            ]
-            + SVerticalBox::Slot().AutoHeight().Padding(8.f, 4.f, 0.f, 0.f)
-            [
-                SNew(STextBlock)
-                .Text_Lambda([Self]() {
-                    if (!Self.IsValid())
-                    {
-                        return FText::GetEmpty();
-                    }
-                    return FText::Format(LOCTEXT("PartyLoot", "PARTY {0}/{1}  ·  {2}"), Self->Members.Num(), MaxPartyRows,
-                                         Self->GetLootRuleText());
-                })
-                .Font(FCoreStyle::GetDefaultFontStyle("Regular", 10))
-                .ColorAndOpacity(HudText.CopyWithNewOpacity(0.75f))
-                .ShadowOffset(FVector2D(1.f, 1.f))
-                .ShadowColorAndOpacity(HudShadow)
-            ]
-        ];
+                SNew(SBox).WidthOverride(220.f)
+                [
+                    SNew(SBorder).BorderImage(Rounded(10.f)).BorderBackgroundColor(Indigo().CopyWithNewOpacity(0.2f)).Padding(1.f)
+                    [
+                        SNew(SBorder).BorderImage(Rounded(9.f)).BorderBackgroundColor(Hex(TEXT("0a0d12"), 0.8f)).Padding(10.f)[Rows]
+                    ]
+                ]
+            ])
+    ];
 
     WidgetPlayer = PC->GetLocalPlayer();
     Viewport->AddViewportWidgetForPlayer(PC->GetLocalPlayer(), Widget.ToSharedRef(), 6);

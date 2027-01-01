@@ -12,7 +12,7 @@ class ULocalPlayer;
  *
  * The Level & XP HUD element. Put it on the player's pawn alongside
  * UNexusHUDComponent; only a locally controlled player shows it. It draws:
- *  - a persistent level/XP readout docked above the ability hotbar;
+ *  - a persistent level ring and XP sliver docked right of the health bar;
  *  - an XP-gain toast stack when GrantXP is called;
  *  - a level-up celebration banner when a level threshold is crossed;
  *  - a milestone bonus-point callout (GrantMilestoneBonusPoint).
@@ -59,12 +59,13 @@ public:
      * Adds Amount XP and queues a toast naming Source (e.g. "Quest Complete").
      * If the grant crosses one or more level thresholds, loops SetLevel-style
      * bookkeeping so a big grant can span several levels, and queues the
-     * level-up celebration for the last level reached.
+     * level-up celebration for the last level reached. Each level adds a
+     * Skill Point to the pawn's UNexusSkillTreeComponent.
      */
     UFUNCTION(BlueprintCallable, Category = "LevelXP")
     void GrantXP(int32 Amount, const FText& Source);
 
-    /** A milestone bonus skill point — its own callout, distinct from an ordinary level-up. */
+    /** Adds a milestone's bonus skill point — its own callout, distinct from an ordinary level-up. */
     UFUNCTION(BlueprintCallable, Category = "LevelXP")
     void GrantMilestoneBonusPoint(const FText& Reason);
 
@@ -82,10 +83,12 @@ protected:
 
 private:
     bool IsLocalPlayerPawn() const;
+    void AddSkillPoints(int32 Points);
 
     struct FNexusXPToast
     {
         FText Text;
+        FText Source;
         float Remaining = 0.f;
     };
     TArray<FNexusXPToast> Toasts;

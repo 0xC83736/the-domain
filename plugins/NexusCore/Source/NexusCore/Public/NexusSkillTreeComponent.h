@@ -29,13 +29,21 @@ struct NEXUSCORE_API FNexusSkillNode
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SkillTree")
     FText DisplayName;
 
-    /** Row in the tree layout. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SkillTree")
-    int32 Tier = 0;
+    /** What it does, for the panel's detail card; empty until designed. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SkillTree", meta = (MultiLine = true))
+    FText Description;
 
-    /** Column within its tier, for layout only. */
+    /** Row in the tree layout: 1 at the bottom, 3 (the capstones) at the top. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SkillTree", meta = (ClampMin = 1, ClampMax = 3))
+    int32 Tier = 1;
+
+    /** Place along its tier, for layout only: 0 (left) to about 4.5 (right), fractions allowed. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SkillTree")
-    int32 Column = 0;
+    float Column = 0.f;
+
+    /** The tree's top node: drawn larger, in violet. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SkillTree")
+    bool bCapstone = false;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "SkillTree")
     TArray<FName> Prerequisites;
@@ -58,10 +66,13 @@ struct NEXUSCORE_API FNexusSkillNode
 /**
  * UNexusSkillTreeComponent
  *
- * The skill tree panel: four trees (Combat / Traversal / Crafting &
- * Engineering / Trade & Influence), each a DAG of FNexusSkillNode laid
- * out by Tier/Column with connector lines drawn between a node and its
- * prerequisites, greyed/affordable/unlocked exactly as
+ * The skill tree panel, laid out like the Skill Tree board: a rail of
+ * four trees (Combat / Traversal / Crafting & Engineering / Trade &
+ * Influence), each a DAG of FNexusSkillNode placed by Tier/Column with
+ * connector lines between a node and its prerequisites, and a detail
+ * card for the selected node with its cost and what is still missing.
+ * Only Combat has nodes so far (the board's own). They gate and cost for
+ * real, but no gameplay system reads them yet. Lock states work as
  * skills-progression-system.md §4 describes: "UE5 computes *visual*
  * lock state client-side from the pushed data purely for responsive
  * UI, but the actual unlock always round-trips through the real
@@ -123,6 +134,27 @@ public:
     UFUNCTION(BlueprintPure, Category = "SkillTree")
     int32 GetSkillPointsAvailable() const { return SkillPointsTotal - SkillPointsSpent; }
 
+    /** The player's level, from the pawn's UNexusLevelXPComponent (1 without one). */
+    UFUNCTION(BlueprintPure, Category = "SkillTree")
+    int32 GetPlayerLevel() const;
+
+    UFUNCTION(BlueprintCallable, Category = "SkillTree")
+    void SetTree(ENexusSkillTree Tree);
+
+    UFUNCTION(BlueprintCallable, Category = "SkillTree")
+    void SelectNode(FName NodeId) { SelectedNode = NodeId; }
+
+    /** The node the detail card shows: the one picked, else the tree's first; null for an empty tree. */
+    const FNexusSkillNode* GetSelectedNode() const;
+
+    /** Why a node can't be unlocked yet ("Requires Level 12 · 2 SP"); empty once it can, or once it is. */
+    UFUNCTION(BlueprintPure, Category = "SkillTree")
+    FText GetLockReason(FName NodeId, int32 PlayerLevel) const;
+
+    /** Whether RequestRespecNode would do anything: unlocked, and nothing unlocked depends on it. */
+    UFUNCTION(BlueprintPure, Category = "SkillTree")
+    bool CanRespecNode(FName NodeId) const;
+
     /** The array for ActiveTree — the one both the layout and every lookup below reads. */
     TArray<FNexusSkillNode>& ActiveNodes();
     const TArray<FNexusSkillNode>& ActiveNodes() const;
@@ -152,7 +184,11 @@ private:
     const FNexusSkillNode* FindNode(FName NodeId) const;
     FNexusSkillNode* FindNodeMutable(FName NodeId);
 
+    /** Keeps ShardsAvailable equal to the wallet the HUD shows. */
+    void SyncShards();
+
     bool bOpen = false;
+    FName SelectedNode;
 
     TSharedPtr<SWidget> Widget;
     TWeakObjectPtr<ULocalPlayer> WidgetPlayer;

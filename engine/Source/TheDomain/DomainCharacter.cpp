@@ -6,19 +6,27 @@
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
 #include "GameFramework/CharacterMovementComponent.h"
+#include "GameFramework/PlayerController.h"
 #include "GameFramework/SpringArmComponent.h"
 #include "InputActionValue.h"
 #include "NexusAvatarComponent.h"
+#include "NexusConfirmDialogComponent.h"
 #include "NexusHUDComponent.h"
+#include "NexusHealthComponent.h"
 #include "NexusInventoryComponent.h"
 #include "NexusLevelXPComponent.h"
+#include "NexusLoadoutComponent.h"
 #include "NexusPartyPanelComponent.h"
 #include "NexusPauseMenuComponent.h"
 #include "NexusQuestLogComponent.h"
 #include "NexusSkillTreeComponent.h"
 #include "NexusTerrainToolComponent.h"
+#include "NexusWeaponComponent.h"
 #include "NexusWeaponHUDComponent.h"
 #include "NexusZoneBannerComponent.h"
+#include "NexusInputLabels.h"
+#include "NexusInteractable.h"
+#include "Engine/OverlapResult.h"
 
 ADomainCharacter::ADomainCharacter()
 {
@@ -61,11 +69,13 @@ ADomainCharacter::ADomainCharacter()
     FirstPersonMesh->SetCastShadow(false);
     FirstPersonMesh->SetVisibility(false);
 
-    // Rides the first-person mesh's head bone so the view follows the body's
-    // animation; transform and FOV values match Epic's template.
+    // On the capsule, not the head bone: riding the bone made the view bob and
+    // sway with every running stride. Tick (UpdateFirstPersonCamera) eases it
+    // towards the head's position instead, so it stays with the body without
+    // the shake. FOV values match Epic's template.
     FirstPersonCamera = CreateDefaultSubobject<UCameraComponent>(TEXT("FirstPersonCamera"));
-    FirstPersonCamera->SetupAttachment(FirstPersonMesh, FName("head"));
-    FirstPersonCamera->SetRelativeLocationAndRotation(FVector(-2.8f, 5.89f, 0.0f), FRotator(0.0f, 90.0f, -90.0f));
+    FirstPersonCamera->SetupAttachment(RootComponent);
+    FirstPersonCamera->SetRelativeLocation(FirstPersonEyeOffset);
     FirstPersonCamera->bUsePawnControlRotation = true;
     FirstPersonCamera->bEnableFirstPersonFieldOfView = true;
     FirstPersonCamera->bEnableFirstPersonScale = true;
@@ -81,9 +91,13 @@ ADomainCharacter::ADomainCharacter()
     LevelXP = CreateDefaultSubobject<UNexusLevelXPComponent>(TEXT("LevelXP"));
     PartyPanel = CreateDefaultSubobject<UNexusPartyPanelComponent>(TEXT("PartyPanel"));
     WeaponHUD = CreateDefaultSubobject<UNexusWeaponHUDComponent>(TEXT("WeaponHUD"));
+    Weapon = CreateDefaultSubobject<UNexusWeaponComponent>(TEXT("Weapon"));
+    Health = CreateDefaultSubobject<UNexusHealthComponent>(TEXT("Health"));
     Inventory = CreateDefaultSubobject<UNexusInventoryComponent>(TEXT("Inventory"));
     QuestLog = CreateDefaultSubobject<UNexusQuestLogComponent>(TEXT("QuestLog"));
     SkillTree = CreateDefaultSubobject<UNexusSkillTreeComponent>(TEXT("SkillTree"));
+    Loadout = CreateDefaultSubobject<UNexusLoadoutComponent>(TEXT("Loadout"));
+    ConfirmDialog = CreateDefaultSubobject<UNexusConfirmDialogComponent>(TEXT("ConfirmDialog"));
 }
 
 void ADomainCharacter::BeginPlay()
@@ -95,7 +109,12 @@ void ADomainCharacter::BeginPlay()
     HUD->DigAction = DigAction;
     HUD->BuildAction = BuildAction;
     HUD->EquipAction = EquipAction;
+    HUD->WeaponAction = WeaponAction;
     HUD->Hints = {
+        {LoadoutAction, NSLOCTEXT("DomainCharacter", "HintLoadout", "Loadout")},
+        {InventoryAction, NSLOCTEXT("DomainCharacter", "HintBag", "Bag")},
+        {QuestLogAction, NSLOCTEXT("DomainCharacter", "HintQuests", "Quests")},
+        {SkillTreeAction, NSLOCTEXT("DomainCharacter", "HintSkills", "Skills")},
         {AvatarAction, NSLOCTEXT("DomainCharacter", "HintAvatar", "Avatar")},
         {ToggleCameraAction, NSLOCTEXT("DomainCharacter", "HintCamera", "Camera")},
         {PauseAction, NSLOCTEXT("DomainCharacter", "HintMenu", "Menu")},
@@ -103,13 +122,20 @@ void ADomainCharacter::BeginPlay()
     PauseMenu->Controls = DefaultMappingContext;
 
     // However the avatar editor is opened (P or the pause menu), show the
-    // avatar from the front: leave first person first.
+    // avatar from the front: leave first person first, and go back to it once
+    // the editor closes (Tick).
     Avatar->OnEditorOpening.AddWeakLambda(this, [this]() {
         if (bIsFirstPerson)
         {
             ToggleCameraView();
+            bReturnToFirstPersonAfterEditor = true;
         }
     });
+
+    // Blueprints saved before the camera moved off the head bone may still
+    // carry that attachment: put it on the capsule regardless.
+    FirstPersonCamera->AttachToComponent(GetCapsuleComponent(), FAttachmentTransformRules::KeepRelativeTransform);
+    FirstPersonCamera->SetRelativeLocationAndRotation(FirstPersonEyeOffset, FRotator::ZeroRotator);
 }
 
 void ADomainCharacter::NotifyControllerChanged()
@@ -199,6 +225,26 @@ void ADomainCharacter::SetupPlayerInputComponent(UInputComponent* PlayerInputCom
             EnhancedInputComponent->BindAction(SkillTreeAction, ETriggerEvent::Started, this,
                                                &ADomainCharacter::ToggleSkillTree);
         }
+        if (InteractAction)
+        {
+            EnhancedInputComponent->BindAction(InteractAction, ETriggerEvent::Started, this, &ADomainCharacter::Interact);
+        }
+        if (WeaponAction)
+        {
+            EnhancedInputComponent->BindAction(WeaponAction, ETriggerEvent::Started, this, &ADomainCharacter::ToggleWeapon);
+        }
+        if (ReloadAction)
+        {
+            EnhancedInputComponent->BindAction(ReloadAction, ETriggerEvent::Started, this, &ADomainCharacter::ReloadWeapon);
+        }
+        if (DropWeaponAction)
+        {
+            EnhancedInputComponent->BindAction(DropWeaponAction, ETriggerEvent::Started, this, &ADomainCharacter::DropWeapon);
+        }
+        if (LoadoutAction)        {
+            EnhancedInputComponent->BindAction(LoadoutAction, ETriggerEvent::Started, this,
+                                               &ADomainCharacter::ToggleLoadout);
+        }
     }
 }
 
@@ -209,22 +255,272 @@ void ADomainCharacter::ToggleAvatarEditor()
 
 void ADomainCharacter::TogglePauseMenu()
 {
+    // Esc backs out one layer at a time: a pending confirmation, then an open panel, then the pause menu.
+    if (ConfirmDialog->IsOpen())
+    {
+        ConfirmDialog->Cancel();
+        return;
+    }
+    if (IsAnyPanelOpen())
+    {
+        CloseAllPanels();
+        return;
+    }
     PauseMenu->Toggle();
+}
+
+bool ADomainCharacter::IsAnyPanelOpen() const
+{
+    return Inventory->IsOpen() || QuestLog->IsOpen() || SkillTree->IsOpen() || Loadout->IsOpen();
+}
+
+void ADomainCharacter::CloseAllPanels()
+{
+    ConfirmDialog->Cancel();
+    Inventory->CloseInventory();
+    QuestLog->CloseJournal();
+    SkillTree->ClosePanel();
+    Loadout->ClosePanel();
+    RefreshPanelInput();
+}
+
+void ADomainCharacter::UpdateFirstPersonCamera(float DeltaSeconds)
+{
+    // Follow the head bone loosely: across the body quickly (so leaning and
+    // crouching still line up with the arms below), up and down slowly (so
+    // a running stride's bounce never reaches the view). Clamped near the
+    // resting eye point so no animation can pull the camera into the body.
+    FVector Target = FirstPersonEyeOffset;
+    if (FirstPersonMesh->DoesSocketExist(FName("head")))
+    {
+        const FVector Head = GetCapsuleComponent()->GetComponentTransform().InverseTransformPosition(
+            // Placed as if the arms were on the body: a held weapon shifts them (UNexusWeaponComponent).
+            GetMesh()->GetComponentTransform().TransformPosition(
+                FirstPersonMesh->GetSocketTransform(FName("head"), RTS_Component).GetLocation()));
+        Target.X = FMath::Clamp(Head.X + FirstPersonHeadForward, FirstPersonEyeOffset.X - 10.0f, FirstPersonEyeOffset.X + 25.0f);
+        Target.Y = FMath::Clamp(Head.Y, -15.0f, 15.0f);
+        if (Weapon->IsDrawn())
+        {
+            // The arms follow the camera then: a reload or a shot mustn't pull the view about.
+            Target.X = FirstPersonEyeOffset.X;
+            Target.Y = 0.0f;
+        }
+        Target.Z = FMath::Clamp(Head.Z, FirstPersonEyeOffset.Z - 60.0f, FirstPersonEyeOffset.Z + 10.0f);
+    }
+
+    const FVector Current = FirstPersonCamera->GetRelativeLocation();
+    const FVector2D Across = FMath::Vector2DInterpTo(FVector2D(Current), FVector2D(Target), DeltaSeconds, 8.0f);
+    const float Height = FMath::FInterpTo(Current.Z, Target.Z, DeltaSeconds, 2.5f);
+    FirstPersonCamera->SetRelativeLocation(FVector(Across.X, Across.Y, Height));
+}
+
+void ADomainCharacter::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
+{
+    Super::CalcCamera(DeltaTime, OutResult);
+    if (bIsFirstPerson)
+    {
+        // The arms are drawn at FirstPersonScale, so the usual 10 cm would cut off all of them within 17 cm.
+        OutResult.PerspectiveNearClipPlane = 2.0f;
+    }
+}
+
+void ADomainCharacter::SwitchPanel(UActorComponent* Which)
+{
+    if (PauseMenu->IsOpen() || Avatar->IsEditorOpen())
+    {
+        return;
+    }
+    const bool bWasOpen = (Which == Inventory && Inventory->IsOpen()) || (Which == QuestLog && QuestLog->IsOpen()) ||
+                          (Which == SkillTree && SkillTree->IsOpen()) || (Which == Loadout && Loadout->IsOpen());
+    CloseAllPanels();
+    if (!bWasOpen)
+    {
+        if (Which == Inventory)
+        {
+            Inventory->OpenInventory();
+        }
+        else if (Which == QuestLog)
+        {
+            QuestLog->OpenJournal();
+        }
+        else if (Which == SkillTree)
+        {
+            SkillTree->OpenPanel();
+        }
+        else if (Which == Loadout)
+        {
+            Loadout->OpenPanel();
+        }
+    }
+    RefreshPanelInput();
+}
+
+void ADomainCharacter::RefreshPanelInput()
+{
+    APlayerController* PC = Cast<APlayerController>(Controller);
+    if (!PC || !IsLocallyControlled())
+    {
+        return;
+    }
+    // The pause menu and avatar editor own the input mode while they are up.
+    if (PauseMenu->IsOpen() || Avatar->IsEditorOpen())
+    {
+        return;
+    }
+    const bool bWant = IsAnyPanelOpen() || ConfirmDialog->IsOpen();
+    if (bWant == bPanelInputActive)
+    {
+        return;
+    }
+    bPanelInputActive = bWant;
+    if (bWant)
+    {
+        // Game and UI, so the panel's own key (B, J, K, I) and Esc still reach Enhanced Input to close it.
+        FInputModeGameAndUI Mode;
+        Mode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
+        Mode.SetHideCursorDuringCapture(false);
+        PC->SetInputMode(Mode);
+        PC->SetShowMouseCursor(true);
+        PC->SetIgnoreLookInput(true);
+    }
+    else
+    {
+        PC->SetInputMode(FInputModeGameOnly());
+        PC->SetShowMouseCursor(false);
+        PC->ResetIgnoreLookInput();
+    }
+}
+
+void ADomainCharacter::Tick(float DeltaSeconds)
+{
+    Super::Tick(DeltaSeconds);
+    // Panels can also close themselves (their own Close button), so keep the input mode in step every frame.
+    RefreshPanelInput();
+
+    if (bReturnToFirstPersonAfterEditor && !Avatar->IsEditorOpen())
+    {
+        bReturnToFirstPersonAfterEditor = false;
+        if (!bIsFirstPerson)
+        {
+            ToggleCameraView();
+        }
+    }
+
+    if (bIsFirstPerson)
+    {
+        UpdateFirstPersonCamera(DeltaSeconds);
+    }
+    UpdateFacing();
+
+    if (IsLocallyControlled())
+    {
+        UpdateInteractFocus();
+    }
+}
+
+AActor* ADomainCharacter::FindInteractable() const
+{
+    const APlayerController* PC = Cast<APlayerController>(Controller);
+    UWorld* World = GetWorld();
+    if (!PC || !World)
+    {
+        return nullptr;
+    }
+    constexpr float Reach = 300.f; // from the player, not the camera
+    FCollisionQueryParams Params(SCENE_QUERY_STAT(NexusInteract), false, this);
+
+    // 1. Whatever the crosshair is on, if it is within reach of the player.
+    FVector ViewLoc;
+    FRotator ViewRot;
+    PC->GetPlayerViewPoint(ViewLoc, ViewRot);
+    const float CameraToPawn = FVector::Dist(ViewLoc, GetActorLocation());
+    FHitResult Hit;
+    if (World->SweepSingleByChannel(Hit, ViewLoc, ViewLoc + ViewRot.Vector() * (CameraToPawn + Reach), FQuat::Identity,
+                                    ECC_Visibility, FCollisionShape::MakeSphere(12.f), Params) &&
+        Hit.GetActor() && Hit.GetActor()->Implements<UNexusInteractable>() &&
+        FVector::Dist(Hit.ImpactPoint, GetActorLocation()) <= Reach)
+    {
+        return Hit.GetActor();
+    }
+
+    // 2. Otherwise the nearest one close in front of the player (things on the
+    // floor sit below a third-person crosshair).
+    TArray<FOverlapResult> Overlaps;
+    World->OverlapMultiByChannel(Overlaps, GetActorLocation(), FQuat::Identity, ECC_Visibility,
+                                 FCollisionShape::MakeSphere(170.f), Params);
+    const FVector Forward = FRotator(0.f, ViewRot.Yaw, 0.f).Vector();
+    AActor* Best = nullptr;
+    float BestDist = TNumericLimits<float>::Max();
+    for (const FOverlapResult& Overlap : Overlaps)
+    {
+        AActor* Actor = Overlap.GetActor();
+        if (!Actor || !Actor->Implements<UNexusInteractable>())
+        {
+            continue;
+        }
+        const FVector To = Actor->GetActorLocation() - GetActorLocation();
+        const float Dist = To.Size2D();
+        if (Dist < BestDist && (Dist < 60.f || FVector::DotProduct(To.GetSafeNormal2D(), Forward) > 0.25f))
+        {
+            Best = Actor;
+            BestDist = Dist;
+        }
+    }
+    return Best;
+}
+
+void ADomainCharacter::UpdateInteractFocus()
+{
+    const bool bBusy = bPanelInputActive || (PauseMenu && PauseMenu->IsOpen()) || (Avatar && Avatar->IsEditorOpen());
+    AActor* Focus = bBusy ? nullptr : FindInteractable();
+    FocusedInteractable = Focus;
+
+    FText Prompt;
+    if (const INexusInteractable* Target = Cast<INexusInteractable>(Focus))
+    {
+        const FText Action = Target->GetInteractPrompt(this);
+        if (!Action.IsEmpty())
+        {
+            const FText Key = FNexusInputLabels::KeyFor(DefaultMappingContext, InteractAction);
+            Prompt = Key.IsEmpty() ? Action
+                                   : FText::Format(NSLOCTEXT("DomainCharacter", "InteractPrompt", "{0}  {1}"), Key, Action);
+        }
+    }
+    HUD->InteractPromptText = Prompt;
+}
+
+void ADomainCharacter::Interact()
+{
+    AActor* Target = FocusedInteractable.Get();
+    if (bPanelInputActive || !Target)
+    {
+        return;
+    }
+    if (INexusInteractable* Interactable = Cast<INexusInteractable>(Target))
+    {
+        Interactable->Interact(this);
+        RefreshPanelInput(); // a storage container opens the inventory panel
+    }
 }
 
 void ADomainCharacter::ToggleInventory()
 {
-    Inventory->ToggleInventory();
+    SwitchPanel(Inventory);
 }
 
 void ADomainCharacter::ToggleQuestLog()
 {
-    QuestLog->ToggleJournal();
+    SwitchPanel(QuestLog);
 }
 
 void ADomainCharacter::ToggleSkillTree()
 {
-    SkillTree->TogglePanel();
+    SwitchPanel(SkillTree);
+}
+
+void ADomainCharacter::ToggleLoadout()
+{
+    SwitchPanel(Loadout);
 }
 
 void ADomainCharacter::ToggleTerrainTool()
@@ -234,12 +530,64 @@ void ADomainCharacter::ToggleTerrainTool()
 
 void ADomainCharacter::Dig()
 {
-    TerrainTool->Dig();
+    // A click on the dimmed screen around a panel reaches the game too: don't dig through the UI.
+    if (!AreHandsFree())
+    {
+        return;
+    }
+    if (Weapon->IsDrawn())
+    {
+        Weapon->Attack();
+    }
+    else
+    {
+        TerrainTool->Dig();
+    }
+}
+
+bool ADomainCharacter::AreHandsFree() const
+{
+    return !bPanelInputActive && !PauseMenu->IsOpen() && !Avatar->IsEditorOpen();
+}
+
+void ADomainCharacter::ToggleWeapon()
+{
+    if (AreHandsFree())
+    {
+        Weapon->ToggleDrawn();
+    }
+}
+
+void ADomainCharacter::ReloadWeapon()
+{
+    if (AreHandsFree())
+    {
+        Weapon->Reload();
+    }
+}
+
+void ADomainCharacter::DropWeapon()
+{
+    if (AreHandsFree())
+    {
+        Weapon->DropEquipped();
+    }
+}
+
+void ADomainCharacter::UpdateFacing()
+{
+    // Not in the avatar editor, whose camera goes round to the front.
+    const bool bFaceView = bIsFirstPerson || (Weapon->IsFirearmDrawn() && !Avatar->IsEditorOpen());
+    bUseControllerRotationYaw = bFaceView;
+    GetCharacterMovement()->bOrientRotationToMovement = !bFaceView;
 }
 
 void ADomainCharacter::Build()
 {
-    TerrainTool->Build();
+    if (!bPanelInputActive)
+    {
+        TerrainTool->Build();
+    }
 }
 
 void ADomainCharacter::AdjustBrush(const FInputActionValue& Value)
@@ -289,11 +637,25 @@ void ADomainCharacter::ToggleCameraView()
     GetMesh()->SetFirstPersonPrimitiveType(bIsFirstPerson ? EFirstPersonPrimitiveType::WorldSpaceRepresentation
                                                           : EFirstPersonPrimitiveType::None);
     GetMesh()->SetOwnerNoSee(bIsFirstPerson);
+    // The first-person mesh copies the body's bones, which by default stop
+    // updating while the body isn't drawn: the arms would freeze mid-reload.
+    GetMesh()->VisibilityBasedAnimTickOption = bIsFirstPerson ? EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones
+                                                              : EVisibilityBasedAnimTickOption::AlwaysTickPose;
     Avatar->RefreshVisibility(); // headgear and backpack follow the body
 
     // Third person: body turns to face its movement direction. First person:
     // body follows the view yaw, so strafing/backpedalling doesn't spin the
     // capsule (and the body other players see) around under the camera.
-    bUseControllerRotationYaw = bIsFirstPerson;
-    GetCharacterMovement()->bOrientRotationToMovement = !bIsFirstPerson;
+    UpdateFacing();
+
+    if (bIsFirstPerson)
+    {
+        // Start at the resting eye point rather than easing in from wherever it was left.
+        FirstPersonCamera->SetRelativeLocation(FirstPersonEyeOffset);
+    }
+    else
+    {
+        // Switching by hand (C) while the avatar editor is open means "stay in third person".
+        bReturnToFirstPersonAfterEditor = false;
+    }
 }

@@ -8,7 +8,7 @@
 #include "NexusRealmManifest.h"
 #include "NexusZoneRegistry.h"
 #include "NexusZoneVolume.h"
-#include "Styling/CoreStyle.h"
+#include "NexusUIStyle.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/SCompoundWidget.h"
 #include "Widgets/Text/STextBlock.h"
@@ -30,23 +30,23 @@ public:
         Owner = Args._Owner;
         SetVisibility(EVisibility::HitTestInvisible);
 
-        ChildSlot.HAlign(HAlign_Center).VAlign(VAlign_Top).Padding(FMargin(0.f, 110.f, 0.f, 0.f))
+        ChildSlot.HAlign(HAlign_Center).VAlign(VAlign_Top).Padding(FMargin(0.f, 128.f, 0.f, 0.f))
         [
             SNew(SVerticalBox)
             + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
             [
                 Line(&UNexusZoneBannerComponent::GetBannerTitle, &UNexusZoneBannerComponent::GetBannerOpacity,
-                     FCoreStyle::GetDefaultFontStyle("Bold", 34), FLinearColor(1.f, 0.97f, 0.9f))
+                     NexusUI::Font(30, true), NexusUI::Hex(TEXT("f3e8c8")))
             ]
             + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0.f, 4.f, 0.f, 0.f)
             [
                 Line(&UNexusZoneBannerComponent::GetBannerSubtitle, &UNexusZoneBannerComponent::GetBannerOpacity,
-                     FCoreStyle::GetDefaultFontStyle("Regular", 16), FLinearColor(0.75f, 0.85f, 0.95f))
+                     NexusUI::Font(13), NexusUI::Hex(TEXT("dce3eb")))
             ]
             + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0.f, 28.f, 0.f, 0.f)
             [
                 Line(&UNexusZoneBannerComponent::GetNotice, &UNexusZoneBannerComponent::GetNoticeOpacity,
-                     FCoreStyle::GetDefaultFontStyle("Bold", 18), FLinearColor(1.f, 0.45f, 0.3f))
+                     NexusUI::Font(14, true), NexusUI::Red())
             ]
         ];
     }

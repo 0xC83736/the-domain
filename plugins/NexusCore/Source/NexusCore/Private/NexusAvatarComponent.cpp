@@ -362,6 +362,17 @@ void UNexusAvatarComponent::OpenEditor()
     }
 }
 
+void UNexusAvatarComponent::TurnEditorView(float Degrees)
+{
+    USpringArmComponent* Boom = GetOwner()->FindComponentByClass<USpringArmComponent>();
+    if (Boom && SavedBoom.bValid)
+    {
+        FRotator View = Boom->GetRelativeRotation();
+        View.Yaw += Degrees;
+        Boom->SetRelativeRotation(View);
+    }
+}
+
 void UNexusAvatarComponent::CloseEditor()
 {
     if (!IsEditorOpen())

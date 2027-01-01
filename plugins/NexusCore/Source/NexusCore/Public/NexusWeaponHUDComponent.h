@@ -5,7 +5,6 @@
 #include "NexusWeaponHUDComponent.generated.h"
 
 class SWidget;
-class ULocalPlayer;
 
 /** Which resource readout the equipped weapon shows — one at a time, per class. */
 UENUM(BlueprintType)
@@ -24,11 +23,12 @@ enum class ENexusWeaponResourceKind : uint8
 /**
  * UNexusWeaponHUDComponent
  *
- * The equipped weapon's resource readout, bottom-center just above the
- * ability hotbar: an ammo counter with a reload radial, a heat gauge, or
- * a Focus/Mana bar with a cast-cost notch, depending on ResourceKind —
- * one readout at a time, matching the Weapon HUD board's "by class"
- * framing. Hidden entirely while ResourceKind is None.
+ * The equipped weapon's resource readout, at the end of the HUD's hotbar
+ * row (UNexusHUDComponent draws it there with BuildReadout): an ammo
+ * counter with a reload ring, a heat gauge, or a Focus/Mana bar with a
+ * cast-cost notch, depending on ResourceKind — one readout at a time,
+ * matching the Weapon HUD board's "by class" framing. Hidden entirely
+ * while ResourceKind is None.
  *
  * Local UI state only — nexus_combat/nexus_equipment aren't wired to the
  * UE5 client yet; SetAmmo/SetHeat/SetFocus are the seam a real
@@ -51,6 +51,10 @@ public:
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "WeaponHUD|Ammo")
     int32 MagSize = 0;
+
+    /** Rounds in the bag that a reload could use, shown after the magazine; negative (free reloads) shows MagSize instead. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "WeaponHUD|Ammo")
+    int32 ReserveAmmo = -1;
 
     /** 0: not reloading. Counts down from 1 to 0 over the reload — the radial drains as it completes. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "WeaponHUD|Ammo", meta = (ClampMin = "0", ClampMax = "1"))
@@ -84,15 +88,6 @@ public:
     UFUNCTION(BlueprintPure, Category = "WeaponHUD")
     bool IsHUDVisible() const;
 
-    virtual void TickComponent(float DeltaTime, ELevelTick TickType,
-                               FActorComponentTickFunction* ThisTickFunction) override;
-
-protected:
-    virtual void EndPlay(const EEndPlayReason::Type Reason) override;
-
-private:
-    bool IsLocalPlayerPawn() const;
-
-    TSharedPtr<SWidget> Widget;
-    TWeakObjectPtr<ULocalPlayer> WidgetPlayer;
+    /** The readout itself, laid out in board pixels and bound live to this component. */
+    TSharedRef<SWidget> BuildReadout() const;
 };

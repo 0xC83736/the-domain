@@ -4,8 +4,10 @@
 #include "Components/ActorComponent.h"
 #include "NexusInventoryComponent.generated.h"
 
+class ANexusStorageContainer;
 class SWidget;
 class ULocalPlayer;
+class UNexusItemDefinition;
 
 /** Mirrors economy-system.md's RarityComponent tiers; renders as a slot-border colour/glow (inventory-loot-bank-system.md §8.1). */
 UENUM(BlueprintType)
@@ -16,6 +18,8 @@ enum class ENexusItemRarity : uint8
     Rare,
     Epic,
     Legendary,
+    /** Hand-authored, fixed kit, account-bound on pickup — never rolled (nexus_equipment's ItemRarityTier::Relic). */
+    Relic,
 };
 
 /** One slot of a 6x5 bag or bank page grid (inventory-loot-bank-system.md §8.1, §9). */
@@ -27,6 +31,10 @@ struct NEXUSCORE_API FNexusInventorySlot
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Inventory")
     bool bOccupied = false;
 
+    /** What is in the slot. May be null for display-only slots (preview data); such a slot can't be dropped. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Inventory")
+    TObjectPtr<UNexusItemDefinition> Item;
+
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Inventory")
     FText ItemName;
 
@@ -36,6 +44,10 @@ struct NEXUSCORE_API FNexusInventorySlot
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Inventory")
     ENexusItemRarity Rarity = ENexusItemRarity::Common;
+
+    /** Rounds in this weapon's magazine; it stays with the weapon wherever it goes (bag, bank, floor). 0 for everything else. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Inventory")
+    int32 LoadedRounds = 0;
 };
 
 /** One bank page — the same 30-slot shape as the bag, so bag/bank/chest can share one grid widget (§9). */
@@ -62,6 +74,12 @@ struct NEXUSCORE_API FNexusBankPage
  * controller parity for free (§8.5); drag-and-drop, category-tab
  * filtering (§8.4) and the stat-comparison overlay (§8.3) are left for
  * a later pass. Hidden entirely while closed.
+ *
+ * World items: AddItem is the pickup path (ANexusWorldItem), DropFromBag
+ * puts a bag stack back on the floor in front of the player, and
+ * OpenStorage shows a storage container (ANexusStorageContainer) in the
+ * bank's place. The bag and bank are kept in UNexusItemStoreSubsystem
+ * between levels, so travelling through a portal keeps them.
  *
  * Local UI state only — nexus_inventory's bag/bank containers are live
  * server-side (PR #69) and DepositToBank/WithdrawFromBank are encoded
@@ -115,8 +133,58 @@ public:
     UFUNCTION(BlueprintCallable, Category = "Inventory")
     void RequestWithdraw(int32 BankPage, int32 BankSlotIndex);
 
+    /**
+     * Puts Count of Item in the bag: onto matching partial stacks first, then
+     * empty slots. Returns how many did not fit (0 = all of it), and shows a
+     * pickup notice either way. LoadedRounds is what a weapon's magazine holds.
+     */
+    UFUNCTION(BlueprintCallable, Category = "Inventory")
+    int32 AddItem(UNexusItemDefinition* Item, int32 Count = 1, int32 LoadedRounds = 0);
+
+    /** How many of Item the bag holds, over every stack. */
+    UFUNCTION(BlueprintPure, Category = "Inventory")
+    int32 CountInBag(const UNexusItemDefinition* Item) const;
+
+    /** Takes up to Count of Item out of the bag, smallest stacks first. Returns how many it took. */
+    UFUNCTION(BlueprintCallable, Category = "Inventory")
+    int32 TakeFromBag(const UNexusItemDefinition* Item, int32 Count);
+
+    /** Puts a weapon slot in the first empty bag slot as it is. False (and Slot untouched) when the bag is full. */
+    bool StoreInBag(FNexusInventorySlot& Slot);
+
+    /** Tosses Count of Item onto the floor in front of the player, with a notice. */
+    bool DropInFront(UNexusItemDefinition* Item, int32 Count, int32 LoadedRounds);
+
+    /** Drops Count (all, if <= 0) of a bag slot on the floor in front of the player. */
+    UFUNCTION(BlueprintCallable, Category = "Inventory")
+    bool DropFromBag(int32 BagSlotIndex, int32 Count = 0);
+
+    /** Opens the panel with Container's slots in place of the bank. */
+    void OpenStorage(ANexusStorageContainer* Container);
+
+    /** The storage container shown, or null when the bank is. */
+    ANexusStorageContainer* GetOpenStorage() const { return OpenStorageActor.Get(); }
+
+    /** The slots of whatever is beside the bag: the open container's, or the current bank page's. */
+    TArray<FNexusInventorySlot>* GetSideSlots();
+
+    /** The selected slot, if any. */
+    const FNexusInventorySlot* GetSelectedSlot() const;
+
+    /** Sends the selected slot across: bag to the container or bank, or back into the bag. */
+    void QuickMoveSelected();
+
+    /** Shows a short line in the item feed (bottom right), e.g. "+1 M1911 Pistol". */
+    void PushNotice(const FText& Text, const FLinearColor& Colour);
+
     UFUNCTION(BlueprintPure, Category = "Inventory")
     FLinearColor GetRarityColor(ENexusItemRarity Rarity) const;
+
+    /** The one rarity palette every panel shares (bag slots, loadout, item inspection, confirm dialogs). */
+    static FLinearColor RarityColorOf(ENexusItemRarity Rarity);
+
+    /** "Legendary", "Relic", ... */
+    static FText RarityName(ENexusItemRarity Rarity);
 
     UFUNCTION(BlueprintPure, Category = "Inventory")
     bool IsHUDVisible() const { return bOpen && IsLocalPlayerPawn(); }
@@ -126,7 +194,8 @@ public:
     {
         None,
         Bag,
-        Bank
+        Bank,
+        Storage
     };
 
     /** A slot in the grid was clicked: select it, or if something is already selected, move it here. Plain C++ API for the panel's own widget code, not Blueprint. */
@@ -139,7 +208,16 @@ public:
     virtual void TickComponent(float DeltaTime, ELevelTick TickType,
                                FActorComponentTickFunction* ThisTickFunction) override;
 
+    struct FNotice
+    {
+        FText Text;
+        FLinearColor Colour;
+        double Time = 0.0;
+    };
+    TArray<FNotice> Notices;
+
 protected:
+    virtual void BeginPlay() override;
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 
 private:
@@ -148,6 +226,24 @@ private:
     bool FindFreeBankSlot(int32& OutPage, int32& OutSlot) const;
     int32 FindFreeBagSlot() const;
     void SwapSlots(TArray<FNexusInventorySlot>& A, int32 IndexA, TArray<FNexusInventorySlot>& B, int32 IndexB);
+    /** Moves A[IndexA] onto B[IndexB]: merges matching stacks as far as they go, otherwise swaps. */
+    void MoveSlot(TArray<FNexusInventorySlot>& A, int32 IndexA, TArray<FNexusInventorySlot>& B, int32 IndexB);
+    TArray<FNexusInventorySlot>* SlotsOf(ESelSource Source, int32 Page);
+    void ClearSelection();
+    void BuildNoticeFeed(class UGameViewportClient* Viewport, ULocalPlayer* Player);
+
+    /** The selected item in full, with everything that can be done with it. */
+    TSharedRef<SWidget> BuildItemCard();
+
+    /** The card under the grids: the weapon in hand or on the hip, with unequip and drop. */
+    TSharedRef<SWidget> BuildEquippedPanel();
+
+    /** Takes the bag and bank from the session store (once, as soon as the owner is the local player). */
+    void LoadFromStore();
+    bool bLoadedFromStore = false;
+
+    TWeakObjectPtr<ANexusStorageContainer> OpenStorageActor;
+    TSharedPtr<SWidget> NoticeWidget;
 
     bool bOpen = false;
 

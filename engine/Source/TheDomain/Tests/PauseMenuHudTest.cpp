@@ -149,6 +149,9 @@ bool FHudTest::RunTest(const FString& Parameters)
         }
         UNexusHUDComponent* HUD = Comp<UNexusHUDComponent>();
         T->TestTrue(TEXT("crosshair is cyan over diggable ground"), HUD->GetCrosshairColor().Equals(HUD->EditableColor));
+        Comp<UNexusPauseMenuComponent>()->bColorblindPalette = true;
+        T->TestFalse(TEXT("the colorblind palette recolours the crosshair"), HUD->GetCrosshairColor().Equals(HUD->EditableColor));
+        Comp<UNexusPauseMenuComponent>()->bColorblindPalette = false;
         const FString Tool = HUD->GetToolText().ToString();
         T->TestTrue(TEXT("brush readout: ") + Tool, Tool.Contains(TEXT("Brush 1.5 m")) && Tool.Contains(TEXT("Dig")) &&
                                                         Tool.Contains(TEXT("Build")));

@@ -135,7 +135,7 @@ bool FConcourseZonesTest::RunTest(const FString& Parameters)
         {
             Realms.Add(Portal->DestinationRealm);
         }
-        for (const TCHAR* Realm : {TEXT("Regolith"), TEXT("Cinderreach"), TEXT("Verdance"), TEXT("Gridfall"), TEXT("The Backlot")})
+        for (const TCHAR* Realm : {TEXT("Regolith"), TEXT("Cinderreach"), TEXT("Verdance"), TEXT("Gridfall"), TEXT("TheBacklot")})
         {
             T->TestTrue(FString::Printf(TEXT("a gate leads to %s"), Realm), Realms.Contains(FName(Realm)));
         }

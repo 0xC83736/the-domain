@@ -5,45 +5,19 @@
 #include "Engine/World.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
-#include "NexusAvatarComponent.h"
 #include "NexusPauseMenuComponent.h"
-#include "Styling/CoreStyle.h"
-#include "Widgets/Layout/SBorder.h"
-#include "Widgets/Layout/SBox.h"
-#include "Widgets/SBoxPanel.h"
-#include "Widgets/SOverlay.h"
-#include "Widgets/Text/STextBlock.h"
+#include "NexusSkillTreeComponent.h"
+#include "NexusUIWidgets.h"
 
 #define LOCTEXT_NAMESPACE "NexusHUD"
 
 namespace
 {
-const FLinearColor HudText(0.9f, 0.94f, 1.f, 0.9f);
-const FLinearColor HudShadow(0.f, 0.f, 0.f, 0.7f);
+using namespace NexusUI;
+using FSelf = TWeakObjectPtr<UNexusLevelXPComponent>;
 
-/** A thin fill bar: a dark track with a coloured bar over the Fraction (0..1) read. Mirrors NexusHUDComponent's HudBar. */
-TSharedRef<SWidget> HudBar(FVector2D Size, TAttribute<float> Fraction, TAttribute<FLinearColor> Color)
-{
-    return SNew(SOverlay)
-        + SOverlay::Slot()
-        [
-            SNew(SBox).WidthOverride(Size.X).HeightOverride(Size.Y)
-            [
-                SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
-                .BorderBackgroundColor(FLinearColor(0.f, 0.f, 0.f, 0.45f))
-            ]
-        ]
-        + SOverlay::Slot().HAlign(HAlign_Left)
-        [
-            SNew(SBox).HeightOverride(Size.Y)
-            .WidthOverride_Lambda([Size, Fraction]() { return Size.X * FMath::Clamp(Fraction.Get(), 0.f, 1.f); })
-            [
-                SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush")).BorderBackgroundColor_Lambda([Color]() {
-                    return FSlateColor(Color.Get());
-                })
-            ]
-        ];
-}
+/** Full for most of the time left, fading over the last part. */
+float FadeOut(float Remaining) { return FMath::Clamp(Remaining / 0.5f, 0.f, 1.f); }
 } // namespace
 
 UNexusLevelXPComponent::UNexusLevelXPComponent()
@@ -64,22 +38,7 @@ bool UNexusLevelXPComponent::IsHUDVisible() const
     {
         return false;
     }
-    const AActor* Owner = GetOwner();
-    if (const UNexusAvatarComponent* Avatar = Owner->FindComponentByClass<UNexusAvatarComponent>())
-    {
-        if (Avatar->IsEditorOpen())
-        {
-            return false;
-        }
-    }
-    if (const UNexusPauseMenuComponent* Pause = Owner->FindComponentByClass<UNexusPauseMenuComponent>())
-    {
-        if (Pause->IsOpen())
-        {
-            return false;
-        }
-    }
-    return true;
+    return IsHUDShown(GetOwner());
 }
 
 float UNexusLevelXPComponent::GetProgress01() const
@@ -95,8 +54,8 @@ void UNexusLevelXPComponent::GrantXP(int32 Amount, const FText& Source)
     }
     CurrentXP += Amount;
     FNexusXPToast Toast;
-    Toast.Text = Amount > 0 ? FText::Format(LOCTEXT("XPGain", "+{0} XP  ·  {1}"), Amount, Source)
-                            : FText::Format(LOCTEXT("XPLoss", "{0} XP  ·  {1}"), Amount, Source);
+    Toast.Text = Amount > 0 ? FText::Format(LOCTEXT("XPGain", "+{0} XP"), Amount) : FText::Format(LOCTEXT("XPLoss", "{0} XP"), Amount);
+    Toast.Source = Source;
     Toast.Remaining = ToastSeconds;
     Toasts.Insert(Toast, 0);
     if (Toasts.Num() > FMath::Max(MaxToasts, 1))
@@ -114,8 +73,9 @@ void UNexusLevelXPComponent::GrantXP(int32 Amount, const FText& Source)
     }
     if (LevelsGained > 0)
     {
-        LevelUpText = LevelsGained == 1 ? FText::Format(LOCTEXT("LevelUp", "LEVEL {0}"), Level)
-                                        : FText::Format(LOCTEXT("LevelUpMulti", "LEVEL {0}  (+{1})"), Level, LevelsGained);
+        // One Skill Point per level (skills-progression-system.md).
+        AddSkillPoints(LevelsGained);
+        LevelUpText = FText::Format(LOCTEXT("LevelUpPoints", "+{0} Skill {0}|plural(one=Point,other=Points) awarded"), LevelsGained);
         // Display setting "Reduce motion": skip the big banner (the toast above still shows either way).
         const UNexusPauseMenuComponent* Menu = GetOwner()->FindComponentByClass<UNexusPauseMenuComponent>();
         if (!Menu || !Menu->bReduceMotion)
@@ -125,9 +85,18 @@ void UNexusLevelXPComponent::GrantXP(int32 Amount, const FText& Source)
     }
 }
 
+void UNexusLevelXPComponent::AddSkillPoints(int32 Points)
+{
+    if (UNexusSkillTreeComponent* Skills = GetOwner()->FindComponentByClass<UNexusSkillTreeComponent>())
+    {
+        Skills->SkillPointsTotal += Points;
+    }
+}
+
 void UNexusLevelXPComponent::GrantMilestoneBonusPoint(const FText& Reason)
 {
-    MilestoneText = FText::Format(LOCTEXT("Milestone", "+1 SKILL POINT  ·  {0}"), Reason);
+    AddSkillPoints(1);
+    MilestoneText = Reason;
     const UNexusPauseMenuComponent* Menu = GetOwner()->FindComponentByClass<UNexusPauseMenuComponent>();
     if (!Menu || !Menu->bReduceMotion)
     {
@@ -162,93 +131,114 @@ void UNexusLevelXPComponent::TickComponent(float DeltaTime, ELevelTick TickType,
         return;
     }
 
-    TWeakObjectPtr<UNexusLevelXPComponent> Self(this);
-    auto Visible = [Self]() {
-        return Self.IsValid() && Self->IsHUDVisible() ? EVisibility::HitTestInvisible : EVisibility::Collapsed;
-    };
+    FSelf Self(this);
 
-    Widget = SNew(SOverlay)
-        .Visibility_Lambda(Visible)
-        // The persistent readout: level, then an XP bar, docked above the ability hotbar (which sits ~76px up).
-        + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Bottom).Padding(0.f, 0.f, 0.f, 132.f)
+    // XP-gain toasts, newest at the bottom, each fading as its time runs out.
+    TSharedRef<SVerticalBox> ToastStack = SNew(SVerticalBox);
+    for (int32 I = FMath::Max(MaxToasts, 1) - 1; I >= 0; --I)
+    {
+        auto Toast = [Self, I]() -> const FNexusXPToast* { return Self.IsValid() && Self->Toasts.IsValidIndex(I) ? &Self->Toasts[I] : nullptr; };
+        ToastStack->AddSlot().AutoHeight().HAlign(HAlign_Left).Padding(0.f, 6.f, 0.f, 0.f)
         [
-            SNew(SVerticalBox)
-            + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
+            SNew(SBox)
+            .Visibility_Lambda([Toast]() { return DrawnIf(Toast() != nullptr); })
             [
-                SNew(STextBlock)
-                .Text_Lambda([Self]() {
-                    return Self.IsValid() ? FText::Format(LOCTEXT("LevelReadout", "LEVEL {0}"), Self->Level) : FText::GetEmpty();
-                })
-                .Font(FCoreStyle::GetDefaultFontStyle("Bold", 11))
-                .ColorAndOpacity(HudText)
-                .Justification(ETextJustify::Center)
-                .ShadowOffset(FVector2D(1.f, 1.f))
-                .ShadowColorAndOpacity(HudShadow)
+                Faded(TAttribute<float>::CreateLambda([Toast]() { return Toast() ? FadeOut(Toast()->Remaining) : 0.f; }), Outlined(FSlateColor(Gold().CopyWithNewOpacity(0.35f)), FSlateColor(Gold().CopyWithNewOpacity(0.1f)), 10.f, FMargin(14.f, 9.f),
+                    SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)[Icon(TEXT("diamond"), 16.f, FSlateColor(Gold()))]
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(10.f, 0.f, 0.f, 0.f)
+                    [
+                        SNew(SVerticalBox)
+                        + SVerticalBox::Slot().AutoHeight()
+                        [
+                            Txt(TAttribute<FText>::CreateLambda([Toast]() { return Toast() ? Toast()->Text : FText::GetEmpty(); }), 13.f, FSlateColor(Hex(TEXT("fde68a"))), true)
+                        ]
+                        + SVerticalBox::Slot().AutoHeight()
+                        [
+                            SNew(SBox).Visibility_Lambda([Toast]() { return DrawnIf(Toast() && !Toast()->Source.IsEmpty()); })
+                            [
+                                Txt(TAttribute<FText>::CreateLambda([Toast]() { return Toast() ? Toast()->Source : FText::GetEmpty(); }), 10.f, FSlateColor(Muted()))
+                            ]
+                        ]
+                    ]))
             ]
-            + SVerticalBox::Slot().AutoHeight().Padding(0.f, 2.f, 0.f, 0.f)
-            [
-                HudBar(FVector2D(220.f, 6.f),
-                       TAttribute<float>::CreateLambda([Self]() { return Self.IsValid() ? Self->GetProgress01() : 0.f; }),
-                       FLinearColor(0.68f, 0.5f, 0.95f, 0.95f))
-            ]
-        ]
-        // XP-gain toasts, stacked upward, each fading as its Remaining runs out.
-        + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Bottom).Padding(0.f, 0.f, 0.f, 160.f)
-        [
-            SNew(SVerticalBox)
-            .Visibility_Lambda([Self]() {
-                return Self.IsValid() && Self->Toasts.Num() > 0 ? EVisibility::HitTestInvisible : EVisibility::Collapsed;
-            })
-            + SVerticalBox::Slot().AutoHeight()
-            [
-                SNew(STextBlock)
-                .Text_Lambda([Self]() { return Self.IsValid() && Self->Toasts.IsValidIndex(0) ? Self->Toasts[0].Text : FText::GetEmpty(); })
-                .Font(FCoreStyle::GetDefaultFontStyle("Regular", 12))
-                .ColorAndOpacity_Lambda([Self]() {
-                    const float A = Self.IsValid() && Self->Toasts.IsValidIndex(0)
-                                       ? FMath::Clamp(Self->Toasts[0].Remaining / FMath::Max(Self->ToastSeconds, 0.01f), 0.f, 1.f)
-                                       : 0.f;
-                    return FSlateColor(FLinearColor(0.68f, 0.5f, 0.95f, A));
-                })
-                .Justification(ETextJustify::Center)
-                .ShadowOffset(FVector2D(1.f, 1.f))
-                .ShadowColorAndOpacity(HudShadow)
-            ]
-        ]
-        // Level-up celebration: a large centred banner for LevelUpCelebrationSeconds.
-        + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center).Padding(0.f, -120.f, 0.f, 0.f)
-        [
-            SNew(STextBlock)
-            .Visibility_Lambda([Self]() {
-                return Self.IsValid() && Self->LevelUpRemaining > 0.f ? EVisibility::HitTestInvisible : EVisibility::Collapsed;
-            })
-            .Text_Lambda([Self]() { return Self.IsValid() ? Self->LevelUpText : FText::GetEmpty(); })
-            .Font(FCoreStyle::GetDefaultFontStyle("Bold", 28))
-            .ColorAndOpacity_Lambda([Self]() {
-                const float A = Self.IsValid() ? FMath::Clamp(Self->LevelUpRemaining / FMath::Max(Self->LevelUpCelebrationSeconds, 0.01f), 0.f, 1.f) : 0.f;
-                return FSlateColor(FLinearColor(1.f, 0.85f, 0.3f, A));
-            })
-            .Justification(ETextJustify::Center)
-            .ShadowOffset(FVector2D(2.f, 2.f))
-            .ShadowColorAndOpacity(HudShadow)
-        ]
-        // Milestone bonus-point callout: a smaller banner just under where the level-up banner sits.
-        + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center).Padding(0.f, -80.f, 0.f, 0.f)
-        [
-            SNew(STextBlock)
-            .Visibility_Lambda([Self]() {
-                return Self.IsValid() && Self->MilestoneRemaining > 0.f ? EVisibility::HitTestInvisible : EVisibility::Collapsed;
-            })
-            .Text_Lambda([Self]() { return Self.IsValid() ? Self->MilestoneText : FText::GetEmpty(); })
-            .Font(FCoreStyle::GetDefaultFontStyle("Bold", 16))
-            .ColorAndOpacity_Lambda([Self]() {
-                const float A = Self.IsValid() ? FMath::Clamp(Self->MilestoneRemaining / FMath::Max(Self->MilestoneCelebrationSeconds, 0.01f), 0.f, 1.f) : 0.f;
-                return FSlateColor(FLinearColor(0.36f, 0.86f, 0.95f, A));
-            })
-            .Justification(ETextJustify::Center)
-            .ShadowOffset(FVector2D(1.f, 1.f))
-            .ShadowColorAndOpacity(HudShadow)
         ];
+    }
+
+    // The persistent readout: a small ring with the level in it and a sliver of XP, right of the health bar.
+    const TSharedRef<SWidget> Readout =
+        SNew(SHorizontalBox)
+        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+        [
+            SNew(SOverlay)
+            + SOverlay::Slot()
+            [
+                SNew(SRing).Size(26.f).Thickness(2.5f).Track(FLinearColor(1.f, 1.f, 1.f, 0.16f)).Color(Gold())
+                .Fraction_Lambda([Self]() { return Self.IsValid() ? Self->GetProgress01() : 0.f; })
+            ]
+            + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center)
+            [
+                HudText(TAttribute<FText>::CreateLambda([Self]() { return FText::AsNumber(Self.IsValid() ? Self->Level : 1); }), 9.f, FSlateColor(Ink()))
+            ]
+        ]
+        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8.f, 0.f, 0.f, 0.f)
+        [
+            SNew(SBar).Width(110.f).Height(4.f).Color(Gold()).Fraction_Lambda([Self]() { return Self.IsValid() ? Self->GetProgress01() : 0.f; })
+        ];
+
+    // Level-up: a moment in the upper middle, not a screen.
+    const TSharedRef<SWidget> LevelUp =
+        SNew(SVerticalBox)
+        + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)[HudText(LOCTEXT("LevelUpCaps", "LEVEL UP"), 13.f, FSlateColor(Hex(TEXT("c4b5fd"))))]
+        + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
+        [
+            HudText(TAttribute<FText>::CreateLambda([Self]() { return FText::AsNumber(Self.IsValid() ? Self->Level : 1); }), 46.f, FSlateColor(Gold()))
+        ]
+        + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
+        [
+            HudText(TAttribute<FText>::CreateLambda([Self]() { return Self.IsValid() ? Self->LevelUpText : FText::GetEmpty(); }), 12.f, FSlateColor(Hex(TEXT("dce3eb"))), false)
+        ];
+
+    // A milestone's bonus point.
+    const TSharedRef<SWidget> Milestone =
+        SNew(SBox)
+        .Visibility_Lambda([Self]() { return DrawnIf(Self.IsValid() && Self->MilestoneRemaining > 0.f); })
+        [
+            Outlined(FSlateColor(Violet().CopyWithNewOpacity(0.35f)), FSlateColor(Violet().CopyWithNewOpacity(0.1f)), 10.f, FMargin(16.f, 12.f),
+                SNew(SHorizontalBox)
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)[Icon(TEXT("star"), 20.f, FSlateColor(Hex(TEXT("c4b5fd"))))]
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(14.f, 0.f, 0.f, 0.f)
+                [
+                    SNew(SVerticalBox)
+                    + SVerticalBox::Slot().AutoHeight()[Txt(LOCTEXT("MilestonePoint", "Bonus +1 Skill Point"), 13.f, FSlateColor(Hex(TEXT("c4b5fd"))), true)]
+                    + SVerticalBox::Slot().AutoHeight().Padding(0.f, 3.f, 0.f, 0.f)
+                    [
+                        Txt(TAttribute<FText>::CreateLambda([Self]() { return Self.IsValid() ? Self->MilestoneText : FText::GetEmpty(); }), 10.5f, FSlateColor(Muted()))
+                    ]
+                ])
+        ];
+
+    Widget = SNew(SBox).Visibility_Lambda([Self]() { return DrawnIf(Self.IsValid() && Self->IsHUDVisible()); })
+    [
+        HudLayer(Self,
+            SNew(SOverlay)
+            + SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Bottom).Padding(248.f, 0.f, 0.f, 23.f)[Readout]
+            + SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Bottom).Padding(32.f, 0.f, 0.f, 64.f)[ToastStack]
+            + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Top).Padding(0.f, 190.f, 0.f, 0.f)
+            [
+                Faded(TAttribute<float>::CreateLambda([Self]() { return Self.IsValid() ? FadeOut(Self->LevelUpRemaining) : 0.f; }),
+                      // A dark plate: the realms' neon signs are often right behind it.
+                      SNew(SBorder).BorderImage(Rounded(14.f)).BorderBackgroundColor(Hex(TEXT("0a0c10"), 0.72f)).Padding(FMargin(30.f, 14.f))
+                      .Visibility_Lambda([Self]() { return DrawnIf(Self.IsValid() && Self->LevelUpRemaining > 0.f); })
+                      [
+                          LevelUp
+                      ])
+            ]
+            + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Top).Padding(0.f, 300.f, 0.f, 0.f)
+            [
+                Faded(TAttribute<float>::CreateLambda([Self]() { return Self.IsValid() ? FadeOut(Self->MilestoneRemaining) : 0.f; }), Milestone)
+            ])
+    ];
 
     WidgetPlayer = PC->GetLocalPlayer();
     Viewport->AddViewportWidgetForPlayer(PC->GetLocalPlayer(), Widget.ToSharedRef(), 6);

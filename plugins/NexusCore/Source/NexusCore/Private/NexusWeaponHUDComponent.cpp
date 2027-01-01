@@ -1,246 +1,139 @@
 #include "NexusWeaponHUDComponent.h"
 
-#include "Engine/GameViewportClient.h"
-#include "Engine/LocalPlayer.h"
-#include "Engine/World.h"
 #include "GameFramework/Pawn.h"
-#include "GameFramework/PlayerController.h"
-#include "NexusAvatarComponent.h"
-#include "NexusPauseMenuComponent.h"
-#include "Styling/CoreStyle.h"
-#include "Widgets/Layout/SBorder.h"
-#include "Widgets/Layout/SBox.h"
-#include "Widgets/SBoxPanel.h"
-#include "Widgets/SOverlay.h"
-#include "Widgets/Text/STextBlock.h"
+#include "NexusUIWidgets.h"
 
 #define LOCTEXT_NAMESPACE "NexusHUD"
 
 namespace
 {
-const FLinearColor HudText(0.9f, 0.94f, 1.f, 0.9f);
-const FLinearColor HudShadow(0.f, 0.f, 0.f, 0.7f);
+using namespace NexusUI;
+using FSelf = TWeakObjectPtr<const UNexusWeaponHUDComponent>;
 
-TSharedRef<SWidget> HudBar(FVector2D Size, TAttribute<float> Fraction, TAttribute<FLinearColor> Color)
+/** A bar under a small caption and value: the heat and focus readouts. */
+TSharedRef<SWidget> Gauge(float Width, TAttribute<FText> Name, TAttribute<FText> Value, FLinearColor ValueColor, TSharedRef<SWidget> Bar)
 {
-    return SNew(SOverlay)
-        + SOverlay::Slot()
+    return SNew(SBox).WidthOverride(Width)
+    [
+        SNew(SVerticalBox)
+        + SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 5.f)
         [
-            SNew(SBox).WidthOverride(Size.X).HeightOverride(Size.Y)
-            [
-                SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
-                .BorderBackgroundColor(FLinearColor(0.f, 0.f, 0.f, 0.45f))
-            ]
+            SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().FillWidth(1.f)[HudText(Name, 9.f, FSlateColor(Muted()))]
+            + SHorizontalBox::Slot().AutoWidth()[HudText(Value, 9.f, FSlateColor(ValueColor))]
         ]
-        + SOverlay::Slot().HAlign(HAlign_Left)
-        [
-            SNew(SBox).HeightOverride(Size.Y)
-            .WidthOverride_Lambda([Size, Fraction]() { return Size.X * FMath::Clamp(Fraction.Get(), 0.f, 1.f); })
-            [
-                SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush")).BorderBackgroundColor_Lambda([Color]() {
-                    return FSlateColor(Color.Get());
-                })
-            ]
-        ];
-}
-
-/** A thin notch mark on top of a bar, at Position01 along its width; hidden when Position01 is negative. */
-TSharedRef<SWidget> HudNotch(float BarWidth, TAttribute<float> Position01)
-{
-    return SNew(SBox)
-        .Visibility_Lambda([Position01]() { return Position01.Get() >= 0.f ? EVisibility::HitTestInvisible : EVisibility::Collapsed; })
-        .HAlign(HAlign_Left)
-        .Padding(TAttribute<FMargin>::CreateLambda([BarWidth, Position01]() {
-            return FMargin(BarWidth * FMath::Clamp(Position01.Get(), 0.f, 1.f) - 1.f, 0.f, 0.f, 0.f);
-        }))
-        [
-            SNew(SBox).WidthOverride(2.f).HeightOverride(10.f)
-            [
-                SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
-                .BorderBackgroundColor(FLinearColor(1.f, 1.f, 1.f, 0.85f))
-            ]
-        ];
+        + SVerticalBox::Slot().AutoHeight()[Bar]
+    ];
 }
 } // namespace
 
 UNexusWeaponHUDComponent::UNexusWeaponHUDComponent()
 {
-    PrimaryComponentTick.bCanEverTick = true;
-    PrimaryComponentTick.TickGroup = TG_PostUpdateWork;
-}
-
-bool UNexusWeaponHUDComponent::IsLocalPlayerPawn() const
-{
-    const APawn* Pawn = Cast<APawn>(GetOwner());
-    return Pawn && Pawn->IsLocallyControlled() && Pawn->IsPlayerControlled();
+    PrimaryComponentTick.bCanEverTick = false;
 }
 
 bool UNexusWeaponHUDComponent::IsHUDVisible() const
 {
-    if (!IsLocalPlayerPawn() || ResourceKind == ENexusWeaponResourceKind::None)
-    {
-        return false;
-    }
-    const AActor* Owner = GetOwner();
-    if (const UNexusAvatarComponent* Avatar = Owner->FindComponentByClass<UNexusAvatarComponent>())
-    {
-        if (Avatar->IsEditorOpen())
-        {
-            return false;
-        }
-    }
-    if (const UNexusPauseMenuComponent* Pause = Owner->FindComponentByClass<UNexusPauseMenuComponent>())
-    {
-        if (Pause->IsOpen())
-        {
-            return false;
-        }
-    }
-    return true;
+    const APawn* Pawn = Cast<APawn>(GetOwner());
+    return Pawn && Pawn->IsLocallyControlled() && Pawn->IsPlayerControlled() && ResourceKind != ENexusWeaponResourceKind::None && IsHUDShown(Pawn);
 }
 
-void UNexusWeaponHUDComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
+TSharedRef<SWidget> UNexusWeaponHUDComponent::BuildReadout() const
 {
-    Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
-    if (Widget.IsValid() || !IsLocalPlayerPawn())
-    {
-        return;
-    }
-    const APlayerController* PC = Cast<APlayerController>(CastChecked<APawn>(GetOwner())->GetController());
-    UGameViewportClient* Viewport = GetWorld() ? GetWorld()->GetGameViewport() : nullptr;
-    if (!PC || !PC->GetLocalPlayer() || !Viewport)
-    {
-        return;
-    }
-
-    TWeakObjectPtr<UNexusWeaponHUDComponent> Self(this);
-    auto Visible = [Self]() {
-        return Self.IsValid() && Self->IsHUDVisible() ? EVisibility::HitTestInvisible : EVisibility::Collapsed;
+    FSelf Self(this);
+    auto Kind = [Self](ENexusWeaponResourceKind Want) {
+        return TAttribute<EVisibility>::CreateLambda([Self, Want]() { return DrawnIf(Self.IsValid() && Self->ResourceKind == Want); });
     };
-    auto KindIs = [Self](ENexusWeaponResourceKind Kind) {
-        return [Self, Kind]() { return Self.IsValid() && Self->ResourceKind == Kind ? EVisibility::HitTestInvisible : EVisibility::Collapsed; };
-    };
+    auto Reloading = [Self]() { return Self.IsValid() && Self->ReloadRemaining01 > 0.f; };
 
-    Widget = SNew(SOverlay)
-        .Visibility_Lambda(Visible)
-        + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Bottom).Padding(0.f, 0.f, 0.f, 100.f)
+    // Ammo: "7 / 53", the magazine and what is left in the bag. While reloading, a ring fills in the bullet's place.
+    const TSharedRef<SWidget> Ammo =
+        SNew(SHorizontalBox)
+        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
         [
-            SNew(SOverlay)
-            // Ammo: "12 / 30" readout, with a bar that drains as the reload (ReloadRemaining01) completes.
-            + SOverlay::Slot()
+            SNew(SBox).WidthOverride(28.f).HeightOverride(28.f)
             [
-                SNew(SVerticalBox)
-                .Visibility_Lambda(KindIs(ENexusWeaponResourceKind::Ammo))
-                + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
+                SNew(SOverlay)
+                + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center)
                 [
-                    SNew(STextBlock)
-                    .Text_Lambda([Self]() {
-                        if (!Self.IsValid())
-                        {
-                            return FText::GetEmpty();
-                        }
-                        if (Self->ReloadRemaining01 > 0.f)
-                        {
-                            return LOCTEXT("Reloading", "RELOADING");
-                        }
-                        return FText::Format(LOCTEXT("Ammo", "{0} / {1}"), Self->AmmoInMag, Self->MagSize);
-                    })
-                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 14))
-                    .ColorAndOpacity_Lambda([Self]() {
-                        const bool bEmpty = Self.IsValid() && Self->AmmoInMag == 0 && Self->ReloadRemaining01 <= 0.f;
-                        return FSlateColor(bEmpty ? FLinearColor(0.9f, 0.3f, 0.25f, 0.95f) : HudText);
-                    })
-                    .Justification(ETextJustify::Center)
-                    .ShadowOffset(FVector2D(1.f, 1.f))
-                    .ShadowColorAndOpacity(HudShadow)
+                    SNew(SBox).Visibility_Lambda([Reloading]() { return DrawnIf(!Reloading()); })[Icon(TEXT("round"), 22.f, FSlateColor(Ink()))]
                 ]
-                + SVerticalBox::Slot().AutoHeight().Padding(0.f, 3.f, 0.f, 0.f).HAlign(HAlign_Center)
+                + SOverlay::Slot()
                 [
-                    // The reload radial, simplified to a horizontal wipe: full while reloading, empty once done.
-                    HudBar(FVector2D(140.f, 5.f),
-                           TAttribute<float>::CreateLambda([Self]() { return Self.IsValid() ? 1.f - Self->ReloadRemaining01 : 1.f; }),
-                           FLinearColor(0.85f, 0.7f, 0.25f, 0.95f))
-                ]
-            ]
-            // Heat: a gauge that fills with use and flashes red once bOverheated.
-            + SOverlay::Slot()
-            [
-                SNew(SVerticalBox)
-                .Visibility_Lambda(KindIs(ENexusWeaponResourceKind::Heat))
-                + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
-                [
-                    SNew(STextBlock)
-                    .Text_Lambda([Self]() {
-                        return Self.IsValid() && Self->bOverheated ? LOCTEXT("Overheated", "OVERHEATED") : LOCTEXT("Heat", "HEAT");
-                    })
-                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 11))
-                    .ColorAndOpacity_Lambda([Self]() {
-                        return FSlateColor(Self.IsValid() && Self->bOverheated ? FLinearColor(0.95f, 0.25f, 0.2f, 0.95f) : HudText);
-                    })
-                    .Justification(ETextJustify::Center)
-                    .ShadowOffset(FVector2D(1.f, 1.f))
-                    .ShadowColorAndOpacity(HudShadow)
-                ]
-                + SVerticalBox::Slot().AutoHeight().Padding(0.f, 2.f, 0.f, 0.f).HAlign(HAlign_Center)
-                [
-                    HudBar(FVector2D(140.f, 8.f),
-                           TAttribute<float>::CreateLambda([Self]() { return Self.IsValid() ? Self->Heat01 : 0.f; }),
-                           TAttribute<FLinearColor>::CreateLambda([Self]() {
-                               const float H = Self.IsValid() ? Self->Heat01 : 0.f;
-                               return FMath::Lerp(FLinearColor(0.95f, 0.75f, 0.2f, 0.95f), FLinearColor(0.95f, 0.25f, 0.2f, 0.95f), H);
-                           }))
-                ]
-            ]
-            // Focus/Mana: a bar with a notch marking the next cast's cost.
-            + SOverlay::Slot()
-            [
-                SNew(SVerticalBox)
-                .Visibility_Lambda(KindIs(ENexusWeaponResourceKind::Focus))
-                + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center)
-                [
-                    SNew(STextBlock)
-                    .Text_Lambda([Self]() {
-                        return Self.IsValid() ? FText::Format(LOCTEXT("Focus", "{0} / {1}"), FMath::RoundToInt(Self->Focus),
-                                                               FMath::RoundToInt(Self->MaxFocus))
-                                              : FText::GetEmpty();
-                    })
-                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 12))
-                    .ColorAndOpacity(HudText)
-                    .Justification(ETextJustify::Center)
-                    .ShadowOffset(FVector2D(1.f, 1.f))
-                    .ShadowColorAndOpacity(HudShadow)
-                ]
-                + SVerticalBox::Slot().AutoHeight().Padding(0.f, 2.f, 0.f, 0.f).HAlign(HAlign_Center)
-                [
-                    SNew(SOverlay)
-                    + SOverlay::Slot()
+                    SNew(SBox).Visibility_Lambda([Reloading]() { return DrawnIf(Reloading()); })
                     [
-                        HudBar(FVector2D(140.f, 8.f),
-                               TAttribute<float>::CreateLambda([Self]() { return Self.IsValid() ? Self->GetFocus01() : 0.f; }),
-                               FLinearColor(0.36f, 0.6f, 0.95f, 0.95f))
-                    ]
-                    + SOverlay::Slot()
-                    [
-                        HudNotch(140.f, TAttribute<float>::CreateLambda([Self]() { return Self.IsValid() ? Self->GetCastCostNotch01() : -1.f; }))
+                        SNew(SRing).Size(28.f).Thickness(2.f).Track(FLinearColor(1.f, 1.f, 1.f, 0.16f)).Color(Hex(TEXT("5eead4")))
+                        .Fraction_Lambda([Self]() { return Self.IsValid() ? 1.f - Self->ReloadRemaining01 : 1.f; })
                     ]
                 ]
             ]
+        ]
+        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8.f, 0.f, 0.f, 0.f)
+        [
+            HudText(TAttribute<FText>::CreateLambda([Self]() { return FText::AsNumber(Self.IsValid() ? Self->AmmoInMag : 0); }), 26.f,
+                    TAttribute<FSlateColor>::CreateLambda([Self, Reloading]() {
+                        return FSlateColor(Self.IsValid() && Self->AmmoInMag == 0 && !Reloading() ? Red() : Ink());
+                    }))
+        ]
+        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Bottom).Padding(6.f, 0.f, 0.f, 4.f)
+        [
+            HudText(TAttribute<FText>::CreateLambda([Self]() {
+                        // Without a reserve (free reloads) the second number is the magazine's size.
+                        return Self.IsValid() ? FText::Format(LOCTEXT("AmmoOf", "/ {0}"), Self->ReserveAmmo >= 0 ? Self->ReserveAmmo : Self->MagSize) : FText::GetEmpty();
+                    }), 14.f, FSlateColor(Muted()))
         ];
 
-    WidgetPlayer = PC->GetLocalPlayer();
-    Viewport->AddViewportWidgetForPlayer(PC->GetLocalPlayer(), Widget.ToSharedRef(), 6);
-}
+    const TSharedRef<SWidget> HeatGauge = Gauge(
+        160.f, TAttribute<FText>::CreateLambda([Self]() { return Self.IsValid() && Self->bOverheated ? LOCTEXT("Overheated", "OVERHEATED") : LOCTEXT("Heat", "HEAT"); }),
+        TAttribute<FText>::CreateLambda([Self]() { return FText::AsPercent(Self.IsValid() ? Self->Heat01 : 0.f); }), Hex(TEXT("fca5a5")),
+        SNew(SBar).Height(8.f)
+        .Fraction_Lambda([Self]() { return Self.IsValid() ? Self->Heat01 : 0.f; })
+        .Color_Lambda([Self]() { return Self.IsValid() ? (Self->bOverheated ? Red() : FMath::Lerp(Gold(), Red(), Self->Heat01)) : Gold(); }));
 
-void UNexusWeaponHUDComponent::EndPlay(const EEndPlayReason::Type Reason)
-{
-    UGameViewportClient* Viewport = GetWorld() ? GetWorld()->GetGameViewport() : nullptr;
-    if (Widget.IsValid() && Viewport && WidgetPlayer.IsValid())
-    {
-        Viewport->RemoveViewportWidgetForPlayer(WidgetPlayer.Get(), Widget.ToSharedRef());
-    }
-    Widget.Reset();
-    WidgetPlayer.Reset();
-    Super::EndPlay(Reason);
+    // Focus: the notch marks what the next cast costs.
+    const TSharedRef<SWidget> FocusGauge = Gauge(
+        170.f, LOCTEXT("FocusName", "FOCUS"),
+        TAttribute<FText>::CreateLambda([Self]() {
+            return Self.IsValid() ? FText::Format(LOCTEXT("Focus", "{0} / {1}"), FMath::RoundToInt(Self->Focus), FMath::RoundToInt(Self->MaxFocus)) : FText::GetEmpty();
+        }),
+        Hex(TEXT("a5f3fc")),
+        SNew(SOverlay)
+        + SOverlay::Slot().VAlign(VAlign_Center)
+        [
+            SNew(SBar).Height(8.f).Color(Violet()).Fraction_Lambda([Self]() { return Self.IsValid() ? Self->GetFocus01() : 0.f; })
+        ]
+        + SOverlay::Slot().HAlign(HAlign_Left).Padding(TAttribute<FMargin>::CreateLambda([Self]() {
+            return FMargin(170.f * FMath::Max(0.f, Self.IsValid() ? Self->GetCastCostNotch01() : 0.f) - 1.f, 0.f, 0.f, 0.f);
+        }))
+        [
+            SNew(SBox).WidthOverride(2.f).HeightOverride(14.f)
+            .Visibility_Lambda([Self]() { return DrawnIf(Self.IsValid() && Self->GetCastCostNotch01() >= 0.f); })
+            [
+                SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush")).BorderBackgroundColor(Ink())
+            ]
+        ]);
+
+    return SNew(SHorizontalBox)
+        .Visibility_Lambda([Self]() { return DrawnIf(Self.IsValid() && Self->ResourceKind != ENexusWeaponResourceKind::None); })
+        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Top).Padding(9.f, 0.f, 16.f, 0.f)
+        [
+            SNew(SBox).WidthOverride(1.f).HeightOverride(38.f)
+            [
+                SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush")).BorderBackgroundColor(FLinearColor(1.f, 1.f, 1.f, 0.2f))
+            ]
+        ]
+        + SHorizontalBox::Slot().AutoWidth()
+        [
+            SNew(SBox).HeightOverride(38.f).VAlign(VAlign_Center).Visibility(Kind(ENexusWeaponResourceKind::Ammo))[Ammo]
+        ]
+        + SHorizontalBox::Slot().AutoWidth()
+        [
+            SNew(SBox).HeightOverride(38.f).VAlign(VAlign_Center).Visibility(Kind(ENexusWeaponResourceKind::Heat))[HeatGauge]
+        ]
+        + SHorizontalBox::Slot().AutoWidth()
+        [
+            SNew(SBox).HeightOverride(38.f).VAlign(VAlign_Center).Visibility(Kind(ENexusWeaponResourceKind::Focus))[FocusGauge]
+        ];
 }
 
 #undef LOCTEXT_NAMESPACE

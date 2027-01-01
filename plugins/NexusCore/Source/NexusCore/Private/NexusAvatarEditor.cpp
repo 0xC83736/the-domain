@@ -2,23 +2,25 @@
 
 #include "Framework/Application/SlateApplication.h"
 #include "NexusAvatarComponent.h"
-#include "Styling/CoreStyle.h"
-#include "Widgets/Colors/SColorBlock.h"
-#include "Widgets/Input/SButton.h"
-#include "Widgets/Input/SSlider.h"
-#include "Widgets/Layout/SBorder.h"
-#include "Widgets/Layout/SBox.h"
+#include "NexusUIWidgets.h"
+#include "Widgets/Layout/SSpacer.h"
 #include "Widgets/Layout/SWrapBox.h"
-#include "Widgets/SBoxPanel.h"
-#include "Widgets/Text/STextBlock.h"
 
 #define LOCTEXT_NAMESPACE "NexusAvatarEditor"
 
 namespace
 {
-const FLinearColor PanelColor(0.02f, 0.025f, 0.035f, 0.85f);
-const FLinearColor Selected(0.0f, 0.75f, 0.85f);
-const FLinearColor Unselected(0.18f, 0.2f, 0.24f);
+using namespace NexusUI;
+
+/** The board's accent for this screen. */
+FLinearColor Fuchsia() { return Hex(TEXT("e879f9")); }
+
+TSharedRef<SWidget> Section(const FText& Title, TSharedRef<SWidget> Content)
+{
+    return SNew(SVerticalBox)
+        + SVerticalBox::Slot().AutoHeight().Padding(0.f, 0.f, 0.f, 8.f)[Txt(Title, 10.5f, FSlateColor(Body()))]
+        + SVerticalBox::Slot().AutoHeight()[Content];
+}
 } // namespace
 
 FNexusAvatarAppearance SNexusAvatarEditor::Current() const
@@ -37,29 +39,17 @@ void SNexusAvatarEditor::Change(const FEdit& Edit)
     }
 }
 
-TSharedRef<SWidget> SNexusAvatarEditor::Heading(const FText& Text) const
+TSharedRef<SWidget> SNexusAvatarEditor::ChoiceButton(const FText& Label, TFunction<bool(const FNexusAvatarAppearance&)> IsSelected, FEdit Edit)
 {
-    return SNew(STextBlock)
-        .Text(Text)
-        .Font(FCoreStyle::GetDefaultFontStyle("Bold", 12))
-        .ColorAndOpacity(FLinearColor(0.7f, 0.8f, 0.9f));
-}
-
-TSharedRef<SWidget> SNexusAvatarEditor::ChoiceButton(const FText& Label,
-                                                     TFunction<bool(const FNexusAvatarAppearance&)> IsSelected, FEdit Edit)
-{
-    TSharedRef<SButton> Button =
-        SNew(SButton)
-            .ButtonColorAndOpacity_Lambda([this, IsSelected]() { return IsSelected(Current()) ? Selected : Unselected; })
-            .ContentPadding(FMargin(12.f, 6.f))
-            .OnClicked_Lambda([this, Edit]() {
-                Change(Edit);
-                return FReply::Handled();
-            })
-            [
-                SNew(STextBlock).Text(Label).Font(FCoreStyle::GetDefaultFontStyle("Regular", 12))
-                    .ColorAndOpacity(FLinearColor::White)
-            ];
+    const TSharedRef<SButton> Button = BareButton([this, Edit]() { Change(Edit); }, [this, IsSelected, Label](TAttribute<bool> Lit) -> TSharedRef<SWidget> {
+        auto Picked = [this, IsSelected]() { return IsSelected(Current()); };
+        return Outlined(TAttribute<FSlateColor>::CreateLambda([Picked, Lit]() { return FSlateColor(Picked() ? Fuchsia() : FLinearColor(1.f, 1.f, 1.f, Lit.Get() ? 0.4f : 0.1f)); }),
+                        TAttribute<FSlateColor>::CreateLambda([Picked]() { return FSlateColor(Fuchsia().CopyWithNewOpacity(Picked() ? 0.1f : 0.f)); }), 8.f, FMargin(6.f, 9.f),
+                        SNew(SBox).HAlign(HAlign_Center)
+                        [
+                            Txt(Label, 12.5f, TAttribute<FSlateColor>::CreateLambda([Picked]() { return FSlateColor(Picked() ? Ink() : Body()); }), true)
+                        ]);
+    });
     if (!FirstButton.IsValid())
     {
         FirstButton = Button;
@@ -68,14 +58,13 @@ TSharedRef<SWidget> SNexusAvatarEditor::ChoiceButton(const FText& Label,
 }
 
 template <typename E>
-TSharedRef<SWidget> SNexusAvatarEditor::EnumRow(E FNexusAvatarAppearance::*Field,
-                                                std::initializer_list<TPair<E, FText>> Options)
+TSharedRef<SWidget> SNexusAvatarEditor::EnumRow(E FNexusAvatarAppearance::*Field, std::initializer_list<TPair<E, FText>> Options)
 {
     TSharedRef<SHorizontalBox> Row = SNew(SHorizontalBox);
     for (const TPair<E, FText>& Option : Options)
     {
         const E Value = Option.Key;
-        Row->AddSlot().AutoWidth().Padding(0.f, 0.f, 6.f, 0.f)
+        Row->AddSlot().FillWidth(1.f).Padding(Row->NumSlots() > 0 ? 8.f : 0.f, 0.f, 0.f, 0.f)
         [
             ChoiceButton(Option.Value, [Field, Value](const FNexusAvatarAppearance& A) { return A.*Field == Value; },
                          [Field, Value](FNexusAvatarAppearance& A) { A.*Field = Value; })
@@ -86,26 +75,36 @@ TSharedRef<SWidget> SNexusAvatarEditor::EnumRow(E FNexusAvatarAppearance::*Field
 
 TSharedRef<SWidget> SNexusAvatarEditor::ColorRow(FLinearColor FNexusAvatarAppearance::*Field)
 {
+    // Round swatches; the picked one has a ring in its own colour.
     TSharedRef<SWrapBox> Row = SNew(SWrapBox).UseAllottedSize(true);
     for (const FLinearColor& Color : FNexusAvatarAppearance::Palette())
     {
-        Row->AddSlot().Padding(0.f, 0.f, 5.f, 5.f)
+        Row->AddSlot().Padding(0.f, 0.f, 2.f, 2.f)
         [
-            SNew(SButton)
-                .ContentPadding(FMargin(3.f))
-                .ButtonColorAndOpacity_Lambda([this, Field, Color]() {
-                    return (Current().*Field).Equals(Color, 1e-3f) ? FLinearColor::White : Unselected;
-                })
-                .OnClicked_Lambda([this, Field, Color]() {
-                    Change([Field, Color](FNexusAvatarAppearance& A) { A.*Field = Color; });
-                    return FReply::Handled();
-                })
-                [
-                    SNew(SBox).WidthOverride(24.f).HeightOverride(24.f)
-                    [
-                        SNew(SColorBlock).Color(Color)
-                    ]
-                ]
+            BareButton([this, Field, Color]() { Change([Field, Color](FNexusAvatarAppearance& A) { A.*Field = Color; }); },
+                       [this, Field, Color](TAttribute<bool> Lit) -> TSharedRef<SWidget> {
+                           return SNew(SBox).WidthOverride(28.f).HeightOverride(28.f)
+                           [
+                               SNew(SOverlay)
+                               + SOverlay::Slot()
+                               [
+                                   SNew(SRing).Size(28.f).Thickness(2.f).Color_Lambda([this, Field, Color, Lit]() {
+                                       return (Current().*Field).Equals(Color, 1e-3f) ? FMath::Lerp(Color, FLinearColor::White, 0.35f).CopyWithNewOpacity(1.f)
+                                                                                      : FLinearColor(1.f, 1.f, 1.f, Lit.Get() ? 0.6f : 0.f);
+                                   })
+                               ]
+                               + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center)
+                               [
+                                   SNew(SBox).WidthOverride(20.f).HeightOverride(20.f)
+                                   [
+                                       SNew(SBorder).BorderImage(Rounded(10.f)).BorderBackgroundColor(FLinearColor(1.f, 1.f, 1.f, 0.25f)).Padding(1.f)
+                                       [
+                                           SNew(SBorder).BorderImage(Rounded(9.f)).BorderBackgroundColor(Color)
+                                       ]
+                                   ]
+                               ]
+                           ];
+                       })
         ];
     }
     return Row;
@@ -116,113 +115,114 @@ void SNexusAvatarEditor::Construct(const FArguments& Args)
     Avatar = Args._Avatar;
 
     using A = FNexusAvatarAppearance;
-    auto Section = [this](const FText& Title, TSharedRef<SWidget> Body) {
-        return SNew(SVerticalBox)
-            + SVerticalBox::Slot().AutoHeight().Padding(0.f, 10.f, 0.f, 4.f)[Heading(Title)]
-            + SVerticalBox::Slot().AutoHeight()[Body];
+    auto Turn = [this](float Degrees) {
+        return [this, Degrees]() {
+            if (UNexusAvatarComponent* Av = Avatar.Get())
+            {
+                Av->TurnEditorView(Degrees);
+            }
+        };
     };
+    auto Column = [](float Width, TSharedRef<SWidget> Content) {
+        return SNew(SBox).WidthOverride(Width)[Panel(Content, FSlateColor(Hairline()), FMargin(18.f))];
+    };
+    constexpr float Gap = 18.f;
 
-    ChildSlot.HAlign(HAlign_Right).VAlign(VAlign_Center).Padding(FMargin(0.f, 0.f, 48.f, 0.f))
-    [
-        SNew(SBox).WidthOverride(360.f)
+    const TSharedRef<SWidget> Left =
+        SNew(SVerticalBox)
+        + SVerticalBox::Slot().AutoHeight()
         [
-            SNew(SBorder)
-                .BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
-                .BorderBackgroundColor(PanelColor)
-                .Padding(FMargin(20.f, 16.f))
+            Section(LOCTEXT("Body", "BASE MESH"), EnumRow(&A::Body, {{ENexusAvatarBody::Manny, LOCTEXT("Manny", "Manny")}, {ENexusAvatarBody::Quinn, LOCTEXT("Quinn", "Quinn")}}))
+        ]
+        + SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
+        [
+            SliderRow(LOCTEXT("Height", "Height"),
+                      TAttribute<float>::CreateLambda([this]() { return (Current().Height - A::MinHeight) / (A::MaxHeight - A::MinHeight); }),
+                      TAttribute<FText>::CreateLambda([this]() {
+                          FNumberFormattingOptions Two;
+                          Two.SetMinimumFractionalDigits(2).SetMaximumFractionalDigits(2);
+                          return FText::Format(LOCTEXT("HeightValue", "{0}×"), FText::AsNumber(Current().Height, &Two));
+                      }),
+                      [this](float V) { Change([V](A& Ap) { Ap.Height = FMath::RoundToFloat(FMath::Lerp(A::MinHeight, A::MaxHeight, V) * 100.f) / 100.f; }); },
+                      nullptr, Fuchsia())
+        ]
+        + SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
+        [
+            Section(LOCTEXT("Finish", "FINISH"),
+                    EnumRow(&A::Finish, {{ENexusAvatarFinish::Matte, LOCTEXT("Matte", "Matte")}, {ENexusAvatarFinish::Metallic, LOCTEXT("Metallic", "Metallic")}}))
+        ]
+        + SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
+        [
+            Txt(LOCTEXT("SaveNote", "Changes apply at once and are saved when you close. Your look follows you between realms, and other players see it."), 11.f,
+                FSlateColor(Faint()), false, true)
+        ];
+
+    const TSharedRef<SWidget> Right =
+        SNew(SVerticalBox)
+        + SVerticalBox::Slot().AutoHeight()[Section(LOCTEXT("Suit", "SUIT COLOR"), ColorRow(&A::SuitColor))]
+        + SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)[Section(LOCTEXT("Trim", "TRIM"), ColorRow(&A::TrimColor))]
+        + SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)[Section(LOCTEXT("Accent", "ACCENT"), ColorRow(&A::AccentColor))]
+        + SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)[Rule()]
+        + SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
+        [
+            Section(LOCTEXT("Headgear", "HEADGEAR"), EnumRow(&A::Headgear, {{ENexusAvatarHeadgear::None, LOCTEXT("None", "None")},
+                                                                            {ENexusAvatarHeadgear::Helmet, LOCTEXT("Helmet", "Helmet")},
+                                                                            {ENexusAvatarHeadgear::Antenna, LOCTEXT("Antenna", "Antenna")}}))
+        ]
+        + SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap, 0.f, 0.f)
+        [
+            Section(LOCTEXT("Backpack", "BACKPACK"), EnumRow(&A::Backpack, {{ENexusAvatarBackpack::None, LOCTEXT("NoPack", "None")},
+                                                                            {ENexusAvatarBackpack::Pack, LOCTEXT("Pack", "Pack")},
+                                                                            {ENexusAvatarBackpack::Jetpack, LOCTEXT("Jetpack", "Jetpack")}}))
+        ]
+        + SVerticalBox::Slot().AutoHeight().Padding(0.f, Gap + 4.f, 0.f, 0.f)
+        [
+            MenuButton(LOCTEXT("Randomise", "Randomise"), [this]() {
+                FRandomStream Stream(FPlatformTime::Cycles());
+                const FNexusAvatarAppearance Random = FNexusAvatarAppearance::Random(Stream);
+                Change([Random](A& Ap) { Ap = Random; });
+            })
+        ];
+
+    // The middle stays clear: the camera has swung round to face the avatar there.
+    ChildSlot
+    [
+        Screen(SNew(SSpacer),
+            SNew(SOverlay)
+            + SOverlay::Slot().HAlign(HAlign_Fill).VAlign(VAlign_Top)
             [
-                SNew(SVerticalBox)
-                + SVerticalBox::Slot().AutoHeight()
-                [
-                    SNew(STextBlock).Text(LOCTEXT("Title", "Avatar"))
-                        .Font(FCoreStyle::GetDefaultFontStyle("Bold", 22)).ColorAndOpacity(FLinearColor::White)
-                ]
-                + SVerticalBox::Slot().AutoHeight()
-                [
-                    Section(LOCTEXT("Body", "Body"),
-                            EnumRow(&A::Body, {{ENexusAvatarBody::Manny, LOCTEXT("Manny", "Manny")},
-                                               {ENexusAvatarBody::Quinn, LOCTEXT("Quinn", "Quinn")}}))
-                ]
-                + SVerticalBox::Slot().AutoHeight()[Section(LOCTEXT("Suit", "Suit"), ColorRow(&A::SuitColor))]
-                + SVerticalBox::Slot().AutoHeight()[Section(LOCTEXT("Trim", "Trim"), ColorRow(&A::TrimColor))]
-                + SVerticalBox::Slot().AutoHeight()[Section(LOCTEXT("Accent", "Accent"), ColorRow(&A::AccentColor))]
-                + SVerticalBox::Slot().AutoHeight()
-                [
-                    Section(LOCTEXT("Finish", "Finish"),
-                            EnumRow(&A::Finish, {{ENexusAvatarFinish::Matte, LOCTEXT("Matte", "Matte")},
-                                                 {ENexusAvatarFinish::Metallic, LOCTEXT("Metallic", "Metallic")}}))
-                ]
-                + SVerticalBox::Slot().AutoHeight()
-                [
-                    Section(LOCTEXT("Height", "Height"),
-                            SNew(SSlider)
-                                .MinValue(A::MinHeight)
-                                .MaxValue(A::MaxHeight)
-                                .StepSize(0.01f)
-                                .Value_Lambda([this]() { return Current().Height; })
-                                .OnValueChanged_Lambda([this](float Value) {
-                                    Change([Value](A& Ap) { Ap.Height = Value; });
-                                }))
-                ]
-                + SVerticalBox::Slot().AutoHeight()
-                [
-                    Section(LOCTEXT("Headgear", "Headgear"),
-                            EnumRow(&A::Headgear, {{ENexusAvatarHeadgear::None, LOCTEXT("None", "None")},
-                                                   {ENexusAvatarHeadgear::Helmet, LOCTEXT("Helmet", "Helmet")},
-                                                   {ENexusAvatarHeadgear::Antenna, LOCTEXT("Antenna", "Antenna")}}))
-                ]
-                + SVerticalBox::Slot().AutoHeight()
-                [
-                    Section(LOCTEXT("Backpack", "Backpack"),
-                            EnumRow(&A::Backpack, {{ENexusAvatarBackpack::None, LOCTEXT("NoPack", "None")},
-                                                   {ENexusAvatarBackpack::Pack, LOCTEXT("Pack", "Pack")},
-                                                   {ENexusAvatarBackpack::Jetpack, LOCTEXT("Jetpack", "Jetpack")}}))
-                ]
-                + SVerticalBox::Slot().AutoHeight().Padding(0.f, 18.f, 0.f, 0.f)
+                SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush")).BorderBackgroundColor(Hex(TEXT("0a0d12"), 0.9f)).Padding(FMargin(32.f, 18.f))
                 [
                     SNew(SHorizontalBox)
-                    + SHorizontalBox::Slot().AutoWidth().Padding(0.f, 0.f, 8.f, 0.f)
+                    + SHorizontalBox::Slot().FillWidth(1.f)
                     [
-                        SNew(SButton)
-                            .ContentPadding(FMargin(14.f, 8.f))
-                            .OnClicked_Lambda([this]() {
-                                FRandomStream Stream(FPlatformTime::Cycles());
-                                const FNexusAvatarAppearance Random = FNexusAvatarAppearance::Random(Stream);
-                                Change([Random](A& Ap) { Ap = Random; });
-                                return FReply::Handled();
-                            })
-                            [
-                                SNew(STextBlock).Text(LOCTEXT("Randomise", "Randomise"))
-                                    .Font(FCoreStyle::GetDefaultFontStyle("Regular", 12))
-                            ]
+                        SNew(SVerticalBox)
+                        + SVerticalBox::Slot().AutoHeight()[Txt(LOCTEXT("Kicker", "AVATAR"), 11.f, FSlateColor(Fuchsia()), true)]
+                        + SVerticalBox::Slot().AutoHeight().Padding(0.f, 2.f, 0.f, 0.f)[Txt(LOCTEXT("Title", "Appearance Editor"), 22.f, FSlateColor(Ink()), true)]
                     ]
-                    + SHorizontalBox::Slot().AutoWidth()
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.f, 0.f, 16.f, 0.f)
                     [
-                        SNew(SButton)
-                            .ButtonColorAndOpacity(Selected)
-                            .ContentPadding(FMargin(22.f, 8.f))
-                            .OnClicked_Lambda([this]() {
-                                if (UNexusAvatarComponent* Av = Avatar.Get())
-                                {
-                                    Av->CloseEditor();
-                                }
-                                return FReply::Handled();
-                            })
-                            [
-                                SNew(STextBlock).Text(LOCTEXT("Done", "Done"))
-                                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 12))
-                                    .ColorAndOpacity(FLinearColor::White)
-                            ]
+                        Txt(LOCTEXT("Hint", "Esc or P to close"), 11.f, FSlateColor(Faint()))
                     ]
-                ]
-                + SVerticalBox::Slot().AutoHeight().Padding(0.f, 10.f, 0.f, 0.f)
-                [
-                    SNew(STextBlock).Text(LOCTEXT("Hint", "Esc or P to close. Your look is saved."))
-                        .Font(FCoreStyle::GetDefaultFontStyle("Italic", 10))
-                        .ColorAndOpacity(FLinearColor(0.55f, 0.6f, 0.65f))
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                    [
+                        MenuButton(LOCTEXT("Done", "Apply & Close"), [this]() {
+                            if (UNexusAvatarComponent* Av = Avatar.Get())
+                            {
+                                Av->CloseEditor();
+                            }
+                        }, ELook::Primary, 13.f, FMargin(22.f, 11.f))
+                    ]
                 ]
             ]
-        ]
+            + SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Top).Padding(32.f, 108.f, 0.f, 0.f)[Column(300.f, Left)]
+            + SOverlay::Slot().HAlign(HAlign_Right).VAlign(VAlign_Top).Padding(0.f, 108.f, 32.f, 0.f)[Column(340.f, Right)]
+            + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Bottom).Padding(0.f, 0.f, 0.f, 28.f)
+            [
+                SNew(SHorizontalBox)
+                + SHorizontalBox::Slot().AutoWidth()[MenuButton(LOCTEXT("TurnLeft", "Turn left"), Turn(-30.f), ELook::Quiet, 12.f, FMargin(14.f, 8.f))]
+                + SHorizontalBox::Slot().AutoWidth().Padding(10.f, 0.f, 0.f, 0.f)[MenuButton(LOCTEXT("TurnRight", "Turn right"), Turn(30.f), ELook::Quiet, 12.f, FMargin(14.f, 8.f))]
+            ])
     ];
 }
 

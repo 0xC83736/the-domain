@@ -32,8 +32,9 @@ struct NEXUSCORE_API FNexusKeyOverride
  * The pause menu, for the local player's pawn. Opening it pauses the game
  * when playing alone; connected to a realm server (UNexusNetSubsystem) the
  * world keeps running, and only the player's movement and look input stop.
- * It shows:
- *  - Resume;
+ * Laid out like the Pause Menu board, a rail of entries beside their page:
+ *  - Resume, with where you are, your level, Shards, Skill Points and
+ *    playtime beside it;
  *  - Avatar, which opens the avatar editor (UNexusAvatarComponent);
  *  - Account, to sign in to the gateway (UNexusGatewaySubsystem): make an
  *    account or sign in, see who you are and which realm server you're
@@ -215,12 +216,14 @@ public:
     TArray<FNexusControlRow> GetControlRows() const { return FNexusInputLabels::Rows(Controls); }
 
 protected:
+    virtual void BeginPlay() override;
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 
 private:
     bool IsLocalPlayerPawn() const;
     APlayerController* GetPC() const;
     void RebuildPage();
+    TSharedRef<SWidget> MakeMainPage(TSharedPtr<SWidget>& OutFocus);
     TSharedRef<SWidget> MakeAccountPage(TSharedPtr<SWidget>& OutFocus);
     TSharedRef<SWidget> MakeControlsPage(TSharedPtr<SWidget>& OutFocus);
     TSharedRef<SWidget> MakeAudioPage(TSharedPtr<SWidget>& OutFocus);

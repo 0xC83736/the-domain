@@ -14,31 +14,27 @@
 #include "InputMappingContext.h"
 #include "NexusAvatarComponent.h"
 #include "NexusGatewaySubsystem.h"
+#include "NexusHUDComponent.h"
 #include "NexusNetSubsystem.h"
 #include "NexusRealmManifest.h"
+#include "NexusUIWidgets.h"
 #include "NexusZoneRegistry.h"
 #include "Sound/SoundClass.h"
 #include "Sound/SoundMix.h"
-#include "Styling/CoreStyle.h"
-#include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SCheckBox.h"
 #include "Widgets/Input/SEditableTextBox.h"
-#include "Widgets/Input/SSlider.h"
-#include "Widgets/Layout/SBorder.h"
-#include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SBackgroundBlur.h"
 #include "Widgets/Layout/SScrollBox.h"
-#include "Widgets/SBoxPanel.h"
+#include "Widgets/Layout/SSpacer.h"
 #include "Widgets/SCompoundWidget.h"
-#include "Widgets/Text/STextBlock.h"
 
 #define LOCTEXT_NAMESPACE "NexusPauseMenu"
 
 namespace
 {
-const FLinearColor Accent(0.0f, 0.75f, 0.85f);
-const FLinearColor ButtonColor(0.16f, 0.18f, 0.22f);
+using namespace NexusUI;
 
-/** Full-screen dimmer with a centred panel; the component fills the panel with a page. */
+/** The dimmed, blurred game behind the menu's card; the component fills the card with a page. */
 class SNexusPauseMenu : public SCompoundWidget
 {
 public:
@@ -49,25 +45,27 @@ public:
     void Construct(const FArguments& Args)
     {
         Menu = Args._Menu;
+        const TSharedRef<SWidget> Dimmer =
+            SNew(SBackgroundBlur).BlurStrength(8.f).Padding(0.f)
+            [
+                SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush")).BorderBackgroundColor(Hex(TEXT("050508"), 0.62f))
+            ];
         ChildSlot
         [
-            SNew(SBorder)
-                .BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
-                .BorderBackgroundColor(FLinearColor(0.f, 0.f, 0.f, 0.55f))
-                .HAlign(HAlign_Center)
-                .VAlign(VAlign_Center)
-            [
-                SNew(SBox).WidthOverride(400.f)
+            Screen(Dimmer,
+                SNew(SBox).HAlign(HAlign_Center).VAlign(VAlign_Center)
                 [
-                    SNew(SBorder)
-                        .BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
-                        .BorderBackgroundColor(FLinearColor(0.02f, 0.025f, 0.035f, 0.92f))
-                        .Padding(FMargin(26.f, 22.f))
+                    SNew(SBox).WidthOverride(860.f).HeightOverride(600.f)
                     [
-                        SAssignNew(Page, SBox)
+                        SNew(SBorder).BorderImage(Rounded(16.f)).BorderBackgroundColor(FLinearColor(1.f, 1.f, 1.f, 0.14f)).Padding(1.f)
+                        [
+                            SNew(SBorder).BorderImage(Rounded(15.f)).BorderBackgroundColor(Hex(TEXT("0c0d11"), 0.96f)).Padding(0.f)
+                            [
+                                SAssignNew(Page, SBox)
+                            ]
+                        ]
                     ]
-                ]
-            ]
+                ])
         ];
     }
 
@@ -101,37 +99,63 @@ private:
     TSharedPtr<SWidget> FocusTarget;
 };
 
-TSharedRef<SButton> MenuButton(const FText& Label, TFunction<void()> OnClick, bool bPrimary = false)
+/** An entry of the left rail: lit with a cyan edge while its page shows. */
+TSharedRef<SButton> RailButton(const FText& Label, bool bActive, TFunction<void()> OnClick, bool bDanger = false)
 {
-    return SNew(SButton)
-        .ButtonColorAndOpacity(bPrimary ? Accent : ButtonColor)
-        .ContentPadding(FMargin(14.f, 9.f))
-        .HAlign(HAlign_Center)
-        .OnClicked_Lambda([OnClick]() {
-            OnClick();
-            return FReply::Handled();
-        })
-        [
-            SNew(STextBlock).Text(Label).Font(FCoreStyle::GetDefaultFontStyle(bPrimary ? "Bold" : "Regular", 14))
-                .ColorAndOpacity(FLinearColor::White)
-        ];
+    return BareButton(OnClick, [Label, bActive, bDanger](TAttribute<bool> Lit) -> TSharedRef<SWidget> {
+        return SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().AutoWidth()
+            [
+                SNew(SBox).WidthOverride(3.f)
+                [
+                    SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush")).BorderBackgroundColor(bActive ? Cyan() : FLinearColor::Transparent)
+                ]
+            ]
+            + SHorizontalBox::Slot().FillWidth(1.f)
+            [
+                SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush")).Padding(FMargin(23.f, 12.f))
+                .BorderBackgroundColor_Lambda([bActive, Lit]() {
+                    return FSlateColor(bActive ? Cyan().CopyWithNewOpacity(0.08f) : FLinearColor(1.f, 1.f, 1.f, Lit.Get() ? 0.05f : 0.f));
+                })
+                [
+                    Txt(Label, 15.f, TAttribute<FSlateColor>::CreateLambda([bActive, bDanger, Lit]() {
+                            return FSlateColor(bDanger ? Hex(TEXT("f0a8a8")) : bActive || Lit.Get() ? Ink() : Body());
+                        }), true, true)
+                ]
+            ];
+    });
 }
 
-TSharedRef<SWidget> Title(const FText& Text)
-{
-    return SNew(STextBlock).Text(Text).Font(FCoreStyle::GetDefaultFontStyle("Bold", 24)).ColorAndOpacity(FLinearColor::White);
-}
+TSharedRef<SWidget> Title(const FText& Text) { return Txt(Text, 22.f, FSlateColor(Ink()), true); }
+TSharedRef<SWidget> Subtitle(const FText& Text) { return Txt(Text, 12.f, FSlateColor(Body()), false, true); }
+TSharedRef<SWidget> FieldLabel(const FText& Text) { return Txt(Text, 10.5f, FSlateColor(Dim())); }
 
-TSharedRef<SWidget> FieldLabel(const FText& Text)
+/** One of the main page's four figures. */
+TSharedRef<SWidget> StatCard(const FText& Name, TAttribute<FText> Value, FLinearColor Color, const TCHAR* IconName = nullptr)
 {
-    return SNew(STextBlock).Text(Text).Font(FCoreStyle::GetDefaultFontStyle("Regular", 11))
-        .ColorAndOpacity(FLinearColor(0.6f, 0.7f, 0.8f));
+    TSharedRef<SHorizontalBox> Line = SNew(SHorizontalBox);
+    if (IconName)
+    {
+        Line->AddSlot().AutoWidth().VAlign(VAlign_Center).Padding(0.f, 0.f, 6.f, 0.f)[Icon(IconName, 13.f, FSlateColor(Gold()))];
+    }
+    Line->AddSlot().FillWidth(1.f).VAlign(VAlign_Center)[Txt(Value, 15.f, FSlateColor(Color), true)];
+    return Outlined(FSlateColor(Hairline()), FSlateColor(FLinearColor(1.f, 1.f, 1.f, 0.02f)), 10.f, FMargin(14.f),
+                    SNew(SVerticalBox)
+                    + SVerticalBox::Slot().AutoHeight()[FieldLabel(Name)]
+                    + SVerticalBox::Slot().AutoHeight().Padding(0.f, 4.f, 0.f, 0.f)[Line]);
 }
 
 TSharedRef<SEditableTextBox> Field(const FText& Initial, bool bPassword = false)
 {
-    return SNew(SEditableTextBox).Text(Initial).IsPassword(bPassword)
-        .Font(FCoreStyle::GetDefaultFontStyle("Regular", 13));
+    static const FEditableTextBoxStyle Style = []() {
+        FEditableTextBoxStyle S = FCoreStyle::Get().GetWidgetStyle<FEditableTextBoxStyle>("NormalEditableTextBox");
+        auto Box = [](const TCHAR* Edge) { return FSlateRoundedBoxBrush(Hex(TEXT("16191f")), 8.f, Hex(Edge), 1.f); };
+        S.SetBackgroundImageNormal(Box(TEXT("2a2e36"))).SetBackgroundImageHovered(Box(TEXT("4a5465"))).SetBackgroundImageFocused(Box(TEXT("22d3ee")))
+            .SetBackgroundImageReadOnly(Box(TEXT("2a2e36"))).SetPadding(FMargin(14.f, 9.f)).SetBackgroundColor(FLinearColor::White)
+            .SetForegroundColor(Ink()).SetFocusedForegroundColor(Ink());
+        return S;
+    }();
+    return SNew(SEditableTextBox).Style(&Style).Text(Initial).IsPassword(bPassword).Font(Px(13.5f)).ForegroundColor(Ink());
 }
 
 /** A button that reads "Rebind"; clicking it switches to "Press a key..." and reports the next key or mouse button pressed. */
@@ -148,20 +172,25 @@ public:
         ChildSlot
         [
             SAssignNew(ButtonWidget, SButton)
-            .ButtonColorAndOpacity(ButtonColor)
-            .ContentPadding(FMargin(8.f, 3.f))
+            .ButtonStyle(FCoreStyle::Get(), "NoBorder")
+            .ContentPadding(0.f)
             .OnClicked_Lambda([this]() {
                 bListening = true;
                 return FReply::Handled().SetUserFocus(AsShared(), EFocusCause::SetDirectly);
             })
             [
-                SNew(STextBlock)
-                .Text_Lambda([this]() { return bListening ? NSLOCTEXT("NexusPauseMenu", "PressKey", "Press a key...") : NSLOCTEXT("NexusPauseMenu", "Rebind", "Rebind"); })
-                .Font(FCoreStyle::GetDefaultFontStyle("Regular", 11))
-                .ColorAndOpacity(FLinearColor::White)
+                Outlined(TAttribute<FSlateColor>::CreateLambda([this]() {
+                             return FSlateColor(bListening || IsLit(ButtonWidget) ? Cyan() : FLinearColor(1.f, 1.f, 1.f, 0.14f));
+                         }),
+                         FSlateColor(FLinearColor(1.f, 1.f, 1.f, 0.02f)), 6.f, FMargin(10.f, 4.f),
+                         Txt(TAttribute<FText>::CreateLambda([this]() { return bListening ? LOCTEXT("PressKey", "Press a key...") : LOCTEXT("Rebind", "Rebind"); }), 11.f,
+                             TAttribute<FSlateColor>::CreateLambda([this]() { return FSlateColor(bListening ? Hex(TEXT("a5f3fc")) : Hex(TEXT("c3cad4"))); })))
             ]
         ];
     }
+
+    /** What to focus so that Enter starts listening. */
+    TSharedPtr<SWidget> GetButton() const { return ButtonWidget; }
 
     virtual bool SupportsKeyboardFocus() const override { return true; }
 
@@ -201,34 +230,78 @@ private:
     bool bListening = false;
 };
 
-TSharedRef<SWidget> VolumeSlider(const FText& Label, TAttribute<float> Value, TFunction<void(float)> OnChanged)
+/** A labelled on/off switch. */
+TSharedRef<SWidget> ToggleRow(const FText& Label, const FText& Help, TAttribute<bool> On, TFunction<void(bool)> OnChanged)
 {
-    const TSharedRef<SVerticalBox> Box = SNew(SVerticalBox);
-    Box->AddSlot().AutoHeight().Padding(0.f, 10.f, 0.f, 3.f)[FieldLabel(Label)];
-    Box->AddSlot().AutoHeight()
-    [
-        SNew(SSlider)
-        .Value(Value)
-        .OnValueChanged_Lambda([OnChanged](float V) { OnChanged(V); })
-    ];
-    return Box;
-}
-
-TSharedRef<SWidget> ToggleRow(const FText& Label, TAttribute<ECheckBoxState> Checked, TFunction<void(bool)> OnChanged)
-{
-    return SNew(SHorizontalBox)
-        + SHorizontalBox::Slot().AutoWidth()
+    static const FCheckBoxStyle Style = []() {
+        FCheckBoxStyle S;
+        const FSlateNoResource None; // the switch draws itself
+        S.SetCheckBoxType(ESlateCheckBoxType::ToggleButton);
+        S.SetUncheckedImage(None).SetUncheckedHoveredImage(None).SetUncheckedPressedImage(None);
+        S.SetCheckedImage(None).SetCheckedHoveredImage(None).SetCheckedPressedImage(None);
+        S.SetUndeterminedImage(None).SetUndeterminedHoveredImage(None).SetUndeterminedPressedImage(None);
+        S.SetPadding(FMargin(0.f));
+        return S;
+    }();
+    return SNew(SCheckBox).Style(&Style)
+        .IsChecked_Lambda([On]() { return On.Get() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+        .OnCheckStateChanged_Lambda([OnChanged](ECheckBoxState State) { OnChanged(State == ECheckBoxState::Checked); })
         [
-            SNew(SCheckBox)
-            .IsChecked(Checked)
-            .OnCheckStateChanged_Lambda([OnChanged](ECheckBoxState State) { OnChanged(State == ECheckBoxState::Checked); })
-        ]
-        + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8.f, 0.f, 0.f, 0.f)
-        [
-            SNew(STextBlock).Text(Label).Font(FCoreStyle::GetDefaultFontStyle("Regular", 13)).ColorAndOpacity(FLinearColor::White)
+            SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().FillWidth(1.f).VAlign(VAlign_Center)
+            [
+                SNew(SVerticalBox)
+                + SVerticalBox::Slot().AutoHeight()[Txt(Label, 13.f, FSlateColor(Hex(TEXT("dce3eb"))))]
+                + SVerticalBox::Slot().AutoHeight().Padding(0.f, 2.f, 0.f, 0.f)[Txt(Help, 10.5f, FSlateColor(Dim()), false, true)]
+            ]
+            + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(16.f, 0.f, 0.f, 0.f)
+            [
+                SNew(SBox).WidthOverride(36.f).HeightOverride(20.f)
+                [
+                    SNew(SBorder).BorderImage(Rounded(10.f)).Padding(3.f)
+                    .BorderBackgroundColor_Lambda([On]() { return FSlateColor(On.Get() ? Cyan() : Hex(TEXT("2a2e36"))); })
+                    .HAlign(HAlign_Left)
+                    [
+                        SNew(SBox).Padding(TAttribute<FMargin>::CreateLambda([On]() { return FMargin(On.Get() ? 16.f : 0.f, 0.f, 0.f, 0.f); }))
+                        [
+                            SNew(SBox).WidthOverride(14.f).HeightOverride(14.f)
+                            [
+                                SNew(SBorder).BorderImage(Rounded(7.f)).BorderBackgroundColor(Ink())
+                            ]
+                        ]
+                    ]
+                ]
+            ]
         ];
 }
+
+FText AsPercent(float Value) { return FText::Format(LOCTEXT("Percent", "{0}%"), FMath::RoundToInt(Value * 100.f)); }
+
+/** When each running game began, so the playtime survives travel between realms. */
+double& SessionStart(const UGameInstance* Game)
+{
+    static TMap<TWeakObjectPtr<const UGameInstance>, double> Starts;
+    if (double* Known = Starts.Find(Game))
+    {
+        return *Known;
+    }
+    return Starts.Add(Game, FPlatformTime::Seconds());
+}
+
+FText PlaytimeText(const UGameInstance* Game)
+{
+    const int32 Minutes = FMath::FloorToInt32((FPlatformTime::Seconds() - SessionStart(Game)) / 60.0);
+    return Minutes >= 60  ? FText::Format(LOCTEXT("PlayedHours", "{0}h {1}m"), Minutes / 60, Minutes % 60)
+           : Minutes >= 1 ? FText::Format(LOCTEXT("PlayedMinutes", "{0}m"), Minutes)
+                          : LOCTEXT("PlayedJustNow", "Under a minute");
+}
 } // namespace
+
+void UNexusPauseMenuComponent::BeginPlay()
+{
+    Super::BeginPlay();
+    SessionStart(GetWorld() ? GetWorld()->GetGameInstance() : nullptr);
+}
 
 bool UNexusPauseMenuComponent::IsLocalPlayerPawn() const
 {
@@ -286,9 +359,9 @@ void UNexusPauseMenuComponent::Open()
     {
         Viewport->AddViewportWidgetForPlayer(PC->GetLocalPlayer(), MenuWidget.ToSharedRef(), 30);
     }
+    bPausedWorld = WouldPauseWorld(); // the page's title says so
     RebuildPage();
     PC->SetShowMouseCursor(true);
-    bPausedWorld = WouldPauseWorld();
     if (bPausedWorld)
     {
         PC->SetPause(true);
@@ -439,55 +512,61 @@ void UNexusPauseMenuComponent::RebuildPage()
     }
     TWeakObjectPtr<UNexusPauseMenuComponent> Self(this);
     TSharedPtr<SWidget> Focus;
-    TSharedRef<SVerticalBox> Box = SNew(SVerticalBox);
+    const TSharedRef<SWidget> Page = bShowingAccount    ? MakeAccountPage(Focus)
+                                     : bShowingControls ? MakeControlsPage(Focus)
+                                     : bShowingAudio    ? MakeAudioPage(Focus)
+                                     : bShowingDisplay  ? MakeDisplayPage(Focus)
+                                                        : MakeMainPage(Focus);
 
-    if (bShowingAccount)
-    {
-        Box->AddSlot().AutoHeight()[MakeAccountPage(Focus)];
-    }
-    else if (bShowingControls)
-    {
-        Box->AddSlot().AutoHeight()[MakeControlsPage(Focus)];
-    }
-    else if (bShowingAudio)
-    {
-        Box->AddSlot().AutoHeight()[MakeAudioPage(Focus)];
-    }
-    else if (bShowingDisplay)
-    {
-        Box->AddSlot().AutoHeight()[MakeDisplayPage(Focus)];
-    }
-    else
-    {
-        const UNexusZoneRegistry* Registry = UNexusZoneRegistry::Get(this);
-        const UNexusRealmManifest* Here = Registry ? Registry->GetRealm() : nullptr;
-        Box->AddSlot().AutoHeight()[Title(LOCTEXT("Paused", "Paused"))];
-        if (Here)
-        {
-            Box->AddSlot().AutoHeight().Padding(0.f, 2.f, 0.f, 0.f)
-            [
-                SNew(STextBlock).Text(Here->DisplayName).Font(FCoreStyle::GetDefaultFontStyle("Regular", 12))
-                    .ColorAndOpacity(FLinearColor(0.6f, 0.7f, 0.8f))
-            ];
-        }
-        auto Add = [&Box](TSharedRef<SButton> Button) {
-            Box->AddSlot().AutoHeight().Padding(0.f, 8.f, 0.f, 0.f)[Button];
-            return Button;
+    auto Act = [Self](void (UNexusPauseMenuComponent::*Fn)()) {
+        return [Self, Fn]() {
+            if (Self.IsValid())
+            {
+                (Self.Get()->*Fn)();
+            }
         };
-        Box->AddSlot().AutoHeight().Padding(0.f, 10.f, 0.f, 0.f)[SNew(SBox).HeightOverride(1.f)];
-        Focus = Add(MenuButton(LOCTEXT("Resume", "Resume"), [Self]() { if (Self.IsValid()) Self->Close(); }, true));
-        Add(MenuButton(LOCTEXT("Avatar", "Avatar"), [Self]() { if (Self.IsValid()) Self->OpenAvatar(); }));
-        Add(MenuButton(LOCTEXT("Account", "Account"), [Self]() { if (Self.IsValid()) Self->ShowAccount(true); }));
-        Add(MenuButton(LOCTEXT("Controls", "Controls"), [Self]() { if (Self.IsValid()) Self->ShowControls(true); }));
-        Add(MenuButton(LOCTEXT("Audio", "Audio"), [Self]() { if (Self.IsValid()) Self->ShowAudio(true); }));
-        Add(MenuButton(LOCTEXT("Display", "Display"), [Self]() { if (Self.IsValid()) Self->ShowDisplaySettings(true); }));
-        if (CanReturnHome())
-        {
-            Add(MenuButton(FText::Format(LOCTEXT("ReturnHome", "Return to {0}"), GetHomeName()),
-                           [Self]() { if (Self.IsValid()) Self->ReturnHome(); }));
-        }
-        Add(MenuButton(LOCTEXT("Quit", "Quit Game"), [Self]() { if (Self.IsValid()) Self->QuitGame(); }));
+    };
+    auto Go = [Self](void (UNexusPauseMenuComponent::*Fn)(bool)) {
+        return [Self, Fn]() {
+            if (Self.IsValid())
+            {
+                (Self.Get()->*Fn)(true);
+            }
+        };
+    };
+    const TSharedRef<SVerticalBox> Rail = SNew(SVerticalBox);
+    auto Add = [&Rail](TSharedRef<SButton> Button) { Rail->AddSlot().AutoHeight()[Button]; };
+    const bool bMain = !bShowingAccount && !bShowingControls && !bShowingAudio && !bShowingDisplay;
+    Add(RailButton(LOCTEXT("Resume", "Resume"), bMain, Act(&UNexusPauseMenuComponent::Close)));
+    Add(RailButton(LOCTEXT("Avatar", "Avatar"), false, Act(&UNexusPauseMenuComponent::OpenAvatar)));
+    Add(RailButton(LOCTEXT("Account", "Account"), bShowingAccount, Go(&UNexusPauseMenuComponent::ShowAccount)));
+    Add(RailButton(LOCTEXT("Controls", "Controls"), bShowingControls, Go(&UNexusPauseMenuComponent::ShowControls)));
+    Add(RailButton(LOCTEXT("Audio", "Audio"), bShowingAudio, Go(&UNexusPauseMenuComponent::ShowAudio)));
+    Add(RailButton(LOCTEXT("Display", "Display"), bShowingDisplay, Go(&UNexusPauseMenuComponent::ShowDisplaySettings)));
+    if (CanReturnHome())
+    {
+        Add(RailButton(FText::Format(LOCTEXT("ReturnHome", "Return to {0}"), GetHomeName()), false, Act(&UNexusPauseMenuComponent::ReturnHome)));
     }
+    Rail->AddSlot().FillHeight(1.f)[SNew(SSpacer)];
+    Add(RailButton(LOCTEXT("Quit", "Quit"), false, Act(&UNexusPauseMenuComponent::QuitGame), true));
+
+    const TSharedRef<SWidget> Box =
+        SNew(SHorizontalBox)
+        + SHorizontalBox::Slot().AutoWidth()
+        [
+            SNew(SBox).WidthOverride(240.f).Padding(FMargin(0.f, 26.f))[Rail]
+        ]
+        + SHorizontalBox::Slot().AutoWidth()
+        [
+            SNew(SBox).WidthOverride(1.f)
+            [
+                SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush")).BorderBackgroundColor(Hairline())
+            ]
+        ]
+        + SHorizontalBox::Slot().FillWidth(1.f)
+        [
+            SNew(SBox).Padding(FMargin(36.f))[Page]
+        ];
     Menu->SetPage(Box, Focus);
 
     if (APlayerController* PC = GetPC())
@@ -497,6 +576,46 @@ void UNexusPauseMenuComponent::RebuildPage()
         Mode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
         PC->SetInputMode(Mode);
     }
+}
+
+TSharedRef<SWidget> UNexusPauseMenuComponent::MakeMainPage(TSharedPtr<SWidget>& OutFocus)
+{
+    TWeakObjectPtr<UNexusPauseMenuComponent> Self(this);
+    const UNexusHUDComponent* HUD = GetOwner()->FindComponentByClass<UNexusHUDComponent>();
+    const TWeakObjectPtr<const UGameInstance> Game(GetWorld() ? GetWorld()->GetGameInstance() : nullptr);
+    const TSharedRef<SButton> ResumeButton = MenuButton(LOCTEXT("Resume", "Resume"), [Self]() { if (Self.IsValid()) Self->Close(); }, ELook::Primary, 15.f, FMargin(16.f, 15.f));
+    OutFocus = ResumeButton;
+    return SNew(SVerticalBox)
+        // Online the world keeps running, so it isn't called paused.
+        + SVerticalBox::Slot().AutoHeight()[Title(bPausedWorld ? LOCTEXT("Paused", "Game Paused") : LOCTEXT("MenuTitle", "Menu"))]
+        + SVerticalBox::Slot().AutoHeight().Padding(0.f, 4.f, 0.f, 0.f)[Subtitle(HUD ? HUD->GetLocationText() : FText::GetEmpty())]
+        + SVerticalBox::Slot().AutoHeight().Padding(0.f, 28.f, 0.f, 0.f)
+        [
+            SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(0.f, 0.f, 8.f, 0.f)
+            [
+                StatCard(LOCTEXT("Character", "Character"), InfoText(Self, [](const FPlayerInfo& I) { return FText::Format(LOCTEXT("CharacterV", "{0} · Lv {1}"), I.Name, I.Level); }), Ink())
+            ]
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(8.f, 0.f, 0.f, 0.f)
+            [
+                StatCard(LOCTEXT("Playtime", "Session playtime"), TAttribute<FText>::CreateLambda([Game]() { return PlaytimeText(Game.Get()); }), Ink())
+            ]
+        ]
+        + SVerticalBox::Slot().AutoHeight().Padding(0.f, 16.f, 0.f, 0.f)
+        [
+            SNew(SHorizontalBox)
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(0.f, 0.f, 8.f, 0.f)
+            [
+                StatCard(LOCTEXT("ShardsCard", "Shards"), InfoText(Self, [](const FPlayerInfo& I) { return FText::AsNumber(I.Shards); }), Hex(TEXT("fde68a")), TEXT("diamond"))
+            ]
+            + SHorizontalBox::Slot().FillWidth(1.f).Padding(8.f, 0.f, 0.f, 0.f)
+            [
+                StatCard(LOCTEXT("SkillPointsCard", "Skill Points"), InfoText(Self, [](const FPlayerInfo& I) { return FText::Format(LOCTEXT("Unspent", "{0} unspent"), I.SkillPoints); }), Hex(TEXT("c4b5fd")))
+            ]
+        ]
+        + SVerticalBox::Slot().FillHeight(1.f)[SNew(SSpacer)]
+        + SVerticalBox::Slot().AutoHeight()[ResumeButton]
+        + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0.f, 10.f, 0.f, 0.f)[Txt(LOCTEXT("EscResume", "Esc to resume"), 11.f, FSlateColor(Faint()))];
 }
 
 TSharedRef<SWidget> UNexusPauseMenuComponent::MakeAccountPage(TSharedPtr<SWidget>& OutFocus)
@@ -512,7 +631,9 @@ TSharedRef<SWidget> UNexusPauseMenuComponent::MakeAccountPage(TSharedPtr<SWidget
     const TSharedRef<SEditableTextBox> NameBox = Field(FText::GetEmpty());
     const TSharedRef<SEditableTextBox> PasswordBox = Field(FText::GetEmpty(), /*bPassword=*/true);
     // Sign in (or make the account first), then forget the password.
-    auto Submit = [Gate, UrlBox, NameBox, PasswordBox](bool bNewAccount) {
+    const TSharedRef<bool> bCreating = MakeShared<bool>(false);
+    auto Submit = [Gate, UrlBox, NameBox, PasswordBox, bCreating]() {
+        const bool bNewAccount = *bCreating;
         if (!Gate.IsValid())
         {
             return;
@@ -531,23 +652,32 @@ TSharedRef<SWidget> UNexusPauseMenuComponent::MakeAccountPage(TSharedPtr<SWidget
         PasswordBox->SetText(FText::GetEmpty());
     };
 
-    const TSharedRef<SButton> SignInButton = MenuButton(LOCTEXT("SignIn", "Sign In"), [Submit]() { Submit(false); }, true);
-    const TSharedRef<SButton> SignUpButton = MenuButton(LOCTEXT("SignUp", "Create Account"), [Submit]() { Submit(true); });
-    const TAttribute<bool> Idle = TAttribute<bool>::CreateLambda([StateIs]() { return !StateIs(ENexusAccountState::SigningIn); });
-    SignInButton->SetEnabled(Idle);
-    SignUpButton->SetEnabled(Idle);
+    // The board's Sign In / Create Account choice, then one button for the chosen one.
+    auto Choice = [bCreating](const FText& Label, bool bCreate) {
+        return BareButton([bCreating, bCreate]() { *bCreating = bCreate; }, [bCreating, bCreate, Label](TAttribute<bool> Lit) -> TSharedRef<SWidget> {
+            auto Picked = [bCreating, bCreate]() { return *bCreating == bCreate; };
+            return Outlined(TAttribute<FSlateColor>::CreateLambda([Picked, Lit]() { return FSlateColor(Picked() ? Cyan() : FLinearColor(1.f, 1.f, 1.f, Lit.Get() ? 0.3f : 0.1f)); }),
+                            TAttribute<FSlateColor>::CreateLambda([Picked]() { return FSlateColor(Cyan().CopyWithNewOpacity(Picked() ? 0.08f : 0.f)); }), 8.f, FMargin(10.f, 8.f),
+                            SNew(SBox).HAlign(HAlign_Center)
+                            [
+                                Txt(Label, 13.f, TAttribute<FSlateColor>::CreateLambda([Picked]() { return FSlateColor(Picked() ? Cyan() : Body()); }), true)
+                            ]);
+        });
+    };
+    const TSharedRef<SButton> SubmitButton = BareButton(Submit, [bCreating](TAttribute<bool> Lit) -> TSharedRef<SWidget> {
+        return SNew(SBorder).BorderImage(Rounded(10.f)).Padding(FMargin(14.f, 12.f)).HAlign(HAlign_Center)
+            .BorderBackgroundColor_Lambda([Lit]() { return FSlateColor(Lit.Get() ? Hex(TEXT("5eead4")) : Cyan()); })
+            [
+                Txt(TAttribute<FText>::CreateLambda([bCreating]() { return *bCreating ? LOCTEXT("SignUp", "Create Account") : LOCTEXT("SignIn", "Sign In"); }), 14.f, FSlateColor(Hex(TEXT("06282b"))), true)
+            ];
+    });
+    SubmitButton->SetEnabled(TAttribute<bool>::CreateLambda([StateIs]() { return !StateIs(ENexusAccountState::SigningIn); }));
     const TSharedRef<SButton> SignOutButton = MenuButton(LOCTEXT("SignOut", "Sign Out"), [Gate]() {
         if (Gate.IsValid())
         {
             Gate->SignOut();
         }
-    });
-    const TSharedRef<SButton> BackButton = MenuButton(LOCTEXT("Back", "Back"), [Self]() {
-        if (Self.IsValid())
-        {
-            Self->ShowMainPage();
-        }
-    });
+    }, ELook::Danger, 12.5f, FMargin(18.f, 9.f));
 
     const TAttribute<EVisibility> WhenSignedIn = TAttribute<EVisibility>::CreateLambda([StateIs]() {
         return StateIs(ENexusAccountState::SignedIn) ? EVisibility::Visible : EVisibility::Collapsed;
@@ -557,12 +687,14 @@ TSharedRef<SWidget> UNexusPauseMenuComponent::MakeAccountPage(TSharedPtr<SWidget
     });
 
     const TSharedRef<SVerticalBox> Box = SNew(SVerticalBox);
-    Box->AddSlot().AutoHeight()[Title(LOCTEXT("AccountTitle", "Account"))];
+    Box->AddSlot().AutoHeight()
+    [
+        Txt(TAttribute<FText>::CreateLambda([StateIs]() { return StateIs(ENexusAccountState::SignedIn) ? LOCTEXT("SignedInAs", "SIGNED IN AS") : LOCTEXT("AccountCaps", "ACCOUNT"); }),
+            10.5f, FSlateColor(Body()), true)
+    ];
     Box->AddSlot().AutoHeight().Padding(0.f, 4.f, 0.f, 0.f)
     [
-        SNew(STextBlock).Font(FCoreStyle::GetDefaultFontStyle("Bold", 13)).ColorAndOpacity(FLinearColor::White)
-            .AutoWrapText(true)
-            .Text_Lambda([Gate]() {
+        Txt(TAttribute<FText>::CreateLambda([Gate]() {
                 if (!Gate.IsValid())
                 {
                     return FText::GetEmpty();
@@ -570,66 +702,71 @@ TSharedRef<SWidget> UNexusPauseMenuComponent::MakeAccountPage(TSharedPtr<SWidget
                 switch (Gate->GetAccountState())
                 {
                 case ENexusAccountState::SignedIn:
-                    return FText::Format(LOCTEXT("SignedInAs", "Signed in as {0}"),
-                                         FText::FromString(Gate->GetAccountName()));
+                    return FText::FromString(Gate->GetAccountName());
                 case ENexusAccountState::SigningIn:
                     return LOCTEXT("SigningIn", "Signing in...");
                 default:
-                    return LOCTEXT("NotSignedIn", "Not signed in: playing offline");
+                    return LOCTEXT("NotSignedIn", "Playing offline");
                 }
-            })
+            }), 22.f, FSlateColor(Ink()), true, true)
     ];
-    Box->AddSlot().AutoHeight().Padding(0.f, 2.f, 0.f, 0.f)
+    Box->AddSlot().AutoHeight().Padding(0.f, 14.f, 0.f, 0.f)
     [
-        SNew(STextBlock).Visibility(WhenSignedIn).Font(FCoreStyle::GetDefaultFontStyle("Regular", 12))
-            .ColorAndOpacity(FLinearColor(0.6f, 0.7f, 0.8f)).AutoWrapText(true)
-            .Text_Lambda([Gate, Net]() {
+        SNew(SBox).Visibility(WhenSignedIn)
+        [
+            StatCard(LOCTEXT("RealmServer", "Realm server"), TAttribute<FText>::CreateLambda([Gate, Net]() {
                 if (Gate.IsValid() && Gate->IsJoining())
                 {
                     return LOCTEXT("GettingTicket", "Asking the gateway for a ticket...");
                 }
                 const ENexusNetState State = Net.IsValid() ? Net->GetState() : ENexusNetState::Offline;
-                const FText Realm = FText::FromName(Gate.IsValid() ? Gate->GetTicketRealm() : NAME_None);
                 if (State == ENexusNetState::Connected)
                 {
-                    return FText::Format(LOCTEXT("OnServer", "On the {0} server"), FText::FromString(Net->GetRealm()));
+                    return FText::FromString(Net->GetRealm());
                 }
                 if (State == ENexusNetState::Connecting)
                 {
-                    return FText::Format(LOCTEXT("Joining", "Joining the {0} server..."), Realm);
+                    return FText::Format(LOCTEXT("Joining", "Joining {0}..."), FText::FromName(Gate.IsValid() ? Gate->GetTicketRealm() : NAME_None));
                 }
                 return LOCTEXT("NoServer", "Not on a realm server");
-            })
+            }), Hex(TEXT("5eead4")))
+        ]
     ];
     Box->AddSlot().AutoHeight().Padding(0.f, 6.f, 0.f, 0.f)
     [
-        SNew(STextBlock).Font(FCoreStyle::GetDefaultFontStyle("Regular", 12))
-            .ColorAndOpacity(FLinearColor(1.f, 0.45f, 0.4f)).AutoWrapText(true)
-            .Visibility_Lambda([Gate]() {
-                return Gate.IsValid() && !Gate->GetLastError().IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed;
-            })
-            .Text_Lambda([Gate]() { return FText::FromString(Gate.IsValid() ? Gate->GetLastError() : FString()); })
+        SNew(SBox)
+        .Visibility_Lambda([Gate]() { return ShownIf(Gate.IsValid() && !Gate->GetLastError().IsEmpty()); })
+        [
+            Txt(TAttribute<FText>::CreateLambda([Gate]() { return FText::FromString(Gate.IsValid() ? Gate->GetLastError() : FString()); }), 12.f, FSlateColor(Red()), false, true)
+        ]
     ];
 
     const TSharedRef<SVerticalBox> Form = SNew(SVerticalBox).Visibility(WhenNotSignedIn);
+    Form->AddSlot().AutoHeight()
+    [
+        SNew(SHorizontalBox)
+        + SHorizontalBox::Slot().FillWidth(1.f).Padding(0.f, 0.f, 4.f, 0.f)[Choice(LOCTEXT("SignIn", "Sign In"), false)]
+        + SHorizontalBox::Slot().FillWidth(1.f).Padding(4.f, 0.f, 0.f, 0.f)[Choice(LOCTEXT("SignUp", "Create Account"), true)]
+    ];
     auto AddField = [&Form](const FText& Label, const TSharedRef<SWidget>& Widget) {
-        Form->AddSlot().AutoHeight().Padding(0.f, 10.f, 0.f, 3.f)[FieldLabel(Label)];
+        Form->AddSlot().AutoHeight().Padding(0.f, 12.f, 0.f, 5.f)[FieldLabel(Label)];
         Form->AddSlot().AutoHeight()[Widget];
     };
-    AddField(LOCTEXT("NameLabel", "Name"), NameBox);
-    AddField(LOCTEXT("PasswordLabel", "Password"), PasswordBox);
-    AddField(LOCTEXT("GatewayLabel", "Gateway"), UrlBox);
-    Form->AddSlot().AutoHeight().Padding(0.f, 14.f, 0.f, 0.f)[SignInButton];
-    Form->AddSlot().AutoHeight().Padding(0.f, 8.f, 0.f, 0.f)[SignUpButton];
-    Box->AddSlot().AutoHeight()[Form];
-
-    Box->AddSlot().AutoHeight().Padding(0.f, 14.f, 0.f, 0.f)
+    AddField(LOCTEXT("NameLabel", "NAME"), NameBox);
+    AddField(LOCTEXT("PasswordLabel", "PASSWORD"), PasswordBox);
+    AddField(LOCTEXT("GatewayLabel", "GATEWAY ADDRESS"), UrlBox);
+    Form->AddSlot().AutoHeight().Padding(0.f, 18.f, 0.f, 0.f)[SubmitButton];
+    Form->AddSlot().AutoHeight().Padding(0.f, 10.f, 0.f, 0.f)
+    [
+        Txt(LOCTEXT("OfflineNote", "You can keep playing offline without an account. Signing in is only needed for shared realms."), 11.f, FSlateColor(Faint()), false, true)
+    ];
+    Box->AddSlot().AutoHeight().Padding(0.f, 14.f, 0.f, 0.f)[Form];
+    Box->AddSlot().AutoHeight().HAlign(HAlign_Left).Padding(0.f, 16.f, 0.f, 0.f)
     [
         SNew(SBox).Visibility(WhenSignedIn)[SignOutButton]
     ];
-    Box->AddSlot().AutoHeight().Padding(0.f, 8.f, 0.f, 0.f)[BackButton];
 
-    OutFocus = StateIs(ENexusAccountState::SignedIn) ? StaticCastSharedRef<SWidget>(BackButton)
+    OutFocus = StateIs(ENexusAccountState::SignedIn) ? StaticCastSharedRef<SWidget>(SignOutButton)
                                                      : StaticCastSharedRef<SWidget>(NameBox);
     return Box;
 }
@@ -639,8 +776,10 @@ TSharedRef<SWidget> UNexusPauseMenuComponent::MakeControlsPage(TSharedPtr<SWidge
     TWeakObjectPtr<UNexusPauseMenuComponent> Self(this);
     const TSharedRef<SVerticalBox> Box = SNew(SVerticalBox);
     Box->AddSlot().AutoHeight()[Title(LOCTEXT("ControlsTitle", "Controls"))];
+    Box->AddSlot().AutoHeight().Padding(0.f, 4.f, 0.f, 0.f)[Subtitle(LOCTEXT("RebindNote", "Rebinding adds a second key; the default one keeps working too."))];
 
-    TSharedRef<SScrollBox> List = SNew(SScrollBox);
+    const TArray<FNexusControlRow> Rows = FNexusInputLabels::Rows(Controls);
+    TSharedRef<SScrollBox> List = SNew(SScrollBox).ScrollBarThickness(FVector2D(4.f, 4.f));
     if (Controls)
     {
         // Own dedup pass over the raw mappings (one unique UInputAction* per row) so each row carries a real
@@ -656,94 +795,58 @@ TSharedRef<SWidget> UNexusPauseMenuComponent::MakeControlsPage(TSharedPtr<SWidge
             }
             SeenActions.Add(ActionConst);
             UInputAction* Action = const_cast<UInputAction*>(ActionConst);
-            List->AddSlot().Padding(0.f, 5.f)
+            const TSharedRef<SNexusKeyCapture> Capture = SNew(SNexusKeyCapture).OnKeyCaptured([Self, Action](FKey NewKey) {
+                if (Self.IsValid())
+                {
+                    Self->SetKeyOverride(Action, NewKey);
+                }
+            });
+            if (!OutFocus.IsValid())
+            {
+                OutFocus = Capture->GetButton();
+            }
+            const FText ActionLabel = FNexusInputLabels::ActionName(Action);
+            const FNexusControlRow* Row = Rows.FindByPredicate([&ActionLabel](const FNexusControlRow& R) { return R.Action.EqualTo(ActionLabel); });
+            auto Override = [Self, Action]() { return Self.IsValid() ? Self->GetOverrideKeyLabel(Action) : FText::GetEmpty(); };
+            List->AddSlot()
             [
-                SNew(SHorizontalBox)
-                + SHorizontalBox::Slot().FillWidth(0.34f)
-                [
-                    SNew(STextBlock).Text(FNexusInputLabels::ActionName(Action)).Font(FCoreStyle::GetDefaultFontStyle("Bold", 12))
-                        .ColorAndOpacity(FLinearColor::White)
-                ]
-                + SHorizontalBox::Slot().FillWidth(0.4f)
-                [
-                    SNew(SVerticalBox)
-                    + SVerticalBox::Slot().AutoHeight()
-                    [
-                        SNew(STextBlock).Text(FNexusInputLabels::KeyFor(Controls, Action)).AutoWrapText(true)
-                            .Font(FCoreStyle::GetDefaultFontStyle("Regular", 11)).ColorAndOpacity(FLinearColor(0.7f, 0.8f, 0.9f))
-                    ]
-                    + SVerticalBox::Slot().AutoHeight()
-                    [
-                        SNew(STextBlock).AutoWrapText(true).Font(FCoreStyle::GetDefaultFontStyle("Regular", 10))
-                            .ColorAndOpacity(FLinearColor(0.13f, 0.83f, 0.93f, 0.9f))
-                            .Visibility_Lambda([Self, Action]() {
-                                return Self.IsValid() && !Self->GetOverrideKeyLabel(Action).IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed;
-                            })
-                            .Text_Lambda([Self, Action]() {
-                                return Self.IsValid() ? FText::Format(LOCTEXT("AlsoKey", "+ {0}"), Self->GetOverrideKeyLabel(Action)) : FText::GetEmpty();
-                            })
-                    ]
-                ]
-                + SHorizontalBox::Slot().FillWidth(0.26f).HAlign(HAlign_Right).VAlign(VAlign_Center)
+                SNew(SVerticalBox)
+                + SVerticalBox::Slot().AutoHeight().Padding(0.f, 8.f, 10.f, 8.f)
                 [
                     SNew(SHorizontalBox)
-                    + SHorizontalBox::Slot().AutoWidth()
+                    + SHorizontalBox::Slot().FillWidth(0.32f).VAlign(VAlign_Center)
                     [
-                        SNew(SNexusKeyCapture).OnKeyCaptured([Self, Action](FKey NewKey) {
-                            if (Self.IsValid())
-                            {
-                                Self->SetKeyOverride(Action, NewKey);
-                            }
-                        })
+                        Txt(ActionLabel, 13.f, FSlateColor(Hex(TEXT("dce3eb"))), true)
                     ]
-                    + SHorizontalBox::Slot().AutoWidth().Padding(4.f, 0.f, 0.f, 0.f)
+                    + SHorizontalBox::Slot().FillWidth(0.68f).VAlign(VAlign_Center).Padding(8.f, 0.f)
                     [
-                        SNew(SButton)
-                        .ButtonColorAndOpacity(ButtonColor)
-                        .ContentPadding(FMargin(6.f, 3.f))
-                        .Visibility_Lambda([Self, Action]() {
-                            return Self.IsValid() && !Self->GetOverrideKeyLabel(Action).IsEmpty() ? EVisibility::Visible : EVisibility::Collapsed;
-                        })
-                        .OnClicked_Lambda([Self, Action]() {
-                            if (Self.IsValid())
-                            {
-                                Self->ResetKeyOverride(Action);
-                            }
-                            return FReply::Handled();
-                        })
+                        SNew(SVerticalBox)
+                        + SVerticalBox::Slot().AutoHeight()[Txt(Row ? Row->Keys : FText::GetEmpty(), 11.5f, FSlateColor(Muted()), false, true)]
+                        + SVerticalBox::Slot().AutoHeight()
                         [
-                            SNew(STextBlock).Text(LOCTEXT("ResetKey", "x")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 11)).ColorAndOpacity(FLinearColor::White)
+                            SNew(SBox).Visibility_Lambda([Override]() { return DrawnIf(!Override().IsEmpty()); })
+                            [
+                                Txt(TAttribute<FText>::CreateLambda([Override]() { return FText::Format(LOCTEXT("AlsoKey", "+ {0}"), Override()); }), 11.f, FSlateColor(Hex(TEXT("a5f3fc"))))
+                            ]
                         ]
                     ]
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                    [
+                        SNew(SBox).Visibility_Lambda([Override]() { return ShownIf(!Override().IsEmpty()); }).Padding(FMargin(0.f, 0.f, 6.f, 0.f))
+                        [
+                            MenuButton(LOCTEXT("ResetKey", "Reset"), [Self, Action]() { if (Self.IsValid()) Self->ResetKeyOverride(Action); }, ELook::Quiet, 11.f, FMargin(8.f, 4.f))
+                        ]
+                    ]
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+                    [
+                        Capture
+                    ]
                 ]
+                + SVerticalBox::Slot().AutoHeight()[Rule()]
             ];
         }
     }
-    Box->AddSlot().MaxHeight(380.f).Padding(0.f, 12.f, 0.f, 0.f)[List];
-    Box->AddSlot().AutoHeight().Padding(0.f, 10.f, 0.f, 0.f)
-    [
-        SNew(STextBlock).AutoWrapText(true).Font(FCoreStyle::GetDefaultFontStyle("Regular", 10))
-            .ColorAndOpacity(FLinearColor(0.55f, 0.6f, 0.68f))
-            .Text(LOCTEXT("RebindNote", "Rebinding adds a second key for now; the default key keeps working too."))
-    ];
-    Box->AddSlot().AutoHeight().Padding(0.f, 10.f, 0.f, 0.f)
-    [
-        SAssignNew(OutFocus, SButton)
-            .ButtonColorAndOpacity(Accent)
-            .ContentPadding(FMargin(14.f, 9.f))
-            .HAlign(HAlign_Center)
-            .OnClicked_Lambda([Self]() {
-                if (Self.IsValid())
-                {
-                    Self->ShowControls(false);
-                }
-                return FReply::Handled();
-            })
-            [
-                SNew(STextBlock).Text(LOCTEXT("Back", "Back")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 14))
-                    .ColorAndOpacity(FLinearColor::White)
-            ]
-    ];
+    Box->AddSlot().FillHeight(1.f).Padding(0.f, 18.f, 0.f, 0.f)[List];
     return Box;
 }
 
@@ -752,41 +855,25 @@ TSharedRef<SWidget> UNexusPauseMenuComponent::MakeAudioPage(TSharedPtr<SWidget>&
     TWeakObjectPtr<UNexusPauseMenuComponent> Self(this);
     const TSharedRef<SVerticalBox> Box = SNew(SVerticalBox);
     Box->AddSlot().AutoHeight()[Title(LOCTEXT("AudioTitle", "Audio"))];
+    Box->AddSlot().AutoHeight().Padding(0.f, 4.f, 0.f, 8.f)[Subtitle(LOCTEXT("AudioSub", "How loud each kind of sound is"))];
 
-    auto AddSlider = [&Box, Self](const FText& Label, TFunction<float(UNexusPauseMenuComponent*)> Get, TFunction<void(UNexusPauseMenuComponent*, float)> Set) {
-        Box->AddSlot().AutoHeight()
+    auto AddSlider = [&Box, &OutFocus, Self](const FText& Label, TFunction<float(UNexusPauseMenuComponent*)> Get, TFunction<void(UNexusPauseMenuComponent*, float)> Set) {
+        const TAttribute<float> Value = TAttribute<float>::CreateLambda([Self, Get]() { return Self.IsValid() ? Get(Self.Get()) : 1.f; });
+        Box->AddSlot().AutoHeight().Padding(0.f, 18.f, 0.f, 0.f)
         [
-            VolumeSlider(Label, TAttribute<float>::CreateLambda([Self, Get]() { return Self.IsValid() ? Get(Self.Get()) : 1.f; }),
-                        [Self, Set](float V) { if (Self.IsValid()) Set(Self.Get(), V); })
+            SliderRow(Label, Value, TAttribute<FText>::CreateLambda([Value]() { return AsPercent(Value.Get()); }),
+                      [Self, Set](float V) { if (Self.IsValid()) Set(Self.Get(), V); }, OutFocus.IsValid() ? nullptr : &OutFocus)
         ];
     };
     AddSlider(LOCTEXT("Master", "Master"), [](UNexusPauseMenuComponent* M) { return M->MasterVolume; },
              [](UNexusPauseMenuComponent* M, float V) { M->SetMasterVolume(V); });
     AddSlider(LOCTEXT("Music", "Music"), [](UNexusPauseMenuComponent* M) { return M->MusicVolume; },
              [](UNexusPauseMenuComponent* M, float V) { M->SetMusicVolume(V); });
-    AddSlider(LOCTEXT("SFX", "SFX"), [](UNexusPauseMenuComponent* M) { return M->SfxVolume; },
+    AddSlider(LOCTEXT("SFX", "Effects"), [](UNexusPauseMenuComponent* M) { return M->SfxVolume; },
              [](UNexusPauseMenuComponent* M, float V) { M->SetSfxVolume(V); });
     AddSlider(LOCTEXT("Voice", "Voice"), [](UNexusPauseMenuComponent* M) { return M->VoiceVolume; },
              [](UNexusPauseMenuComponent* M, float V) { M->SetVoiceVolume(V); });
 
-    Box->AddSlot().AutoHeight().Padding(0.f, 14.f, 0.f, 0.f)
-    [
-        SAssignNew(OutFocus, SButton)
-            .ButtonColorAndOpacity(Accent)
-            .ContentPadding(FMargin(14.f, 9.f))
-            .HAlign(HAlign_Center)
-            .OnClicked_Lambda([Self]() {
-                if (Self.IsValid())
-                {
-                    Self->ShowAudio(false);
-                }
-                return FReply::Handled();
-            })
-            [
-                SNew(STextBlock).Text(LOCTEXT("Back", "Back")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 14))
-                    .ColorAndOpacity(FLinearColor::White)
-            ]
-    ];
     return Box;
 }
 
@@ -796,50 +883,25 @@ TSharedRef<SWidget> UNexusPauseMenuComponent::MakeDisplayPage(TSharedPtr<SWidget
     const TSharedRef<SVerticalBox> Box = SNew(SVerticalBox);
     Box->AddSlot().AutoHeight()[Title(LOCTEXT("DisplayTitle", "Display"))];
 
-    Box->AddSlot().AutoHeight().Padding(0.f, 10.f, 0.f, 3.f)[FieldLabel(LOCTEXT("HudScale", "HUD Scale"))];
+    Box->AddSlot().AutoHeight().Padding(0.f, 4.f, 0.f, 26.f)[Subtitle(LOCTEXT("DisplaySub", "Size and readability of the interface"))];
     Box->AddSlot().AutoHeight()
     [
-        SNew(SSlider)
-        .MinValue(0.75f).MaxValue(1.5f)
-        .Value_Lambda([Self]() { return Self.IsValid() ? (Self->HudScale - 0.75f) / 0.75f : (1.f - 0.75f) / 0.75f; })
-        .OnValueChanged_Lambda([Self](float V) { if (Self.IsValid()) Self->HudScale = 0.75f + V * 0.75f; })
+        SliderRow(LOCTEXT("HudScale", "HUD scale"),
+                  TAttribute<float>::CreateLambda([Self]() { return ((Self.IsValid() ? Self->HudScale : 1.f) - 0.75f) / 0.75f; }),
+                  TAttribute<FText>::CreateLambda([Self]() { return AsPercent(Self.IsValid() ? Self->HudScale : 1.f); }),
+                  [Self](float V) { if (Self.IsValid()) Self->HudScale = 0.75f + V * 0.75f; }, &OutFocus)
     ];
-    Box->AddSlot().AutoHeight().Padding(0.f, 2.f, 0.f, 0.f)
+    Box->AddSlot().AutoHeight().Padding(0.f, 26.f, 0.f, 0.f)
     [
-        SNew(STextBlock).Font(FCoreStyle::GetDefaultFontStyle("Regular", 10)).ColorAndOpacity(FLinearColor(0.6f, 0.7f, 0.8f))
-            .Text_Lambda([Self]() { return Self.IsValid() ? FText::Format(LOCTEXT("HudScalePct", "{0}%"), FMath::RoundToInt(Self->HudScale * 100.f)) : FText::GetEmpty(); })
+        ToggleRow(LOCTEXT("Colorblind", "Colorblind-safe palette"), LOCTEXT("ColorblindHelp", "Blue and orange in place of cyan and red on the crosshair"),
+                  TAttribute<bool>::CreateLambda([Self]() { return Self.IsValid() && Self->bColorblindPalette; }),
+                  [Self](bool bOn) { if (Self.IsValid()) Self->bColorblindPalette = bOn; })
     ];
-
-    Box->AddSlot().AutoHeight().Padding(0.f, 14.f, 0.f, 0.f)
+    Box->AddSlot().AutoHeight().Padding(0.f, 20.f, 0.f, 0.f)
     [
-        ToggleRow(LOCTEXT("Colorblind", "Colorblind-safe palette"),
-                 TAttribute<ECheckBoxState>::CreateLambda([Self]() { return Self.IsValid() && Self->bColorblindPalette ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; }),
-                 [Self](bool bOn) { if (Self.IsValid()) Self->bColorblindPalette = bOn; })
-    ];
-    Box->AddSlot().AutoHeight().Padding(0.f, 8.f, 0.f, 0.f)
-    [
-        ToggleRow(LOCTEXT("ReduceMotion", "Reduce motion"),
-                 TAttribute<ECheckBoxState>::CreateLambda([Self]() { return Self.IsValid() && Self->bReduceMotion ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; }),
-                 [Self](bool bOn) { if (Self.IsValid()) Self->bReduceMotion = bOn; })
-    ];
-
-    Box->AddSlot().AutoHeight().Padding(0.f, 14.f, 0.f, 0.f)
-    [
-        SAssignNew(OutFocus, SButton)
-            .ButtonColorAndOpacity(Accent)
-            .ContentPadding(FMargin(14.f, 9.f))
-            .HAlign(HAlign_Center)
-            .OnClicked_Lambda([Self]() {
-                if (Self.IsValid())
-                {
-                    Self->ShowDisplaySettings(false);
-                }
-                return FReply::Handled();
-            })
-            [
-                SNew(STextBlock).Text(LOCTEXT("Back", "Back")).Font(FCoreStyle::GetDefaultFontStyle("Bold", 14))
-                    .ColorAndOpacity(FLinearColor::White)
-            ]
+        ToggleRow(LOCTEXT("ReduceMotion", "Reduce motion"), LOCTEXT("ReduceMotionHelp", "Skips the level-up and milestone banners"),
+                  TAttribute<bool>::CreateLambda([Self]() { return Self.IsValid() && Self->bReduceMotion; }),
+                  [Self](bool bOn) { if (Self.IsValid()) Self->bReduceMotion = bOn; })
     ];
     return Box;
 }
