@@ -2,6 +2,7 @@
 
 #include "Animation/AnimInstance.h"
 #include "Animation/AnimSequenceBase.h"
+#include "Components/CapsuleComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Components/PoseableMeshComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -483,7 +484,9 @@ void UNexusWeaponComponent::StrikeActor(const FHitResult& Hit, const FVector& Di
             const float Reach = Weapon->Range + Npc->GetHitRadius() + 100.f;
             const ENexusDamageType Type =
                 Weapon->Style == ENexusWeaponStyle::Melee ? ENexusDamageType::Slash : ENexusDamageType::Pierce;
-            Net->RequestNpcHit(Npc->InstanceId, Damage, Reach, Type);
+            // Where it struck, for the damage number; a swing that starts inside it has no impact point.
+            const FVector At = Hit.bStartPenetrating ? Npc->Hitbox->GetComponentLocation() : FVector(Hit.ImpactPoint);
+            Net->RequestNpcHit(Npc->InstanceId, Damage, Reach, Type, At);
         }
         return;
     }

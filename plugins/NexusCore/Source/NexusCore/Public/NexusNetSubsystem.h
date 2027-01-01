@@ -60,8 +60,8 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FNexusNetCorrected, FVector, Locatio
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FNexusNetRemotePlayerChanged, ANexusRemotePlayer*, Player);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FNexusNetTerrainRefused, int32, RequestId, const FString&, Reason);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FNexusNetZoneChanged, ANexusSandboxZone*, Zone);
-DECLARE_DYNAMIC_MULTICAST_DELEGATE_FourParams(FNexusNetNpcHit, int64, Instance, float, Damage, float, HealthLeft, bool,
-                                              bKilled);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_FiveParams(FNexusNetNpcHit, int64, Instance, float, Damage, float, HealthLeft, bool,
+                                              bKilled, FVector, Location);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FNexusNetNpcHitRefused, int64, Instance, const FString&, Reason);
 
 /** The kinds of damage the server's combat knows (nexus_combat DamageType, NEXUS_NET_DAMAGE_*). */
@@ -229,10 +229,11 @@ public:
      * further, measured on the ground, ADR-037). The server decides the
      * damage actually dealt; the answer arrives through OnNpcHit or
      * OnNpcHitRefused, and the NPC's health through the snapshots.
+     * HitLocation (world cm) is handed back with OnNpcHit, for the HUD.
      * Returns the request id, or 0 if not sent (not connected).
      */
     UFUNCTION(BlueprintCallable, Category = "Nexus|Net")
-    int32 RequestNpcHit(int64 Instance, float Damage, float RangeCm, ENexusDamageType Type);
+    int32 RequestNpcHit(int64 Instance, float Damage, float RangeCm, ENexusDamageType Type, FVector HitLocation);
 
     /** The server dealt a hit this player asked for. */
     UPROPERTY(BlueprintAssignable, Category = "Nexus|Net")
@@ -319,8 +320,13 @@ private:
     TArray<uint8> SentLook;
     TMap<int64, TWeakObjectPtr<ANexusRemotePlayer>> RemotePlayers;
     TMap<int64, TWeakObjectPtr<ANexusRemoteNpc>> RemoteNpcs;
-    /** Hit requests waiting for an answer: the NPC instance each hit. */
-    TMap<int32, int64> HitRequests;
+    struct FPendingHit
+    {
+        int64 Instance = 0;
+        FVector Location = FVector::ZeroVector;
+    };
+    /** Hit requests waiting for an answer: the NPC instance each hit, and where. */
+    TMap<int32, FPendingHit> HitRequests;
     /** Killed NPCs still playing their death, so a late snapshot doesn't bring them back. */
     TSet<int64> DeadNpcs;
     TMap<int32, FNexusClaimResult> Results;

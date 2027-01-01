@@ -1,6 +1,9 @@
 #include "NexusHUDComponent.h"
 
+#include "Engine/GameInstance.h"
 #include "Engine/GameViewportClient.h"
+#include "NexusNetSubsystem.h"
+#include "Widgets/SViewport.h"
 #include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
 #include "Fonts/FontMeasure.h"
@@ -133,6 +136,111 @@ public:
 
 private:
     TAttribute<FLinearColor> Color;
+};
+
+/** Four diagonal ticks round the crosshair when a hit lands; larger and red for a kill. Fades with Strength. */
+class SNexusHitMarker : public SLeafWidget
+{
+public:
+    SLATE_BEGIN_ARGS(SNexusHitMarker) {}
+    SLATE_ATTRIBUTE(float, Strength)
+    SLATE_ATTRIBUTE(bool, Kill)
+    SLATE_END_ARGS()
+
+    void Construct(const FArguments& Args)
+    {
+        Strength = Args._Strength;
+        Kill = Args._Kill;
+        SetVisibility(EVisibility::HitTestInvisible);
+    }
+
+    virtual FVector2D ComputeDesiredSize(float) const override { return FVector2D(72.f, 72.f); }
+
+    virtual int32 OnPaint(const FPaintArgs&, const FGeometry& Geometry, const FSlateRect&, FSlateWindowElementList& Out, int32 Layer,
+                          const FWidgetStyle&, bool) const override
+    {
+        const float A = Strength.Get();
+        if (A <= 0.f)
+        {
+            return Layer;
+        }
+        const bool bKill = Kill.Get();
+        const FVector2f Mid = FVector2f(Geometry.GetLocalSize()) * 0.5f;
+        // It pops out a little as it fades.
+        const float Inner = (bKill ? 12.f : 10.f) + (1.f - A) * 4.f;
+        const float Outer = Inner + (bKill ? 14.f : 9.f);
+        const FLinearColor Tint = bKill ? Red() : FLinearColor::White;
+        for (const FVector2f& Dir : {FVector2f(1, 1), FVector2f(-1, 1), FVector2f(1, -1), FVector2f(-1, -1)})
+        {
+            const FVector2f D = Dir.GetSafeNormal();
+            const TArray<FVector2f> Points = {Mid + D * Inner, Mid + D * Outer};
+            FSlateDrawElement::MakeLines(Out, Layer, Geometry.ToPaintGeometry(), Points, ESlateDrawEffect::None,
+                                         FLinearColor(0.f, 0.f, 0.f, 0.5f * A), true, bKill ? 5.5f : 4.5f);
+            FSlateDrawElement::MakeLines(Out, Layer + 1, Geometry.ToPaintGeometry(), Points, ESlateDrawEffect::None,
+                                         Tint.CopyWithNewOpacity(A), true, bKill ? 3.f : 2.5f);
+        }
+        return Layer + 1;
+    }
+
+private:
+    TAttribute<float> Strength;
+    TAttribute<bool> Kill;
+};
+
+/** The damage of each hit that landed, floating up from where it struck and fading. */
+class SNexusDamageNumbers : public SLeafWidget
+{
+public:
+    SLATE_BEGIN_ARGS(SNexusDamageNumbers) {}
+    SLATE_END_ARGS()
+
+    void Construct(const FArguments&, FSelf InHud, TWeakObjectPtr<APlayerController> InPC)
+    {
+        Hud = InHud;
+        PC = InPC;
+        SetVisibility(EVisibility::HitTestInvisible);
+    }
+
+    virtual FVector2D ComputeDesiredSize(float) const override { return FVector2D::ZeroVector; }
+
+    virtual int32 OnPaint(const FPaintArgs&, const FGeometry& Geometry, const FSlateRect&, FSlateWindowElementList& Out, int32 Layer,
+                          const FWidgetStyle&, bool) const override
+    {
+        const UNexusHUDComponent* H = Hud.Get();
+        const APlayerController* Controller = PC.Get();
+        const ULocalPlayer* Player = Controller ? Controller->GetLocalPlayer() : nullptr;
+        const TSharedPtr<SViewport> Viewport =
+            Player && Player->ViewportClient ? Player->ViewportClient->GetGameViewportWidget() : nullptr;
+        if (!H || !Viewport.IsValid() || H->GetDamageNumbers().IsEmpty())
+        {
+            return Layer;
+        }
+        const FGeometry& ViewGeometry = Viewport->GetCachedGeometry();
+        const float PixelScale = ViewGeometry.Scale > 0.f ? ViewGeometry.Scale : 1.f;
+        const double Now = H->HudNow();
+        for (const UNexusHUDComponent::FDamageNumber& N : H->GetDamageNumbers())
+        {
+            const float T = FMath::Clamp(float((Now - N.Start) / FMath::Max(H->DamageNumberSeconds, 0.05f)), 0.f, 1.f);
+            FVector2D Pixel;
+            if (T >= 1.f || !Controller->ProjectWorldLocationToScreen(N.World, Pixel, /*bPlayerViewportRelative=*/true))
+            {
+                continue;
+            }
+            // Viewport pixels -> the viewport widget's space -> this widget's.
+            const FVector2f Local = Geometry.AbsoluteToLocal(ViewGeometry.LocalToAbsolute(FVector2f(Pixel) / PixelScale));
+            // Drifts up; hits in quick succession step sideways so they don't stack.
+            const FVector2f At = Local + FVector2f(N.Offset, -(18.f + 56.f * T));
+            const float Alpha = 1.f - T * T;
+            const FLinearColor Color = (N.bKill ? Red() : Hex(TEXT("fde68a"))).CopyWithNewOpacity(Alpha);
+            PaintLabel(Out, Layer, Geometry, FString::Printf(TEXT("%d"), FMath::RoundToInt(N.Amount)),
+                       Px(N.bKill ? 34.f : 26.f, /*bBold=*/true), At, Color);
+        }
+        return Layer + 1;
+    }
+
+private:
+    FSelf Hud;
+    TWeakObjectPtr<APlayerController> PC;
 };
 
 /** Fire round the edges of the view. */
@@ -505,9 +613,54 @@ TArray<FNexusMinimapBlip> UNexusHUDComponent::GetMinimapBlips() const
     return Blips;
 }
 
+double UNexusHUDComponent::HudNow() const
+{
+    return FPlatformTime::Seconds();
+}
+
+void UNexusHUDComponent::ShowHit(FVector WorldLocation, float Damage, bool bKill)
+{
+    const double Now = HudNow();
+    // A kill marker still showing isn't cut short by a plain hit straight after.
+    bKillMarker = bKill || (bKillMarker && GetHitMarker01() > 0.f);
+    HitMarkerAt = Now;
+    // Step sideways from the last number if it's still fresh, so a burst of hits stays readable.
+    const bool bFresh = !DamageNumbers.IsEmpty() && Now - DamageNumbers.Last().Start < 0.35;
+    NextNumberSide = bFresh ? (NextNumberSide + 1) % 3 : 0;
+    const float Offset = (NextNumberSide == 0 ? 0.f : NextNumberSide == 1 ? 26.f : -26.f);
+    DamageNumbers.Add(FDamageNumber{WorldLocation, Damage, bKill, Now, Offset});
+    constexpr int32 MaxNumbers = 24;
+    if (DamageNumbers.Num() > MaxNumbers)
+    {
+        DamageNumbers.RemoveAt(0, DamageNumbers.Num() - MaxNumbers);
+    }
+}
+
+float UNexusHUDComponent::GetHitMarker01() const
+{
+    const float Length = FMath::Max(bKillMarker ? KillMarkerSeconds : HitMarkerSeconds, 0.01f);
+    return FMath::Clamp(1.f - float(HudNow() - HitMarkerAt) / Length, 0.f, 1.f);
+}
+
+void UNexusHUDComponent::HandleNpcHit(int64 Instance, float Damage, float HealthLeft, bool bKilled, FVector Location)
+{
+    ShowHit(Location, Damage, bKilled);
+}
+
 void UNexusHUDComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
     Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+    const double Now = HudNow();
+    DamageNumbers.RemoveAll([this, Now](const FDamageNumber& N) { return Now - N.Start > DamageNumberSeconds; });
+    if (!bListeningForHits && IsLocalPlayerPawn())
+    {
+        UGameInstance* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
+        if (UNexusNetSubsystem* Net = GI ? GI->GetSubsystem<UNexusNetSubsystem>() : nullptr)
+        {
+            Net->OnNpcHit.AddUniqueDynamic(this, &UNexusHUDComponent::HandleNpcHit);
+            bListeningForHits = true;
+        }
+    }
     if (Widget.IsValid() || !IsLocalPlayerPawn())
     {
         return;
@@ -656,6 +809,13 @@ void UNexusHUDComponent::TickComponent(float DeltaTime, ELevelTick TickType, FAc
         [
             SNew(SNexusCrosshair).Color_Lambda([Self]() { return Self.IsValid() ? Self->GetCrosshairColor() : FLinearColor::Transparent; })
         ]
+        + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center)
+        [
+            SNew(SNexusHitMarker)
+            .Strength_Lambda([Self]() { return Self.IsValid() ? Self->GetHitMarker01() : 0.f; })
+            .Kill_Lambda([Self]() { return Self.IsValid() && Self->IsKillMarker(); })
+        ]
+        + SOverlay::Slot()[SNew(SNexusDamageNumbers, Self, TWeakObjectPtr<APlayerController>(const_cast<APlayerController*>(PC)))]
         + SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center).Padding(0.f, 90.f, 0.f, 0.f)[Interact]
         + SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Top).Padding(32.f, 66.f, 0.f, 0.f)[Objective]
         // The wallet: a single global Shards balance, not per-realm (economy-system.md §1).
@@ -711,6 +871,12 @@ void UNexusHUDComponent::EndPlay(const EEndPlayReason::Type Reason)
     }
     Widget.Reset();
     WidgetPlayer.Reset();
+    UGameInstance* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
+    if (UNexusNetSubsystem* Net = GI ? GI->GetSubsystem<UNexusNetSubsystem>() : nullptr)
+    {
+        Net->OnNpcHit.RemoveDynamic(this, &UNexusHUDComponent::HandleNpcHit);
+    }
+    bListeningForHits = false;
     Super::EndPlay(Reason);
 }
 

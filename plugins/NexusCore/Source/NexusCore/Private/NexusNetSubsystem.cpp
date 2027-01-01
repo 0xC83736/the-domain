@@ -189,7 +189,8 @@ int32 UNexusNetSubsystem::RequestClaimCell(const FString& Zone, FIntVector Cell)
     return Id;
 }
 
-int32 UNexusNetSubsystem::RequestNpcHit(int64 Instance, float Damage, float RangeCm, ENexusDamageType Type)
+int32 UNexusNetSubsystem::RequestNpcHit(int64 Instance, float Damage, float RangeCm, ENexusDamageType Type,
+                                        FVector HitLocation)
 {
     if (GetState() != ENexusNetState::Connected)
     {
@@ -203,7 +204,7 @@ int32 UNexusNetSubsystem::RequestNpcHit(int64 Instance, float Damage, float Rang
     const int32 Id = Len ? static_cast<int32>(nexus_net_send_request(Client, Bytes, Len)) : 0;
     if (Id)
     {
-        HitRequests.Add(Id, Instance);
+        HitRequests.Add(Id, FPendingHit{Instance, HitLocation});
     }
     return Id;
 }
@@ -659,10 +660,10 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
                 OnDisconnected.Broadcast(DisconnectReason);
                 return;
             case NEXUS_NET_EVENT_REFUSED:
-                if (int64 Instance; HitRequests.RemoveAndCopyValue(static_cast<int32>(E.request_id), Instance))
+                if (FPendingHit Pending; HitRequests.RemoveAndCopyValue(static_cast<int32>(E.request_id), Pending))
                 {
-                    UE_LOG(LogNexusNet, Log, TEXT("hit on NPC %lld refused: %s"), Instance, *EventText(E));
-                    OnNpcHitRefused.Broadcast(Instance, EventText(E));
+                    UE_LOG(LogNexusNet, Log, TEXT("hit on NPC %lld refused: %s"), Pending.Instance, *EventText(E));
+                    OnNpcHitRefused.Broadcast(Pending.Instance, EventText(E));
                     break;
                 }
                 if (TerrainRequests.Remove(static_cast<int32>(E.request_id)))
@@ -730,12 +731,12 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
                                 E.code != 0);
                 break;
             case NEXUS_NET_EVENT_HIT_RESOLVED:
-                if (int64 Instance; HitRequests.RemoveAndCopyValue(static_cast<int32>(E.request_id), Instance))
+                if (FPendingHit Pending; HitRequests.RemoveAndCopyValue(static_cast<int32>(E.request_id), Pending))
                 {
                     const bool bKilled = E.code == 1;
-                    UE_LOG(LogNexusNet, Log, TEXT("hit NPC %lld for %.1f (%.1f left)%s"), Instance, E.value, E.vel[0],
-                           bKilled ? TEXT(": killed") : TEXT(""));
-                    OnNpcHit.Broadcast(Instance, E.value, E.vel[0], bKilled);
+                    UE_LOG(LogNexusNet, Log, TEXT("hit NPC %lld for %.1f (%.1f left)%s"), Pending.Instance, E.value,
+                           E.vel[0], bKilled ? TEXT(": killed") : TEXT(""));
+                    OnNpcHit.Broadcast(Pending.Instance, E.value, E.vel[0], bKilled, Pending.Location);
                 }
                 break;
             case NEXUS_NET_EVENT_NPC_KILLED:

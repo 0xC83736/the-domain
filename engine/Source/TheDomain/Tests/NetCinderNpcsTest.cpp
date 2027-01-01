@@ -25,6 +25,7 @@
 #include "HAL/PlatformProcess.h"
 #include "Misc/Paths.h"
 #include "Components/CapsuleComponent.h"
+#include "NexusHUDComponent.h"
 #include "NexusInventoryComponent.h"
 #include "NexusItemDefinition.h"
 #include "NexusNetFFI.h"
@@ -64,6 +65,10 @@ namespace NetCinderNpcsTest
     {
         FProcHandle Server;
         bool bSawDamage = false;
+        int32 MostNumbers = 0;
+        bool bSawHitMarker = false;
+        bool bSawKillMarker = false;
+        bool bShotTaken = false;
         NexusNetClient* Bob = nullptr;
         double Deadline = 0.0;
         int64 Target = 0;
@@ -354,6 +359,18 @@ bool FNetCinderNpcsTest::RunTest(const FString& Parameters)
             }
             S->bSawDamage |= Npc->GetHealthFraction() < 1.f;
         }
+        if (const UNexusHUDComponent* Hud = Find<UNexusHUDComponent>())
+        {
+            S->MostNumbers = FMath::Max(S->MostNumbers, Hud->GetDamageNumbers().Num());
+            S->bSawHitMarker |= Hud->GetHitMarker01() > 0.f;
+            S->bSawKillMarker |= Hud->IsKillMarker() && Hud->GetHitMarker01() > 0.f;
+            // With rendering on: the HUD just after a hit lands (Saved/Screenshots/CinderHit.png).
+            if (FApp::CanEverRender() && !S->bShotTaken && Hud->GetDamageNumbers().Num() >= 2)
+            {
+                FScreenshotRequest::RequestScreenshot(FPaths::ScreenShotDir() / TEXT("CinderHit.png"), true, false);
+                S->bShotTaken = true;
+            }
+        }
         if (Npc && !Npc->IsDying() && !S->TimedOut())
         {
             return false;
@@ -361,6 +378,23 @@ bool FNetCinderNpcsTest::RunTest(const FString& Parameters)
         T->TestTrue(TEXT("the player's shots hurt it (server-resolved)"), S->bSawDamage || !Npc);
         T->TestTrue(TEXT("and kill it"), !Npc || Npc->IsDying());
         T->TestNull(TEXT("it is no longer tracked"), Net()->FindRemoteNpc(S->Target));
+        T->TestTrue(TEXT("each confirmed hit flashed the hit marker"), S->bSawHitMarker);
+        T->TestTrue(TEXT("the kill showed the kill marker"), S->bSawKillMarker);
+        T->TestTrue(FString::Printf(TEXT("damage numbers floated up (%d at once)"), S->MostNumbers), S->MostNumbers >= 1);
+        S->Arm(3.0);
+        return true;
+    });
+
+    // The numbers fade and go.
+    Steps.Add([T, S](int32)
+    {
+        const UNexusHUDComponent* Hud = Find<UNexusHUDComponent>();
+        if (Hud && Hud->GetDamageNumbers().Num() > 0 && !S->TimedOut())
+        {
+            return false;
+        }
+        T->TestTrue(TEXT("the damage numbers fade away"), Hud && Hud->GetDamageNumbers().IsEmpty());
+        T->TestEqual(TEXT("and the hit marker"), Hud ? Hud->GetHitMarker01() : 1.f, 0.f);
         S->Stop();
         return true;
     });

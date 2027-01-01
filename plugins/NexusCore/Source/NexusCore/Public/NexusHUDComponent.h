@@ -203,6 +203,50 @@ public:
     UFUNCTION(BlueprintPure, Category = "HUD")
     bool IsToolEquipped() const;
 
+    /** A hit that landed, as it is shown: a number floating up from where it struck. */
+    struct FDamageNumber
+    {
+        FVector World = FVector::ZeroVector;
+        float Amount = 0.f;
+        bool bKill = false;
+        double Start = 0.0;
+        /** Sideways shift on screen, so hits in quick succession don't stack. */
+        float Offset = 0.f;
+    };
+
+    /**
+     * Shows a hit that landed: the hit marker round the crosshair (larger and
+     * red for a kill) and Damage floating up from WorldLocation. Called for
+     * each hit the realm server confirms on an NPC (UNexusNetSubsystem::OnNpcHit).
+     */
+    UFUNCTION(BlueprintCallable, Category = "HUD")
+    void ShowHit(FVector WorldLocation, float Damage, bool bKill);
+
+    /** How long a hit marker shows, and a kill marker, in seconds. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
+    float HitMarkerSeconds = 0.25f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
+    float KillMarkerSeconds = 0.5f;
+
+    /** How long a damage number floats, in seconds. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HUD")
+    float DamageNumberSeconds = 0.9f;
+
+    /** 1 just after a hit, fading to 0 (none showing). */
+    UFUNCTION(BlueprintPure, Category = "HUD")
+    float GetHitMarker01() const;
+
+    /** Whether the showing hit marker is for a kill. */
+    UFUNCTION(BlueprintPure, Category = "HUD")
+    bool IsKillMarker() const { return bKillMarker; }
+
+    /** The damage numbers still floating. */
+    const TArray<FDamageNumber>& GetDamageNumbers() const { return DamageNumbers; }
+
+    /** Seconds on the clock hit markers and numbers use (real time, so they fade while paused too). */
+    double HudNow() const;
+
     virtual void TickComponent(float DeltaTime, ELevelTick TickType,
                                FActorComponentTickFunction* ThisTickFunction) override;
 
@@ -211,6 +255,16 @@ protected:
 
 private:
     bool IsLocalPlayerPawn() const;
+
+    /** The realm server confirmed a hit this player asked for. */
+    UFUNCTION()
+    void HandleNpcHit(int64 Instance, float Damage, float HealthLeft, bool bKilled, FVector Location);
+
+    TArray<FDamageNumber> DamageNumbers;
+    double HitMarkerAt = -100.0;
+    bool bKillMarker = false;
+    bool bListeningForHits = false;
+    int32 NextNumberSide = 0;
 
     TSharedPtr<SWidget> Widget;
     TWeakObjectPtr<ULocalPlayer> WidgetPlayer;
