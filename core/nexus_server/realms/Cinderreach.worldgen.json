@@ -31,7 +31,15 @@
         "loot_table_id": "ember_rally_common",
         "xp_award": 22,
         "quest_kill_tags": ["cinder_wretch", "ember_rally"],
-        "visual_asset": "quaternius_easy_enemy_pack"
+        "visual_asset": "quaternius_easy_enemy_pack",
+        "ai": {
+          "move_speed_cm_s": 380.0,
+          "attack_range_cm": 180.0,
+          "attack_damage": 8.0,
+          "attack_interval_s": 1.2,
+          "leash_cm": 3000.0,
+          "pack_alert_radius_cm": 2500.0
+        }
       },
       {
         "enemy_id": 202,
@@ -62,7 +70,14 @@
         "loot_table_id": "ember_rally_elite",
         "xp_award": 65,
         "quest_kill_tags": ["slag_warden", "ember_rally"],
-        "visual_asset": "sketchfab_rock_elemental_adam"
+        "visual_asset": "sketchfab_rock_elemental_adam",
+        "ai": {
+          "move_speed_cm_s": 260.0,
+          "attack_range_cm": 220.0,
+          "attack_damage": 22.0,
+          "attack_interval_s": 2.0,
+          "leash_cm": 3000.0
+        }
       }
     ],
     "bounds": { "min_xy": [-3000.0, -3000.0], "max_xy": [3000.0, 3000.0], "height": 500.0 },

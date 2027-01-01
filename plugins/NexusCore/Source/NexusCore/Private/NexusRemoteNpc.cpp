@@ -25,6 +25,12 @@ namespace
     constexpr double WatchRange = 2000.0;
     /** How long a dead NPC's body stays after its death animation, s. */
     constexpr float CorpseSeconds = 1.5f;
+    /** How quickly it closes on the server's position (1/s): the server steps it five times a second. */
+    constexpr float Glide = 9.f;
+    /** Further than this from the server's position it jumps there, cm. */
+    constexpr double SnapDistance = 800.0;
+    /** Still walking this long after the server last moved it, s. */
+    constexpr float WalkLinger = 0.35f;
 
     UMaterialInstanceDynamic* Tinted(UStaticMeshComponent* Mesh, const FLinearColor& Color)
     {
@@ -120,6 +126,8 @@ void ANexusRemoteNpc::ApplyLook(const FNexusNpcLook* Look)
 
     USkeletalMesh* Mesh = Look ? Look->Mesh.LoadSynchronous() : nullptr;
     Idle = Look ? Look->IdleAnim.LoadSynchronous() : nullptr;
+    Walk = Look ? Look->WalkAnim.LoadSynchronous() : nullptr;
+    Attack = Look ? Look->AttackAnim.LoadSynchronous() : nullptr;
     Hit = Look ? Look->HitAnim.LoadSynchronous() : nullptr;
     Death = Look ? Look->DeathAnim.LoadSynchronous() : nullptr;
     UE_CLOG(Look && !Look->Mesh.IsNull() && !Mesh, LogTemp, Warning, TEXT("enemy %d: can't load its mesh %s"), EnemyId,
@@ -139,7 +147,8 @@ void ANexusRemoteNpc::ApplyLook(const FNexusNpcLook* Look)
 
     Tinted(HealthBack, FLinearColor(0.005f, 0.005f, 0.005f));
     FillMaterial = Tinted(HealthFill, FLinearColor(0.08f, 0.35f, 0.03f));
-    PlayIdle();
+    Looping = nullptr;
+    PlayLoop();
     UpdateHealthBar();
 }
 
@@ -153,12 +162,46 @@ bool ANexusRemoteNpc::HasMesh() const
     return Body && Body->GetSkeletalMeshAsset() != nullptr;
 }
 
-void ANexusRemoteNpc::PlayIdle()
+void ANexusRemoteNpc::PlayLoop()
 {
-    if (Idle && HasMesh())
+    if (!HasMesh() || HitLeft > 0.f || bDying)
     {
-        Body->PlayAnimation(Idle, /*bLooping=*/true);
+        return;
     }
+    UAnimSequence* Want = bWalking && Walk ? Walk.Get() : Idle.Get();
+    if (Want && Want != Looping)
+    {
+        Looping = Want;
+        Body->PlayAnimation(Want, /*bLooping=*/true);
+    }
+}
+
+void ANexusRemoteNpc::PlayOnce(UAnimSequence* Anim)
+{
+    if (Anim && HasMesh() && !bDying)
+    {
+        Body->PlayAnimation(Anim, /*bLooping=*/false);
+        HitLeft = Anim->GetPlayLength();
+        Looping = nullptr;
+    }
+}
+
+void ANexusRemoteNpc::PlayAttack(const AActor* Target)
+{
+    if (bDying)
+    {
+        return;
+    }
+    ++Attacks;
+    if (Target)
+    {
+        const FVector To = Target->GetActorLocation() - GetActorLocation();
+        if (To.Size2D() > 1.0)
+        {
+            StrikeYaw = To.Rotation().Yaw;
+        }
+    }
+    PlayOnce(Attack ? Attack.Get() : Hit.Get());
 }
 
 FVector ANexusRemoteNpc::GroundBelow(const FVector& Location) const
@@ -187,14 +230,23 @@ void ANexusRemoteNpc::ApplyState(const FVector& ServerLocation, float HealthFrac
     }
     if (!LastServerLocation.IsSet() || !LastServerLocation->Equals(ServerLocation, 1.0))
     {
+        const bool bFirst = !LastServerLocation.IsSet();
         LastServerLocation = ServerLocation;
-        SetActorLocation(GroundBelow(ServerLocation), false, nullptr, ETeleportType::TeleportPhysics);
+        Goal = GroundBelow(ServerLocation);
+        // Far off (first sight, a respawn): there at once. Near: it glides (Tick).
+        if (bFirst || FVector::Dist(Goal, GetActorLocation()) > SnapDistance)
+        {
+            SetActorLocation(Goal, false, nullptr, ETeleportType::TeleportPhysics);
+        }
+        else
+        {
+            SinceMoved = 0.f;
+        }
     }
     const float NewHealth = FMath::Clamp(HealthFraction, 0.f, 1.f);
-    if (NewHealth < Health - KINDA_SMALL_NUMBER && Hit && HasMesh())
+    if (NewHealth < Health - KINDA_SMALL_NUMBER && Hit && HitLeft <= 0.f)
     {
-        Body->PlayAnimation(Hit, /*bLooping=*/false);
-        HitLeft = Hit->GetPlayLength();
+        PlayOnce(Hit);
     }
     if (!FMath::IsNearlyEqual(NewHealth, Health))
     {
@@ -246,10 +298,33 @@ void ANexusRemoteNpc::Tick(float DeltaSeconds)
     if (HitLeft > 0.f)
     {
         HitLeft -= DeltaSeconds;
-        if (HitLeft <= 0.f && !bDying)
+        if (HitLeft <= 0.f)
         {
-            PlayIdle();
+            StrikeYaw.Reset();
         }
+    }
+    // Glide towards the server's position, facing the way it goes.
+    SinceMoved += DeltaSeconds;
+    const FVector Here = GetActorLocation();
+    if (!bDying && LastServerLocation.IsSet() && !Here.Equals(Goal, 0.5))
+    {
+        const FVector Next = FMath::Lerp(Here, Goal, 1.f - FMath::Exp(-Glide * DeltaSeconds));
+        SetActorLocation(Next);
+        const FVector Way = Goal - Here;
+        if (Way.Size2D() > 5.0 && !StrikeYaw.IsSet())
+        {
+            SetActorRotation(FMath::RInterpTo(GetActorRotation(), FRotator(0.0, Way.Rotation().Yaw, 0.0), DeltaSeconds, 8.f));
+        }
+    }
+    const bool bNowWalking = !bDying && SinceMoved < WalkLinger;
+    if (bNowWalking != bWalking)
+    {
+        bWalking = bNowWalking;
+    }
+    PlayLoop();
+    if (StrikeYaw.IsSet())
+    {
+        SetActorRotation(FMath::RInterpTo(GetActorRotation(), FRotator(0.0, *StrikeYaw, 0.0), DeltaSeconds, 12.f));
     }
     const APlayerController* PC = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr;
     if (!PC)
@@ -262,9 +337,9 @@ void ANexusRemoteNpc::Tick(float DeltaSeconds)
         const FVector ToCamera = PC->PlayerCameraManager->GetCameraLocation() - Overhead->GetComponentLocation();
         Overhead->SetWorldRotation(FRotator(0.0, ToCamera.Rotation().Yaw, 0.0));
     }
-    // It watches a player who comes near (the server has no NPC movement yet).
+    // Standing, it watches a player who comes near.
     const APawn* Pawn = PC->GetPawn();
-    if (Pawn && !bDying)
+    if (Pawn && !bDying && !bWalking && !StrikeYaw.IsSet())
     {
         const FVector To = Pawn->GetActorLocation() - GetActorLocation();
         if (To.Size2D() < WatchRange && To.Size2D() > 1.0)

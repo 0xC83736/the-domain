@@ -110,6 +110,7 @@ impl TestServer {
                     xp_award: 25,
                     quest_kill_tags: Vec::new(),
                     visual_asset: None,
+                    ai: None,
                 }])
                 .expect("one enemy, no duplicates"),
             );
@@ -312,7 +313,8 @@ fn claims_round_trip_between_two_nearby_players() {
         welcomed(&mut alice),
         ClientEvent::Connected {
             player: 1001,
-            realm: "Regolith".into()
+            realm: "Regolith".into(),
+            layout_seed: 0,
         }
     );
     welcomed(&mut bob);

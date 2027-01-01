@@ -41,6 +41,12 @@ pub trait Realm {
     /// The realm's id, sent to each player on connecting ("Regolith").
     fn realm_id(&self) -> &str;
 
+    /// The seed this realm's generated land is built from, sent to each
+    /// player on connecting (ADR-039); 0 for a realm without one.
+    fn layout_seed(&self) -> u32 {
+        0
+    }
+
     /// Validates and applies one request from `player`. Returns the answer
     /// and the notices to push, each with its audience.
     fn handle(&mut self, player: PlayerId, request: &Request) -> (Response, Vec<Outgoing>);
@@ -140,6 +146,7 @@ impl NetServer {
                     let welcome = ServerMessage::Welcome {
                         player: client_id,
                         realm: realm.realm_id().to_owned(),
+                        layout_seed: realm.layout_seed(),
                     };
                     self.server
                         .send_message(client_id, CHANNEL_RELIABLE, encode(&welcome));

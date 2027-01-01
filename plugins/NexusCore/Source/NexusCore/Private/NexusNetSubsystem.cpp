@@ -11,6 +11,7 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "NexusAvatarComponent.h"
+#include "NexusHealthComponent.h"
 #include "NexusNetFFI.h"
 #include "NexusRemotePlayer.h"
 #include "NexusRemoteNpc.h"
@@ -98,6 +99,13 @@ void UNexusNetSubsystem::Deinitialize()
 
 void UNexusNetSubsystem::DropClient()
 {
+    // Health is this client's again, as it is now; the land stays as built.
+    if (UNexusHealthComponent* Health = LocalHealth())
+    {
+        Health->EndServerHealth();
+    }
+    LayoutSeed = 0;
+    PendingHarm = 0.f;
     RemoveRemotePlayers();
     RemoveRemoteNpcs();
     ReleaseZones();
@@ -207,6 +215,65 @@ int32 UNexusNetSubsystem::RequestNpcHit(int64 Instance, float Damage, float Rang
         HitRequests.Add(Id, FPendingHit{Instance, HitLocation});
     }
     return Id;
+}
+
+UNexusHealthComponent* UNexusNetSubsystem::LocalHealth() const
+{
+    const APawn* Pawn = LocalPawn();
+    return Pawn ? Pawn->FindComponentByClass<UNexusHealthComponent>() : nullptr;
+}
+
+void UNexusNetSubsystem::ReportSelfHarm(float Amount)
+{
+    if (Amount > 0.f && FMath::IsFinite(Amount) && GetState() == ENexusNetState::Connected)
+    {
+        PendingHarm += Amount;
+    }
+}
+
+void UNexusNetSubsystem::SendSelfHarm(float DeltaTime)
+{
+    SinceHarmSent += DeltaTime;
+    // Burns come every frame: a few requests a second are plenty.
+    if (PendingHarm <= 0.f || SinceHarmSent < 0.25f)
+    {
+        return;
+    }
+    uint8 Bytes[32];
+    if (const size_t Len = nexus_net_encode_harm_self(PendingHarm, Bytes, sizeof(Bytes)))
+    {
+        nexus_net_send_request(Client, Bytes, Len);
+    }
+    PendingHarm = 0.f;
+    SinceHarmSent = 0.f;
+}
+
+void UNexusNetSubsystem::NpcAttacked(int64 Instance, int64 TargetPlayer, float Damage)
+{
+    // The target's id comes truncated to 32 bits (NexusNetFFI.h).
+    const AActor* Target = nullptr;
+    if (static_cast<int32>(TargetPlayer) == static_cast<int32>(PlayerId))
+    {
+        TargetPlayer = PlayerId;
+        Target = LocalPawn();
+    }
+    else
+    {
+        for (const TPair<int64, TWeakObjectPtr<ANexusRemotePlayer>>& Each : RemotePlayers)
+        {
+            if (static_cast<int32>(Each.Key) == static_cast<int32>(TargetPlayer))
+            {
+                TargetPlayer = Each.Key;
+                Target = Each.Value.Get();
+                break;
+            }
+        }
+    }
+    if (ANexusRemoteNpc* Npc = FindRemoteNpc(Instance))
+    {
+        Npc->PlayAttack(Target);
+    }
+    OnNpcAttacked.Broadcast(Instance, TargetPlayer, Damage);
 }
 
 FNexusClaimResult UNexusNetSubsystem::GetClaimResult(int32 RequestId) const
@@ -649,7 +716,8 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
             case NEXUS_NET_EVENT_CONNECTED:
                 PlayerId = static_cast<int64>(E.player);
                 Realm = EventText(E);
-                UE_LOG(LogNexusNet, Log, TEXT("connected to %s as player %lld"), *Realm, PlayerId);
+                LayoutSeed = static_cast<int32>(E.code);
+                UE_LOG(LogNexusNet, Log, TEXT("connected to %s as player %lld (land seed %d)"), *Realm, PlayerId, LayoutSeed);
                 SendMove(0.f, /*bForce=*/true); // so the server can tell us what's near at once
                 OnConnected.Broadcast(PlayerId, Realm);
                 break;
@@ -742,6 +810,25 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
             case NEXUS_NET_EVENT_NPC_KILLED:
                 NpcKilled(static_cast<int64>(E.player)); // player: the NPC instance id
                 break;
+            case NEXUS_NET_EVENT_NPC_ATTACKED:
+                NpcAttacked(static_cast<int64>(E.player), static_cast<int64>(E.cell[1]), E.value);
+                break;
+            case NEXUS_NET_EVENT_PLAYER_HEALTH:
+                if (UNexusHealthComponent* Health = LocalHealth())
+                {
+                    Health->ApplyServerHealth(E.value, E.vel[0]);
+                }
+                break;
+            case NEXUS_NET_EVENT_PLAYER_FELL:
+                ++FallCount;
+                PendingHarm = 0.f;
+                UE_LOG(LogNexusNet, Log, TEXT("the server says player %lld fell"), PlayerId);
+                if (UNexusHealthComponent* Health = LocalHealth())
+                {
+                    Health->ServerFell();
+                }
+                SendMove(0.f, /*bForce=*/true); // where they woke: the server takes it as it is
+                break;
             case NEXUS_NET_EVENT_CELL_CLAIMED:
             {
                 const FString Zone = EventText(E);
@@ -774,6 +861,7 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
         RecordInput(DeltaTime);
         SendMove(DeltaTime, /*bForce=*/false);
         SendLookIfChanged();
+        SendSelfHarm(DeltaTime);
         SyncRemotePlayers();
         SyncRemoteNpcs();
     }

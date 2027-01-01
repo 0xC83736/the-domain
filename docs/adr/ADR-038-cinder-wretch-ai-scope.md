@@ -1,9 +1,10 @@
-# ADR-038 (proposed): Scope for Cinder Wretch AI
+# ADR-038: Scope for Cinder Wretch AI
 
 ## Status
-**Proposed, scope only.** Nothing here is built. It lays out what a wretch
-that notices, chases and bites a player needs, in what order, and which
-choices are open.
+**Accepted, built in ADR-039.** The open questions were settled as follows:
+player health moved to the server; terrain option B (a Rust port of the
+layout) was taken now rather than later; the suggested numbers are used as
+they stand; and wretches hunt as a pack. ADR-039 records what was built.
 
 ## Where things stand (after ADR-036/037)
 | Piece | State |

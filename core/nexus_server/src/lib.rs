@@ -162,6 +162,7 @@ pub mod fast_travel;
 pub mod harvest;
 pub mod loot;
 pub mod movement;
+pub mod npc_ai;
 pub mod terrain;
 
 pub use chest::{ChestDef, ChestTable, ChestTableError};
@@ -951,6 +952,21 @@ pub struct RealmState {
     corrections: u64,
     /// Print each correction and dropped input (`--verbose`).
     verbose: bool,
+    /// Land generated from a seed, the same the client builds (ADR-039).
+    land: Option<npc_ai::Land>,
+    /// What each NPC with an AI is doing (ADR-039). Ephemeral.
+    npc_brains: HashMap<NpcInstanceId, npc_ai::Brain>,
+    /// Each placed player's health (ADR-039). Ephemeral.
+    vitals: HashMap<PlayerId, npc_ai::Vitals>,
+    /// Notices raised outside a request or move (enemies striking, health
+    /// changing), sent with the next snapshots.
+    pending: Vec<Outgoing>,
+    /// Seconds of enemy thinking owed.
+    ai_accum: f32,
+    /// Until when (realm clock) each player who just fell has every move
+    /// taken as where they are (ADR-039): moves sent before their client
+    /// heard they fell are still arriving.
+    fell_until: HashMap<PlayerId, f64>,
 }
 
 /// A development stand-in for a player: walks a circle at walking pace, so
@@ -1144,6 +1160,12 @@ impl RealmState {
             data_dir: None,
             corrections: 0,
             verbose: false,
+            land: None,
+            npc_brains: HashMap::new(),
+            vitals: HashMap::new(),
+            pending: Vec::new(),
+            ai_accum: 0.0,
+            fell_until: HashMap::new(),
         }
     }
 
@@ -1271,6 +1293,13 @@ impl RealmState {
         chunk: ChunkCoord,
         pos: [f32; 3],
     ) -> Result<NpcInstanceId, CombatError> {
+        // On generated land, on the ground (ADR-039).
+        let (chunk, pos) = if self.land.is_some() {
+            let pos = self.settle(pos);
+            (ChunkCoord::from_world(pos), pos)
+        } else {
+            (chunk, pos)
+        };
         self.combat.spawn_npc(enemy_id, chunk, pos)
     }
 
@@ -2158,6 +2187,10 @@ impl RealmState {
             if !aggroed_on_this_player && !npc.chunk.within(chunk, radius) {
                 continue;
             }
+            // Enemies with an AI look for players themselves (ADR-039).
+            if enemies.get(npc.enemy_id).is_some_and(|d| d.ai.is_some()) {
+                continue;
+            }
             let Some(detection) = detection_profile_for_enemy(enemies, npc.enemy_id) else {
                 continue;
             };
@@ -2403,6 +2436,10 @@ impl RealmState {
 impl Realm for RealmState {
     fn realm_id(&self) -> &str {
         &self.def.realm
+    }
+
+    fn layout_seed(&self) -> u32 {
+        self.land().map_or(0, |l| l.seed as u32)
     }
 
     fn handle(&mut self, player: PlayerId, request: &Request) -> (Response, Vec<Outgoing>) {
@@ -2664,12 +2701,18 @@ impl Realm for RealmState {
                         if let Some(k) = &receipt.kill {
                             self.npc_targets.remove(target);
                             let seed = target.wrapping_add(self.clock.to_bits());
+                            // Back where it lived, not where it fell (ADR-039).
+                            let home = self.respawn_spot(*target, target_pos);
                             self.npc_respawns.push(PendingRespawn {
                                 enemy_id: k.enemy_id,
-                                chunk: ChunkCoord::from_world(target_pos),
-                                pos: target_pos,
+                                chunk: ChunkCoord::from_world(home),
+                                pos: home,
                                 respawn_at: self.clock + roll_respawn_delay(seed),
                             });
+                        }
+                        if receipt.kill.is_none() {
+                            // Shot from afar, it comes anyway (ADR-039).
+                            self.provoke(*target, player);
                         }
                         let kill = receipt.kill.map(|k| {
                             let loot_owner = self.loot_owner_for(player);
@@ -3307,6 +3350,11 @@ impl Realm for RealmState {
                     .insert(name.clone());
                 (Response::Ok, Vec::new())
             }
+            Request::HarmSelf { amount } => {
+                // A client can only hurt itself; nonsense is ignored (ADR-039).
+                self.harm_player(player, *amount);
+                (Response::Ok, Vec::new())
+            }
             Request::FastTravelTo(name) => {
                 let Some(point) = self.fast_travel_points.get(name) else {
                     return (
@@ -3364,6 +3412,9 @@ impl Realm for RealmState {
         }
         self.move_bots(dt);
         self.respawn_due_npcs();
+        self.think(dt);
+        self.tick_vitals(dt);
+        self.maybe_reshape_land();
     }
 
     fn player_moved(
@@ -3373,6 +3424,10 @@ impl Realm for RealmState {
     ) -> Result<Vec<Outgoing>, MoveState> {
         let state = &report.state;
         let next_frame = report.first_frame.wrapping_add(report.inputs.len() as u32);
+        // Just fell: wherever they say they are is where they are, for a moment.
+        if self.fell_until.get(&player).is_some_and(|until| *until > self.clock) {
+            self.players.remove(&player);
+        }
         let Some(mut p) = self.players.get(&player).copied() else {
             // The first move places the player. (Checking it against the
             // realm's spawn points waits for the gateway.)
@@ -3391,6 +3446,7 @@ impl Realm for RealmState {
                     budget: 0.0,
                 },
             );
+            self.player_arrived(player);
             let mut out = self.entered(player, None, now);
             out.extend(self.update_npc_aggro(player));
             return Ok(out);
@@ -3476,7 +3532,7 @@ impl Realm for RealmState {
     fn snapshots(&mut self) -> (Vec<ViewerSnapshots>, Vec<Outgoing>) {
         let mut ids: Vec<_> = self.players.keys().copied().collect();
         ids.sort_unstable();
-        let mut notices = Vec::new();
+        let mut notices = std::mem::take(&mut self.pending);
 
         // Built once, not per-viewer: every spawned NPC, sorted by
         // instance id (`CombatStore::instances()` makes no ordering
@@ -3561,6 +3617,8 @@ impl Realm for RealmState {
         // the same pre-existing gap ADR-029's own doc comment already
         // named for `tick()`, just reached from a different direction.
         self.npc_targets.retain(|_, target| *target != player);
+        self.vitals.remove(&player);
+        self.fell_until.remove(&player);
     }
 }
 
@@ -3868,6 +3926,7 @@ mod tests {
             xp_award: 25,
             quest_kill_tags: Vec::new(),
             visual_asset: None,
+            ai: None,
         }])
         .expect("one enemy, no duplicates")
     }
@@ -4308,6 +4367,7 @@ mod tests {
             xp_award: 25,
             quest_kill_tags: vec!["wolf".to_string()],
             visual_asset: None,
+            ai: None,
         }])
         .expect("one enemy, no duplicates")
     }
@@ -5065,8 +5125,13 @@ mod tests {
             Response::Refused { .. }
         ));
         let hash = look_hash(b"red suit");
+        // Only the looks: arrivals' health notices come with snapshots too.
+        let looks = |n: Vec<Outgoing>| -> Vec<Outgoing> {
+            n.into_iter().filter(|o| matches!(o.notice, Notice::Look { .. })).collect()
+        };
 
         let (snaps, notices) = r.snapshots();
+        let notices = looks(notices);
         let to_1: Vec<_> = snaps.iter().find(|(v, _, _)| *v == 1).unwrap().1.clone();
         assert_eq!(to_1[0].look, hash);
         // Viewer 1 gets the block once; 2 sees 1, who has no look; 3 sees nobody.
@@ -5080,11 +5145,11 @@ mod tests {
                 }
             }]
         );
-        assert!(r.snapshots().1.is_empty(), "sent again");
+        assert!(looks(r.snapshots().1).is_empty(), "sent again");
 
         // 3 walks over: same hash as 2's, and 1 has it already.
         put(&mut r, 3, NEAR);
-        let (_, notices) = r.snapshots();
+        let notices = looks(r.snapshots().1);
         assert_eq!(notices.iter().filter(|o| o.to == vec![1]).count(), 0);
         // But 2 hasn't seen that look before (it's their own).
         assert_eq!(notices.iter().filter(|o| o.to == vec![2]).count(), 1);
@@ -6669,6 +6734,7 @@ mod tests {
                 xp_award: 25,
                 quest_kill_tags: Vec::new(),
                 visual_asset: None,
+                ai: None,
             },
             nexus_combat::EnemyDef {
                 enemy_id: 2,
@@ -6683,6 +6749,7 @@ mod tests {
                 xp_award: 25,
                 quest_kill_tags: Vec::new(),
                 visual_asset: None,
+                ai: None,
             },
         ])
         .expect("two distinct ids, no duplicates");

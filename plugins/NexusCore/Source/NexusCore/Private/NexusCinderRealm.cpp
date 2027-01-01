@@ -184,8 +184,20 @@ FVector ANexusCinderRealm::CampSiteFor(int32 InSeed)
     return Layout.Camp;
 }
 
+int32 ANexusCinderRealm::ServerSeed() const
+{
+    const UGameInstance* Game = GetGameInstance();
+    const UNexusNetSubsystem* Net = Game ? Game->GetSubsystem<UNexusNetSubsystem>() : nullptr;
+    return Net ? Net->GetLayoutSeed() : 0;
+}
+
 int32 ANexusCinderRealm::ChooseSeed() const
 {
+    // The server walks its enemies over its own copy of the land (ADR-039).
+    if (const int32 Served = ServerSeed(); Served != 0)
+    {
+        return Served;
+    }
     if (const int32 Asked = CVarSeed.GetValueOnGameThread(); Asked != 0)
     {
         return FMath::Abs(Asked);
@@ -558,7 +570,8 @@ void ANexusCinderRealm::BuildEdge()
 
 void ANexusCinderRealm::MoveCamp()
 {
-    const FTransform From(CampPlacedAt), To(FRotator(0.0, Layout.CampYaw, 0.0), Layout.Camp);
+    const FTransform From(CampNow.Get(FTransform(CampPlacedAt))), To(FRotator(0.0, Layout.CampYaw, 0.0), Layout.Camp);
+    CampNow = To;
     for (TActorIterator<AActor> It(GetWorld()); It; ++It)
     {
         if (It->ActorHasTag(CampTag))
@@ -635,6 +648,39 @@ void ANexusCinderRealm::SetMood()
     }
 }
 
+void ANexusCinderRealm::Reshape(int32 InSeed)
+{
+    UE_LOG(LogNexusCinder, Log, TEXT("Cinderreach: the server's land is seed %d, not %d: building it"), InSeed, Layout.Seed);
+    // The old land's loot goes with it.
+    const FString OldLoot = FString::Printf(TEXT("CinderLoot_%d_"), Layout.Seed);
+    for (TActorIterator<ANexusWorldItem> It(GetWorld()); It; ++It)
+    {
+        if (It->GetName().StartsWith(OldLoot))
+        {
+            It->Destroy();
+        }
+    }
+    Build(InSeed);
+    MoveCamp();
+    PlaceLoot();
+    UnburyPickups();
+    // Whoever is here stands on the new ground, not in it.
+    for (FConstPlayerControllerIterator It = GetWorld()->GetPlayerControllerIterator(); It; ++It)
+    {
+        APawn* Pawn = It->Get() ? It->Get()->GetPawn() : nullptr;
+        if (!Pawn)
+        {
+            continue;
+        }
+        const FVector At = Pawn->GetActorLocation();
+        const double Feet = Layout.GroundAt(FVector2D(At)) + Pawn->GetDefaultHalfHeight() + 5.0;
+        if (At.Z < Feet)
+        {
+            Pawn->SetActorLocation(FVector(At.X, At.Y, Feet), false, nullptr, ETeleportType::TeleportPhysics);
+        }
+    }
+}
+
 void ANexusCinderRealm::UnburyPickups()
 {
     for (TActorIterator<ANexusWorldItem> It(GetWorld()); It; ++It)
@@ -704,6 +750,10 @@ void ANexusCinderRealm::BurnPlayers() const
 void ANexusCinderRealm::Tick(float DeltaTime)
 {
     Super::Tick(DeltaTime);
+    if (const int32 Served = ServerSeed(); Served != 0 && Served != Layout.Seed)
+    {
+        Reshape(Served);
+    }
     BurnPlayers();
     const float Now = GetWorld()->GetTimeSeconds();
     Flare = FMath::Max(0.f, Flare - DeltaTime);

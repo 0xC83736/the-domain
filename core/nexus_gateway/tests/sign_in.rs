@@ -195,7 +195,8 @@ fn a_new_account_signs_in_and_plays_as_itself() {
         join(&decode(&t["ticket"])),
         ClientEvent::Connected {
             player,
-            realm: "Regolith".into()
+            realm: "Regolith".into(),
+            layout_seed: 0,
         }
     );
 

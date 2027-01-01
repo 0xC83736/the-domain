@@ -190,6 +190,32 @@ impl CombatStore {
         self.instances.values()
     }
 
+    /// Moves a live instance (its AI walking, ADR-039), re-anchoring it to
+    /// `chunk`. Returns false if there is no such instance.
+    pub fn move_npc(&mut self, id: NpcInstanceId, pos: [f32; 3], chunk: ChunkCoord) -> bool {
+        match self.instances.get_mut(&id) {
+            Some(npc) => {
+                npc.pos = pos;
+                npc.chunk = chunk;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Heals a live instance back to its table's full health (an enemy
+    /// that gave up a chase, ADR-039). Returns false if there is no such
+    /// instance.
+    pub fn restore_npc_health(&mut self, id: NpcInstanceId) -> bool {
+        let Some(npc) = self.instances.get_mut(&id) else {
+            return false;
+        };
+        if let Some(def) = self.enemies.get(npc.enemy_id) {
+            npc.health = def.max_health;
+        }
+        true
+    }
+
     /// Not a chokepoint in the same sense as damage/kill resolution —
     /// spawn-density *enforcement* belongs to the shared spatial
     /// partition (design doc §4, "Spawn density"), which this crate
@@ -377,6 +403,7 @@ mod tests {
             xp_award: 25,
             quest_kill_tags: vec!["wolf".to_string()],
             visual_asset: None,
+            ai: None,
         }
     }
 

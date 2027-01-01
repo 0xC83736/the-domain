@@ -47,6 +47,12 @@
 //!                  tree" — skills-progression-system.md §1: "a player's
 //!                  unlocked nodes are a property of the player, not the
 //!                  realm they're standing in."
+//! --land-seed N   build the realm's generated land from seed N (ADR-039).
+//!                  Cinderreach has generated land by default, its seed
+//!                  picked by the clock (a new one each hour while nobody
+//!                  is in it), as the client does offline; the seed goes
+//!                  to every player in Welcome
+//! --no-land        no generated land, even for Cinderreach
 //! --data-dir DIR   where sandbox edits are saved (default
 //!                  realm-data/<realm> beside the executable)
 //! --no-save        keep edits in memory only (tests)
@@ -103,6 +109,8 @@ fn run() -> Result<(), String> {
     let mut data_dir: Option<PathBuf> = None;
     let mut save = true;
     let mut verbose = false;
+    let mut land_seed: Option<i32> = None;
+    let mut no_land = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -118,6 +126,10 @@ fn run() -> Result<(), String> {
             "--skill-tree-file" => skill_tree_file = Some(value()?),
             "--data-dir" => data_dir = Some(value()?.into()),
             "--no-save" => save = false,
+            "--land-seed" => {
+                land_seed = Some(value()?.parse().map_err(|e| format!("--land-seed: {e}"))?)
+            }
+            "--no-land" => no_land = true,
             "--verbose" => verbose = true,
             "--interest-radius" => {
                 radius = value()?
@@ -332,6 +344,20 @@ fn run() -> Result<(), String> {
         }
     }
     let mut realm = realm.with_bots(bots, centre);
+    // Generated land (ADR-039): NPCs already placed are moved onto it.
+    if !no_land {
+        if let Some(seed) = land_seed {
+            realm = realm.with_land(seed);
+        } else if realm_id == "Cinderreach" {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            realm = realm.with_clock_land(now, 1);
+        }
+        if let Some(land) = realm.land() {
+            println!("nexus_server: generated land, seed {}", land.seed);
+        }
+    }
     println!(
         "nexus_server: realm {realm_id}, zones {zones:?}, interest radius {radius} chunks, {}",
         if simulates {

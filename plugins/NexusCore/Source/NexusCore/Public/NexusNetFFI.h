@@ -179,6 +179,22 @@ extern "C"
          * new position.
          */
         NEXUS_NET_EVENT_FAST_TRAVELED = 33,
+        /**
+         * An NPC struck a player (seen by everyone near it, ADR-039):
+         * player = the NPC instance id, cell[0] = the enemy id, cell[1] =
+         * the target player's id (truncated to int32), value = the damage.
+         */
+        NEXUS_NET_EVENT_NPC_ATTACKED = 34,
+        /**
+         * This player's health as the server counts it (ADR-039): value =
+         * the health, vel[0] = the most it can be.
+         */
+        NEXUS_NET_EVENT_PLAYER_HEALTH = 35,
+        /**
+         * This player's health ran out (ADR-039): put them back where they
+         * came in. Their health is already full again.
+         */
+        NEXUS_NET_EVENT_PLAYER_FELL = 36,
     };
 
     enum : uint32_t
@@ -261,7 +277,8 @@ extern "C"
          * PARTY_LOOT_RULE_CHANGED: the new rule, a NEXUS_NET_LOOT_RULE_*
          * value. CELL_CLAIMED: the owner's kind, a NEXUS_NET_CLAIM_OWNER_*
          * value (CLAIM_RESULT carries this in cell[0] instead, since cell
-         * there is otherwise unused).
+         * there is otherwise unused). CONNECTED: the seed the realm's
+         * generated land is built from, 0 if none (ADR-039).
          */
         uint32_t code;
         /**
@@ -518,6 +535,13 @@ extern "C"
      * its length, 0 if name is bad or out is too small.
      */
     size_t nexus_net_encode_fast_travel_to(const char* name, uint8_t* out, size_t cap);
+
+    /**
+     * Encodes a HarmSelf request (ADR-039): this player was hurt amount by
+     * something only its client simulates (a lava burn, an eruption's
+     * bomb). Returns its length, 0 if out is too small.
+     */
+    size_t nexus_net_encode_harm_self(float amount, uint8_t* out, size_t cap);
 
     /**
      * Records one frame of input after the character moved with it: the

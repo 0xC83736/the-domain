@@ -535,6 +535,7 @@ mod tests {
             xp_award: 10,
             quest_kill_tags: vec![],
             visual_asset: None,
+            ai: None,
         };
         let table = EnemyTable::build(vec![def]).unwrap();
         let profile = detection_profile_for_enemy(&table, 1).unwrap();

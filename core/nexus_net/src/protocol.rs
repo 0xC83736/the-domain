@@ -10,7 +10,7 @@ use bitcode::{Decode, Encode};
 /// Bumped whenever a message changes shape. Part of [`PROTOCOL_ID`], so a
 /// client and server built from different protocol versions refuse each
 /// other at the handshake instead of misreading messages.
-pub const PROTOCOL_VERSION: u64 = 21;
+pub const PROTOCOL_VERSION: u64 = 22;
 
 /// netcode protocol id: "NXDM" and the protocol version.
 pub const PROTOCOL_ID: u64 = 0x4E58_444D_0000_0000 | PROTOCOL_VERSION;
@@ -335,6 +335,12 @@ pub enum Request {
     /// entry, always a valid destination — the sender hasn't
     /// discovered it yet via [`Request::DiscoverFastTravelPoint`].
     FastTravelTo(String),
+    /// The sender was hurt by something only their own client simulates
+    /// (a lava burn, an eruption's bomb): `amount` health, taken off the
+    /// server's count (ADR-039). Always answered [`Response::Ok`]; a
+    /// negative, non-finite or absurd amount is ignored, since a client
+    /// can only ever hurt itself this way.
+    HarmSelf { amount: f32 },
 }
 
 /// One sphere edit to a sandbox zone, named by its persistence id
@@ -622,6 +628,23 @@ pub enum Notice {
         instance: NpcInstanceId,
         enemy_id: EnemyId,
     },
+    /// An NPC struck `target` for `damage` health (ADR-039), sent to
+    /// everyone near it so they can play the attack. The target also gets
+    /// a [`Notice::PlayerHealth`] with the result.
+    NpcAttacked {
+        instance: NpcInstanceId,
+        enemy_id: EnemyId,
+        target: PlayerId,
+        damage: f32,
+    },
+    /// The recipient's own health, as the server counts it (ADR-039): sent
+    /// when they arrive and whenever it changes (hits at once, healing a
+    /// few times a second).
+    PlayerHealth { health: f32, max_health: f32 },
+    /// The recipient's health ran out: their client puts them back where
+    /// they came in, and the server takes their next move as where they
+    /// now are. Health is already full again.
+    PlayerFell,
 }
 
 /// [`MoveState::flags`]: the character is in the air (jumping or falling).
@@ -735,6 +758,9 @@ pub enum ServerMessage {
     Welcome {
         player: PlayerId,
         realm: String,
+        /// The seed the realm's generated land is built from (ADR-039);
+        /// 0 for a realm whose land is not generated.
+        layout_seed: u32,
     },
     Response {
         id: RequestId,

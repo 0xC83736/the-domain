@@ -91,6 +91,31 @@ pub struct EnemyDef {
     /// (ADR-032).
     #[serde(default)]
     pub visual_asset: Option<String>,
+    /// How this enemy moves and fights on its own (ADR-039). `None` (the
+    /// default) keeps the older behaviour: it stands where it spawned and
+    /// only aggroes when a player moves near it.
+    #[serde(default)]
+    pub ai: Option<EnemyAiDef>,
+}
+
+/// An enemy's chase-and-strike numbers (ADR-038's tuning, built in
+/// ADR-039). The realm server runs them a few times a second: an idle
+/// enemy that detects a player (its `aggro_range_cm`, line of sight
+/// permitting) chases at `move_speed_cm_s`, strikes for `attack_damage`
+/// every `attack_interval_s` while within `attack_range_cm`, and gives up
+/// once it is `leash_cm` from where it spawned, walking back and healing
+/// there. When it aggroes it calls the same kind of enemy within
+/// `pack_alert_radius_cm` onto the same target.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct EnemyAiDef {
+    pub move_speed_cm_s: f32,
+    pub attack_range_cm: f32,
+    pub attack_damage: f32,
+    pub attack_interval_s: f32,
+    pub leash_cm: f32,
+    /// 0 (the default): a loner, never calls others.
+    #[serde(default)]
+    pub pack_alert_radius_cm: f32,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -193,6 +218,7 @@ mod tests {
             xp_award: 25,
             quest_kill_tags: vec!["wolf".to_string()],
             visual_asset: None,
+            ai: None,
         }
     }
 

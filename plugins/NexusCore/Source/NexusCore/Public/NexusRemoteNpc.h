@@ -39,6 +39,14 @@ struct NEXUSCORE_API FNexusNpcLook
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Npc")
     TSoftObjectPtr<UAnimSequence> IdleAnim;
 
+    /** Looped while it walks (the server moves it, ADR-039); none keeps Idle. */
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Npc")
+    TSoftObjectPtr<UAnimSequence> WalkAnim;
+
+    /** Played once when it strikes someone (ADR-039). */
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Npc")
+    TSoftObjectPtr<UAnimSequence> AttackAnim;
+
     /** Played once when it is hit. */
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Npc")
     TSoftObjectPtr<UAnimSequence> HitAnim;
@@ -74,8 +82,10 @@ struct NEXUSCORE_API FNexusNpcLook
  * spawned by UNexusNetSubsystem when it comes into range, put on the ground
  * under the server's position, with its name and a health bar over its head,
  * removed when it leaves range and played out (death animation) when the
- * server says it died. It decides nothing: health and position are the
- * server's. Looks come from an FNexusNpcLook; an enemy with no look, or
+ * server says it died. The server walks it a few steps a second (ADR-039):
+ * it glides between them, facing the way it goes, walking, and plays its
+ * attack when the server says it struck. It decides nothing: health,
+ * position and attacks are the server's. Looks come from an FNexusNpcLook; an enemy with no look, or
  * whose mesh can't load, shows as a coloured placeholder.
  */
 UCLASS(NotBlueprintable)
@@ -129,6 +139,16 @@ public:
     /** The server says it died: plays the death animation, then destroys it. */
     void PlayDeath();
 
+    /** The server says it struck Target (may be null): turns to them and plays the attack. */
+    void PlayAttack(const AActor* Target);
+
+    /** Whether it is walking (the server moved it lately). */
+    UFUNCTION(BlueprintPure, Category = "Nexus|Net")
+    bool IsWalking() const { return bWalking; }
+
+    /** How many attacks it has played. */
+    int32 GetAttackCount() const { return Attacks; }
+
     UFUNCTION(BlueprintPure, Category = "Nexus|Net")
     float GetHealthFraction() const { return Health; }
 
@@ -147,11 +167,23 @@ public:
 private:
     /** Where the ground is under Location (Location itself if there's none near). */
     FVector GroundBelow(const FVector& Location) const;
-    void PlayIdle();
+    /** Loops Idle or Walk, whichever it should be doing, unless a one-shot is playing. */
+    void PlayLoop();
+    void PlayOnce(UAnimSequence* Anim);
     void UpdateHealthBar();
 
     UPROPERTY(Transient)
     TObjectPtr<UAnimSequence> Idle;
+
+    UPROPERTY(Transient)
+    TObjectPtr<UAnimSequence> Walk;
+
+    UPROPERTY(Transient)
+    TObjectPtr<UAnimSequence> Attack;
+
+    /** What is looping now. */
+    UPROPERTY(Transient)
+    TObjectPtr<UAnimSequence> Looping;
 
     UPROPERTY(Transient)
     TObjectPtr<UAnimSequence> Hit;
@@ -163,9 +195,17 @@ private:
     TObjectPtr<UMaterialInstanceDynamic> FillMaterial;
 
     TOptional<FVector> LastServerLocation;
+    /** Where it is heading: the server's position, on the ground. */
+    FVector Goal = FVector::ZeroVector;
     float Health = 1.f;
     float Height = 120.f;
-    /** Seconds left of the hit animation (then back to idle). */
+    /** Seconds left of a one-shot animation (hit or attack; then back to the loop). */
     float HitLeft = 0.f;
+    /** Seconds since the server last moved it. */
+    float SinceMoved = 100.f;
+    /** Facing it is turning to while it strikes. */
+    TOptional<float> StrikeYaw;
+    int32 Attacks = 0;
+    bool bWalking = false;
     bool bDying = false;
 };

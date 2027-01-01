@@ -17,6 +17,8 @@ pub enum ClientEvent {
     Connected {
         player: PlayerId,
         realm: String,
+        /// The seed the realm's generated land is built from; 0 if none.
+        layout_seed: u32,
     },
     /// The connection ended (or never started); no more events follow.
     Disconnected {
@@ -228,9 +230,17 @@ impl NetClient {
 
         while let Some(bytes) = self.client.receive_message(CHANNEL_RELIABLE) {
             match decode::<ServerMessage>(&bytes) {
-                Some(ServerMessage::Welcome { player, realm }) => {
+                Some(ServerMessage::Welcome {
+                    player,
+                    realm,
+                    layout_seed,
+                }) => {
                     self.welcomed = true;
-                    events.push(ClientEvent::Connected { player, realm });
+                    events.push(ClientEvent::Connected {
+                        player,
+                        realm,
+                        layout_seed,
+                    });
                 }
                 Some(ServerMessage::Response { id, response }) => {
                     events.push(ClientEvent::Response { id, response })

@@ -10,7 +10,9 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerController.h"
 #include "Materials/MaterialInterface.h"
+#include "Engine/GameInstance.h"
 #include "NexusHUDComponent.h"
+#include "NexusNetSubsystem.h"
 #include "NexusZoneBannerComponent.h"
 #include "UObject/ConstructorHelpers.h"
 
@@ -58,6 +60,16 @@ void UNexusHealthComponent::Harm(float Amount)
     {
         return;
     }
+    if (bServerHealth)
+    {
+        // The server counts it; its answer comes back as ApplyServerHealth.
+        const UGameInstance* Game = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
+        if (UNexusNetSubsystem* Net = Game ? Game->GetSubsystem<UNexusNetSubsystem>() : nullptr)
+        {
+            Net->ReportSelfHarm(Amount);
+        }
+        return;
+    }
     SinceHarm = 0.f;
     Health = FMath::Max(0.f, Health - Amount);
     if (Health <= 0.f)
@@ -84,6 +96,28 @@ void UNexusHealthComponent::Ignite(float Seconds, float DamagePerSecond, UMateri
 void UNexusHealthComponent::Extinguish()
 {
     BurnLeft = 0.f;
+}
+
+void UNexusHealthComponent::ApplyServerHealth(float InHealth, float InMaxHealth)
+{
+    bServerHealth = true;
+    MaxHealth = FMath::Max(InMaxHealth, 1.f);
+    if (InHealth < Health)
+    {
+        SinceHarm = 0.f;
+    }
+    Health = FMath::Clamp(InHealth, 0.f, MaxHealth);
+}
+
+void UNexusHealthComponent::ServerFell()
+{
+    Fall();
+}
+
+void UNexusHealthComponent::EndServerHealth()
+{
+    bServerHealth = false;
+    SinceHarm = 0.f;
 }
 
 void UNexusHealthComponent::Fall()
@@ -186,7 +220,7 @@ void UNexusHealthComponent::TickComponent(float DeltaTime, ELevelTick TickType, 
         BurnLeft -= Burned;
         Harm(BurnPerSecond * Burned);
     }
-    else
+    else if (!bServerHealth) // online, healing is the server's too
     {
         SinceHarm += DeltaTime;
         if (SinceHarm > RecoverAfter)

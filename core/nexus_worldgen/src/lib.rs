@@ -40,6 +40,7 @@
 //!   (`ResourceNodeDef`/`CreatureDef`) this module's opaque ids resolve
 //!   against live in `nexus_server`, same split as `OreDef`/`EnemyDef`.
 
+pub mod cinder;
 pub mod harvest;
 pub mod manifest;
 pub mod population;

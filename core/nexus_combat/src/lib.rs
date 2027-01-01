@@ -22,7 +22,9 @@ pub use combat::{
     CombatError, CombatStore, DamageReceipt, HitContext, KillReceipt, NpcInstance, PlayerId,
     WeaponHit,
 };
-pub use def::{BehaviorTier, DamageType, EnemyArchetype, EnemyDef, EnemyTable, NpcTableError};
+pub use def::{
+    BehaviorTier, DamageType, EnemyAiDef, EnemyArchetype, EnemyDef, EnemyTable, NpcTableError,
+};
 pub use ledger::{CombatChain, CombatEvent, CombatEventKind, CombatEventPayload};
 pub use stealth::{
     detection_profile_for_enemy, resolve_detection_check, DetectionProfile, StealthProfile,

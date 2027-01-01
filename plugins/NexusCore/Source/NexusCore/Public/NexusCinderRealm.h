@@ -57,7 +57,10 @@ struct NEXUSCORE_API FNexusCinderLoot
  * seed's camp site.
  *
  * nexus.CinderSeed <n> in the console, before entering, picks the seed
- * (0: as set here). The seed in use is written to the log.
+ * (0: as set here). The seed in use is written to the log. Online, the
+ * realm server's seed wins (UNexusNetSubsystem::GetLayoutSeed, ADR-039): the
+ * server builds the same land to walk its enemies over, and when its seed
+ * arrives after the land was built, the land is built again from it.
  */
 UCLASS(ClassGroup = (Nexus), meta = (DisplayName = "Nexus Cinder Realm"))
 class NEXUSCORE_API ANexusCinderRealm : public AActor
@@ -161,6 +164,10 @@ private:
     void BurnPlayers() const;
     void MoveCamp();
     void PlaceLoot();
+    /** Builds the land again from another seed: camp, loot and all (the server's seed arrived). */
+    void Reshape(int32 InSeed);
+    /** The realm server's seed, 0 if offline or it has none. */
+    int32 ServerSeed() const;
     void SetMood();
     /** Raises pickups left on an earlier visit that the new ground has covered. */
     void UnburyPickups();
@@ -169,6 +176,8 @@ private:
     template <typename T> T* AddPart();
 
     FNexusCinderLayout Layout;
+    /** Where the camp is now (MoveCamp moves it from here). */
+    TOptional<FTransform> CampNow;
 
     /** Everything Build made. */
     UPROPERTY(Transient)

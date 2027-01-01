@@ -63,6 +63,7 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FNexusNetZoneChanged, ANexusSandboxZ
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_FiveParams(FNexusNetNpcHit, int64, Instance, float, Damage, float, HealthLeft, bool,
                                               bKilled, FVector, Location);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FNexusNetNpcHitRefused, int64, Instance, const FString&, Reason);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FNexusNetNpcAttacked, int64, Instance, int64, TargetPlayer, float, Damage);
 
 /** The kinds of damage the server's combat knows (nexus_combat DamageType, NEXUS_NET_DAMAGE_*). */
 UENUM(BlueprintType)
@@ -235,6 +236,29 @@ public:
     UFUNCTION(BlueprintCallable, Category = "Nexus|Net")
     int32 RequestNpcHit(int64 Instance, float Damage, float RangeCm, ENexusDamageType Type, FVector HitLocation);
 
+    /**
+     * The seed the realm's generated land is built from (ADR-039), as the
+     * server sent it on connecting; 0 if the realm has none or not connected.
+     * ANexusCinderRealm builds its land from it, so it matches the server's.
+     */
+    UFUNCTION(BlueprintPure, Category = "Nexus|Net")
+    int32 GetLayoutSeed() const { return LayoutSeed; }
+
+    /**
+     * This player was hurt by something only this client simulates (a lava
+     * burn): passed to the server, which keeps the player's health (ADR-039).
+     * Sent a few times a second, added up.
+     */
+    void ReportSelfHarm(float Amount);
+
+    /** How many times the server has said this player's health ran out. */
+    UFUNCTION(BlueprintPure, Category = "Nexus|Net")
+    int32 GetFallCount() const { return FallCount; }
+
+    /** An NPC near this player struck someone (perhaps this player), as the server decided (ADR-039). */
+    UPROPERTY(BlueprintAssignable, Category = "Nexus|Net")
+    FNexusNetNpcAttacked OnNpcAttacked;
+
     /** The server dealt a hit this player asked for. */
     UPROPERTY(BlueprintAssignable, Category = "Nexus|Net")
     FNexusNetNpcHit OnNpcHit;
@@ -307,6 +331,10 @@ private:
     void RemoveRemoteNpcs();
     /** The server says an NPC died: it plays out and stops being tracked. */
     void NpcKilled(int64 Instance);
+    void NpcAttacked(int64 Instance, int64 TargetPlayer, float Damage);
+    /** The local pawn's health component, if any. */
+    class UNexusHealthComponent* LocalHealth() const;
+    void SendSelfHarm(float DeltaTime);
     APawn* LocalPawn() const;
 
     NexusNetClient* Client = nullptr;
@@ -316,6 +344,11 @@ private:
     float SinceMove = 0.f;
     TOptional<FVector> ReportedPosition;
     int32 CorrectionCount = 0;
+    int32 LayoutSeed = 0;
+    int32 FallCount = 0;
+    /** Self-harm not yet sent, and seconds since some was. */
+    float PendingHarm = 0.f;
+    float SinceHarmSent = 0.f;
     /** The appearance block last sent (empty: none yet). */
     TArray<uint8> SentLook;
     TMap<int64, TWeakObjectPtr<ANexusRemotePlayer>> RemotePlayers;

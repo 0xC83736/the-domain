@@ -23,9 +23,12 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE(FNexusFellSignature);
  * few seconds after whatever lit it. Lighting it again starts the time over
  * rather than adding up.
  *
- * Kept by this client: the server doesn't know players' health yet. It will
- * also refuse the jump back to the entrance while online, and leave the
- * player where they fell.
+ * Offline, this client keeps it. Online, the realm server does (ADR-039):
+ * once its first count arrives (ApplyServerHealth) this shows the server's
+ * numbers, sends what only this client knows hurt it (a lava burn: Harm) to
+ * the server instead of counting it, doesn't heal by itself, and falls only
+ * when the server says so (ServerFell). It goes back to keeping its own when
+ * the connection ends.
  */
 UCLASS(ClassGroup = (Nexus), meta = (BlueprintSpawnableComponent))
 class NEXUSCORE_API UNexusHealthComponent : public UActorComponent
@@ -65,6 +68,19 @@ public:
     UFUNCTION(BlueprintCallable, Category = "Health")
     void Extinguish();
 
+    /** The server's count (ADR-039): from now on the server keeps this player's health. */
+    void ApplyServerHealth(float InHealth, float InMaxHealth);
+
+    /** The server says health ran out: back to the entrance, full again. */
+    void ServerFell();
+
+    /** The connection ended: this client keeps the health again, as it is now. */
+    void EndServerHealth();
+
+    /** Whether the server keeps this player's health. */
+    UFUNCTION(BlueprintPure, Category = "Health")
+    bool IsServerHealth() const { return bServerHealth; }
+
     virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
 protected:
@@ -85,6 +101,7 @@ private:
     float Blaze = 0.f;
     /** Where the pawn came into the level. */
     FTransform Entrance;
+    bool bServerHealth = false;
 
     UPROPERTY(Transient)
     TArray<TObjectPtr<UStaticMeshComponent>> Flames;

@@ -130,6 +130,16 @@ pub const NEXUS_NET_EVENT_NPC_LOST_AGGRO: u32 = 32;
 /// Answers a `FastTravelTo` request (ADR-035): `pos` the sender's new
 /// position.
 pub const NEXUS_NET_EVENT_FAST_TRAVELED: u32 = 33;
+/// An NPC struck a player (seen by anyone near it, ADR-039): `player` the
+/// NPC instance id, `cell[0]` the enemy id, `cell[1]` the target player's
+/// id (truncated to i32), `value` the damage.
+pub const NEXUS_NET_EVENT_NPC_ATTACKED: u32 = 34;
+/// This player's health as the server counts it (ADR-039): `value` the
+/// health, `vel[0]` the most it can be.
+pub const NEXUS_NET_EVENT_PLAYER_HEALTH: u32 = 35;
+/// This player's health ran out (ADR-039): put them back where they came
+/// in. Their health is full again.
+pub const NEXUS_NET_EVENT_PLAYER_FELL: u32 = 36;
 
 pub const NEXUS_NET_LIGHT_PHASE_DAY: u32 = 0;
 pub const NEXUS_NET_LIGHT_PHASE_NIGHT: u32 = 1;
@@ -179,7 +189,8 @@ pub struct NexusNetEvent {
     /// GUILD_RANK_CHANGED: the new rank, a NEXUS_NET_GUILD_RANK_* value.
     /// CELL_CLAIMED: the owner's kind, a NEXUS_NET_CLAIM_OWNER_* value
     /// (CLAIM_RESULT carries this in `cell[0]` instead, since `cell`
-    /// there is otherwise unused).
+    /// there is otherwise unused). CONNECTED: the seed the realm's
+    /// generated land is built from, 0 if none (ADR-039).
     pub code: u32,
     /// CELL_CLAIMED: the cell. HIT_RESOLVED (lethal only): `[0]` the
     /// enemy id. NPC_KILLED: `[0]` the enemy id. WORLD_ITEM_DROPPED:
@@ -286,8 +297,13 @@ impl NexusNetEvent {
 
     fn from_single(event: &ClientEvent) -> Self {
         match event {
-            ClientEvent::Connected { player, realm } => Self {
+            ClientEvent::Connected {
+                player,
+                realm,
+                layout_seed,
+            } => Self {
                 player: *player,
+                code: *layout_seed,
                 ..Self::new(NEXUS_NET_EVENT_CONNECTED)
             }
             .with_text(realm),
@@ -532,6 +548,23 @@ impl NexusNetEvent {
                 code: *enemy_id,
                 ..Self::new(NEXUS_NET_EVENT_NPC_LOST_AGGRO)
             },
+            ClientEvent::Notice(Notice::NpcAttacked {
+                instance,
+                enemy_id,
+                target,
+                damage,
+            }) => Self {
+                player: *instance,
+                cell: [*enemy_id as i32, *target as i32, 0],
+                value: *damage,
+                ..Self::new(NEXUS_NET_EVENT_NPC_ATTACKED)
+            },
+            ClientEvent::Notice(Notice::PlayerHealth { health, max_health }) => Self {
+                value: *health,
+                vel: [*max_health, 0.0, 0.0],
+                ..Self::new(NEXUS_NET_EVENT_PLAYER_HEALTH)
+            },
+            ClientEvent::Notice(Notice::PlayerFell) => Self::new(NEXUS_NET_EVENT_PLAYER_FELL),
             ClientEvent::Response {
                 id,
                 response: Response::FastTraveled { pos },
@@ -1449,6 +1482,17 @@ pub unsafe extern "C" fn nexus_net_encode_fast_travel_to(
         return 0;
     };
     write_out(&encode(&Request::FastTravelTo(name.to_owned())), out, cap)
+}
+
+/// Encodes a HarmSelf request for [`nexus_net_send_request`] (ADR-039):
+/// the sender was hurt `amount` by something only their client simulates.
+/// Returns its length, or 0 if `out` is too small.
+///
+/// # Safety
+/// `out` must hold `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nexus_net_encode_harm_self(amount: f32, out: *mut u8, cap: usize) -> usize {
+    write_out(&encode(&Request::HarmSelf { amount }), out, cap)
 }
 
 /// Records one frame of the player's input after the game moved their
