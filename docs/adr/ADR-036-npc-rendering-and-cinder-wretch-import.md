@@ -56,8 +56,6 @@ rendering on, it also saves `Saved/Screenshots/CinderWretch.png`, which was
 used to check facing, scale and the bar.
 
 ## Not done
-- **Players can't hit NPCs from the game yet.** Nothing in the UE client
-  sends `ResolveHit` (the test uses a raw client). Wiring
-  `UNexusWeaponComponent` to it is the next step.
+- ~~Players can't hit NPCs from the game yet.~~ Done in ADR-037.
 - NPCs only exist online. Plain PIE has no server, so no enemies.
 - Slag Warden's model (ADR-034) is not imported.

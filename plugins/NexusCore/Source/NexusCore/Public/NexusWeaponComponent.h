@@ -69,7 +69,9 @@ struct FNexusHeldWeapon
  * allow combat, for both the shooter and the target.
  *
  * Local only for now, like the bag: other players don't see the weapon or
- * its shots, and nexus_combat on the server is not asked about hits.
+ * its shots. A hit on a server NPC (ANexusRemoteNpc) is the exception:
+ * it is sent to the realm server to resolve (ResolveHit), which decides the
+ * damage; nothing is applied locally (ADR-037).
  */
 UCLASS(ClassGroup = (Nexus), meta = (BlueprintSpawnableComponent))
 class NEXUSCORE_API UNexusWeaponComponent : public UActorComponent

@@ -60,6 +60,23 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FNexusNetCorrected, FVector, Locatio
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FNexusNetRemotePlayerChanged, ANexusRemotePlayer*, Player);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FNexusNetTerrainRefused, int32, RequestId, const FString&, Reason);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FNexusNetZoneChanged, ANexusSandboxZone*, Zone);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_FourParams(FNexusNetNpcHit, int64, Instance, float, Damage, float, HealthLeft, bool,
+                                              bKilled);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FNexusNetNpcHitRefused, int64, Instance, const FString&, Reason);
+
+/** The kinds of damage the server's combat knows (nexus_combat DamageType, NEXUS_NET_DAMAGE_*). */
+UENUM(BlueprintType)
+enum class ENexusDamageType : uint8
+{
+    Slash = 0,
+    Pierce = 1,
+    Blunt = 2,
+    Fire = 3,
+    Frost = 4,
+    Shock = 5,
+    Arcane = 6,
+    Radiation = 7,
+};
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FNexusNetCellClaimed, const FString&, Zone, FIntVector, Cell, int64,
                                                Owner);
 
@@ -206,6 +223,25 @@ public:
     /** NpcLooks' entry for an enemy id, or null. */
     const FNexusNpcLook* FindNpcLook(int32 EnemyId) const;
 
+    /**
+     * Asks the server to resolve a hit on an NPC instance: Damage of Type,
+     * from a weapon that reaches RangeCm (the server refuses a hit from
+     * further, measured on the ground, ADR-037). The server decides the
+     * damage actually dealt; the answer arrives through OnNpcHit or
+     * OnNpcHitRefused, and the NPC's health through the snapshots.
+     * Returns the request id, or 0 if not sent (not connected).
+     */
+    UFUNCTION(BlueprintCallable, Category = "Nexus|Net")
+    int32 RequestNpcHit(int64 Instance, float Damage, float RangeCm, ENexusDamageType Type);
+
+    /** The server dealt a hit this player asked for. */
+    UPROPERTY(BlueprintAssignable, Category = "Nexus|Net")
+    FNexusNetNpcHit OnNpcHit;
+
+    /** The server refused a hit this player asked for (out of range, already dead, ...). */
+    UPROPERTY(BlueprintAssignable, Category = "Nexus|Net")
+    FNexusNetNpcHitRefused OnNpcHitRefused;
+
     UPROPERTY(BlueprintAssignable, Category = "Nexus|Net")
     FNexusNetConnected OnConnected;
 
@@ -283,6 +319,8 @@ private:
     TArray<uint8> SentLook;
     TMap<int64, TWeakObjectPtr<ANexusRemotePlayer>> RemotePlayers;
     TMap<int64, TWeakObjectPtr<ANexusRemoteNpc>> RemoteNpcs;
+    /** Hit requests waiting for an answer: the NPC instance each hit. */
+    TMap<int32, int64> HitRequests;
     /** Killed NPCs still playing their death, so a late snapshot doesn't bring them back. */
     TSet<int64> DeadNpcs;
     TMap<int32, FNexusClaimResult> Results;

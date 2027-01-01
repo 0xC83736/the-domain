@@ -5,6 +5,7 @@
 #include "NexusRemoteNpc.generated.h"
 
 class UAnimSequence;
+class UCapsuleComponent;
 class USkeletalMesh;
 class USkeletalMeshComponent;
 class UStaticMeshComponent;
@@ -58,6 +59,10 @@ struct NEXUSCORE_API FNexusNpcLook
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Npc", meta = (ClampMin = "10.0"))
     float Height = 120.f;
 
+    /** Radius of what weapons hit, cm (its height is Height). */
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Npc", meta = (ClampMin = "10.0"))
+    float HitRadius = 45.f;
+
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Npc")
     FLinearColor PlaceholderColor = FLinearColor(0.9f, 0.25f, 0.05f);
 };
@@ -87,6 +92,13 @@ public:
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Nexus|Net")
     int32 EnemyId = 0;
+
+    /**
+     * What weapons hit (Pawn profile, like a character). A hit on it is sent
+     * to the server to resolve (UNexusWeaponComponent); nothing is decided here.
+     */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Nexus|Net")
+    TObjectPtr<UCapsuleComponent> Hitbox;
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Nexus|Net")
     TObjectPtr<USkeletalMeshComponent> Body;
@@ -122,6 +134,9 @@ public:
 
     UFUNCTION(BlueprintPure, Category = "Nexus|Net")
     bool IsDying() const { return bDying; }
+
+    /** Radius of the hitbox, cm. */
+    float GetHitRadius() const;
 
     /** True if it shows a real mesh, not the placeholder. */
     UFUNCTION(BlueprintPure, Category = "Nexus|Net")

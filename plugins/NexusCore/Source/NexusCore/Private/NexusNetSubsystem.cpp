@@ -138,6 +138,7 @@ bool UNexusNetSubsystem::ConnectWithTicket(const TArray<uint8>& Ticket)
     SentLook.Reset();
     TerrainRequests.Reset();
     SyncRequests.Reset();
+    HitRequests.Reset();
     LastJumpCount = 0;
     Client = nexus_net_client_connect(Ticket.GetData(), Ticket.Num());
     if (!Client)
@@ -184,6 +185,25 @@ int32 UNexusNetSubsystem::RequestClaimCell(const FString& Zone, FIntVector Cell)
     {
         FNexusClaimResult& Pending = Results.Add(Id);
         Pending.RequestId = Id;
+    }
+    return Id;
+}
+
+int32 UNexusNetSubsystem::RequestNpcHit(int64 Instance, float Damage, float RangeCm, ENexusDamageType Type)
+{
+    if (GetState() != ENexusNetState::Connected)
+    {
+        return 0;
+    }
+    static_assert(static_cast<uint32>(ENexusDamageType::Radiation) == NEXUS_NET_DAMAGE_RADIATION,
+                  "ENexusDamageType must match NEXUS_NET_DAMAGE_*");
+    uint8 Bytes[64];
+    const size_t Len = nexus_net_encode_resolve_hit(static_cast<uint64_t>(Instance), Damage, RangeCm,
+                                                     static_cast<uint32_t>(Type), Bytes, sizeof(Bytes));
+    const int32 Id = Len ? static_cast<int32>(nexus_net_send_request(Client, Bytes, Len)) : 0;
+    if (Id)
+    {
+        HitRequests.Add(Id, Instance);
     }
     return Id;
 }
@@ -639,6 +659,12 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
                 OnDisconnected.Broadcast(DisconnectReason);
                 return;
             case NEXUS_NET_EVENT_REFUSED:
+                if (int64 Instance; HitRequests.RemoveAndCopyValue(static_cast<int32>(E.request_id), Instance))
+                {
+                    UE_LOG(LogNexusNet, Log, TEXT("hit on NPC %lld refused: %s"), Instance, *EventText(E));
+                    OnNpcHitRefused.Broadcast(Instance, EventText(E));
+                    break;
+                }
                 if (TerrainRequests.Remove(static_cast<int32>(E.request_id)))
                 {
                     UE_LOG(LogNexusNet, Log, TEXT("terrain edit refused: %s"), *EventText(E));
@@ -702,6 +728,15 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
             case NEXUS_NET_EVENT_CORRECTED:
                 ApplyCorrection(FVector(E.pos[0], E.pos[1], E.pos[2]), FVector(E.vel[0], E.vel[1], E.vel[2]),
                                 E.code != 0);
+                break;
+            case NEXUS_NET_EVENT_HIT_RESOLVED:
+                if (int64 Instance; HitRequests.RemoveAndCopyValue(static_cast<int32>(E.request_id), Instance))
+                {
+                    const bool bKilled = E.code == 1;
+                    UE_LOG(LogNexusNet, Log, TEXT("hit NPC %lld for %.1f (%.1f left)%s"), Instance, E.value, E.vel[0],
+                           bKilled ? TEXT(": killed") : TEXT(""));
+                    OnNpcHit.Broadcast(Instance, E.value, E.vel[0], bKilled);
+                }
                 break;
             case NEXUS_NET_EVENT_NPC_KILLED:
                 NpcKilled(static_cast<int64>(E.player)); // player: the NPC instance id

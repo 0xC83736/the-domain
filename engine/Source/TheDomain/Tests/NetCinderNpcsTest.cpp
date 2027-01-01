@@ -4,7 +4,9 @@
 // wears its model (the Quaternius spider, tools/setup/import_cinder_wretch.py)
 // and stands on Cinderreach's ground, not at the server's flat height. A
 // second player (a raw nexus_net client) hits one: its health bar drops.
-// Another hit kills it: it plays its death and goes.
+// Another hit kills it: it plays its death and goes. Then the player's own
+// M1911, fired from the gate at the nearest wretch in sight, kills another:
+// weapon hits on NPCs are resolved by the server (ADR-037).
 //
 // Needs target/release/nexus_server.exe (cargo build --release --workspace).
 // Run with:
@@ -22,7 +24,11 @@
 #include "Engine/GameInstance.h"
 #include "HAL/PlatformProcess.h"
 #include "Misc/Paths.h"
+#include "Components/CapsuleComponent.h"
+#include "NexusInventoryComponent.h"
+#include "NexusItemDefinition.h"
 #include "NexusNetFFI.h"
+#include "NexusWeaponComponent.h"
 #include "NexusNetSubsystem.h"
 #include "NexusRemoteNpc.h"
 #include "RealmTravelTestHelpers.h"
@@ -45,9 +51,19 @@ namespace NetCinderNpcsTest
         return GI ? GI->GetSubsystem<UNexusNetSubsystem>() : nullptr;
     }
 
+    template <typename T> T* Find() { return Character() ? Character()->FindComponentByClass<T>() : nullptr; }
+    UNexusWeaponComponent* Weapon() { return Find<UNexusWeaponComponent>(); }
+    UNexusInventoryComponent* Bag() { return Find<UNexusInventoryComponent>(); }
+
+    UNexusItemDefinition* Item(const TCHAR* Name)
+    {
+        return LoadObject<UNexusItemDefinition>(nullptr, *FString::Printf(TEXT("/Game/Items/%s.%s"), Name, Name));
+    }
+
     struct FState
     {
         FProcHandle Server;
+        bool bSawDamage = false;
         NexusNetClient* Bob = nullptr;
         double Deadline = 0.0;
         int64 Target = 0;
@@ -256,6 +272,95 @@ bool FNetCinderNpcsTest::RunTest(const FString& Parameters)
             return false;
         }
         T->TestFalse(TEXT("its body goes after the death animation"), S->Shown.IsValid());
+        nexus_net_client_destroy(S->Bob);
+        S->Bob = nullptr;
+        return true;
+    });
+
+    // 5. The player's own pistol (ADR-037): equip the M1911 with a loaded magazine.
+    Steps.Add([T, S](int32 Frame)
+    {
+        UNexusItemDefinition* Pistol = Item(TEXT("ID_M1911"));
+        UNexusItemDefinition* Rounds = Item(TEXT("ID_ACP45_Rounds"));
+        if (!T->TestNotNull(TEXT("ID_M1911"), Pistol) || !T->TestNotNull(TEXT("ID_ACP45_Rounds"), Rounds) ||
+            !T->TestNotNull(TEXT("the player has a weapon component"), Weapon()))
+        {
+            return true;
+        }
+        Bag()->AddItem(Pistol, 1);
+        Bag()->AddItem(Rounds, 30);
+        const int32 Index = Bag()->BagSlots.IndexOfByPredicate([Pistol](const FNexusInventorySlot& Slot) { return Slot.Item == Pistol; });
+        T->TestTrue(TEXT("equip the pistol"), Weapon()->EquipFromBag(Index));
+        S->Arm(10.0);
+        return true;
+    });
+    Steps.Add([T, S](int32)
+    {
+        if (Weapon()->GetLoadedRounds() == 0 && !Weapon()->IsReloading())
+        {
+            Weapon()->Reload(); // refused while still drawing: tried again next frame
+        }
+        if (Weapon()->GetLoadedRounds() == 0 && !S->TimedOut())
+        {
+            return false;
+        }
+        T->TestTrue(TEXT("the pistol is loaded"), Weapon()->GetLoadedRounds() > 0);
+        // The nearest wretch the player can see from the gate, within the pistol's reach.
+        const float Range = Weapon()->GetEquippedItem()->Weapon.Range;
+        const FVector Eye = Character()->GetPawnViewLocation();
+        ANexusRemoteNpc* Best = nullptr;
+        for (ANexusRemoteNpc* Npc : Net()->GetRemoteNpcs())
+        {
+            const FVector Middle = Npc->Hitbox->GetComponentLocation();
+            FHitResult Block;
+            FCollisionQueryParams Params(SCENE_QUERY_STAT(CinderNpcAim), true, Character());
+            const bool bBlocked = PIEWorld()->LineTraceSingleByObjectType(
+                Block, Eye, Middle, FCollisionObjectQueryParams(ECC_WorldStatic), Params);
+            if (Npc->EnemyId == Wretch && !Npc->IsDying() && !bBlocked && FVector::Dist(Eye, Middle) < Range - 100.0 &&
+                (!Best || FVector::Dist(Eye, Middle) < FVector::Dist(Eye, Best->Hitbox->GetComponentLocation())))
+            {
+                Best = Npc;
+            }
+        }
+        if (!T->TestNotNull(FString::Printf(TEXT("a wretch in sight within %.0f cm of the gate"), Range), Best))
+        {
+            return true;
+        }
+        S->Shown = Best;
+        S->Target = Best->InstanceId;
+        T->AddInfo(FString::Printf(TEXT("shooting NPC %lld, %.0f cm away"), Best->InstanceId,
+                                   FVector::Dist(Eye, Best->Hitbox->GetComponentLocation())));
+        S->Arm(20.0);
+        return true;
+    });
+
+    // 6. Shoot it until the server says it died: its health bar drops on the way.
+    Steps.Add([T, S](int32)
+    {
+        ANexusRemoteNpc* Npc = S->Shown.Get();
+        if (Npc && !Npc->IsDying())
+        {
+            FVector ViewLoc;
+            FRotator ViewRot;
+            PC()->GetPlayerViewPoint(ViewLoc, ViewRot);
+            PC()->SetControlRotation((Npc->Hitbox->GetComponentLocation() - ViewLoc).Rotation());
+            if (Weapon()->GetLoadedRounds() == 0)
+            {
+                Weapon()->Reload();
+            }
+            else
+            {
+                Weapon()->Attack(); // Busy between shots
+            }
+            S->bSawDamage |= Npc->GetHealthFraction() < 1.f;
+        }
+        if (Npc && !Npc->IsDying() && !S->TimedOut())
+        {
+            return false;
+        }
+        T->TestTrue(TEXT("the player's shots hurt it (server-resolved)"), S->bSawDamage || !Npc);
+        T->TestTrue(TEXT("and kill it"), !Npc || Npc->IsDying());
+        T->TestNull(TEXT("it is no longer tracked"), Net()->FindRemoteNpc(S->Target));
         S->Stop();
         return true;
     });

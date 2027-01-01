@@ -68,14 +68,18 @@ impl WeaponHit {
     }
 }
 
+/// Horizontal distance only (ADR-037). An NPC's stored height is not
+/// where it stands: worldgen spawns every NPC at its area's flat
+/// `bounds.height`, and in a realm whose ground is generated client-side
+/// (Cinderreach) the server has no terrain to put it on. The client
+/// stands the NPC on its own ground, so a player next to it can be
+/// metres below or above the stored height. Measuring that gap would
+/// refuse every melee hit. Vertical reach is left to the client's own
+/// trace against the NPC it shows, like the rest of the hit.
 fn validate_hit(hit: &HitContext, weapon_range_cm: f32) -> bool {
-    let d = [
-        hit.target_pos[0] - hit.attacker_pos[0],
-        hit.target_pos[1] - hit.attacker_pos[1],
-        hit.target_pos[2] - hit.attacker_pos[2],
-    ];
-    let dist_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-    dist_sq <= weapon_range_cm * weapon_range_cm
+    let dx = hit.target_pos[0] - hit.attacker_pos[0];
+    let dy = hit.target_pos[1] - hit.attacker_pos[1];
+    dx * dx + dy * dy <= weapon_range_cm * weapon_range_cm
 }
 
 /// The one place a `DamageType` is mapped onto its matching
@@ -450,6 +454,35 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, CombatError::HitOutOfRange);
         assert_eq!(combat.instance(npc).unwrap().health, 50.0);
+    }
+
+    #[test]
+    fn range_is_measured_horizontally_so_a_flat_spawn_height_doesnt_refuse_hits() {
+        // ADR-037: worldgen NPCs sit at a flat stored height, but the
+        // player stands on the client's ground far below (or above) it.
+        let (mut combat, mut quests, _economy, mut progression) = harness(wolf(1, unarmored()));
+        let npc = combat
+            .spawn_npc(1, ChunkCoord::default(), [100.0, 0.0, 500.0])
+            .unwrap();
+        let hit = |range_cm| WeaponHit {
+            damage: 20.0,
+            range_cm,
+            damage_type: DamageType::Slash,
+        };
+        let at_ground = HitContext {
+            attacker_pos: [0.0, 0.0, 90.0],
+            target_pos: [100.0, 0.0, 500.0],
+        };
+        // 100 cm apart on the ground, 410 cm apart in height: in reach.
+        combat
+            .resolve_damage_event(&mut quests, &mut progression, 7, npc, hit(150.0), at_ground)
+            .unwrap();
+        assert_eq!(combat.instance(npc).unwrap().health, 30.0);
+        // Still refused when it's horizontally too far.
+        let err = combat
+            .resolve_damage_event(&mut quests, &mut progression, 7, npc, hit(50.0), at_ground)
+            .unwrap_err();
+        assert_eq!(err, CombatError::HitOutOfRange);
     }
 
     #[test]

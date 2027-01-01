@@ -2,6 +2,7 @@
 
 #include "Animation/AnimSequence.h"
 #include "Camera/PlayerCameraManager.h"
+#include "Components/CapsuleComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/TextRenderComponent.h"
@@ -57,6 +58,14 @@ ANexusRemoteNpc::ANexusRemoteNpc()
 
     RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
 
+    // Weapons find characters on the Pawn object type (UNexusWeaponComponent): the same for NPCs.
+    Hitbox = CreateDefaultSubobject<UCapsuleComponent>(TEXT("Hitbox"));
+    Hitbox->SetupAttachment(RootComponent);
+    Hitbox->SetCollisionProfileName(TEXT("Pawn"));
+    Hitbox->SetCanEverAffectNavigation(false);
+    Hitbox->InitCapsuleSize(45.f, 60.f);
+    Hitbox->SetRelativeLocation(FVector(0.0, 0.0, 60.0));
+
     // The actor stands where its feet are: meshes sit on the root.
     Body = CreateDefaultSubobject<USkeletalMeshComponent>(TEXT("Body"));
     Body->SetupAttachment(RootComponent);
@@ -104,6 +113,10 @@ void ANexusRemoteNpc::ApplyLook(const FNexusNpcLook* Look)
     NameTag->SetText(Look && !Look->DisplayName.IsEmpty() ? Look->DisplayName
                                                           : FText::FromString(FString::Printf(TEXT("Enemy %d"), EnemyId)));
     Overhead->SetRelativeLocation(FVector(0.0, 0.0, Height + BarLift));
+    const float Radius = Look ? Look->HitRadius : 45.f;
+    const float HalfHeight = FMath::Max(Height * 0.5f, Radius);
+    Hitbox->SetCapsuleSize(Radius, HalfHeight);
+    Hitbox->SetRelativeLocation(FVector(0.0, 0.0, HalfHeight));
 
     USkeletalMesh* Mesh = Look ? Look->Mesh.LoadSynchronous() : nullptr;
     Idle = Look ? Look->IdleAnim.LoadSynchronous() : nullptr;
@@ -128,6 +141,11 @@ void ANexusRemoteNpc::ApplyLook(const FNexusNpcLook* Look)
     FillMaterial = Tinted(HealthFill, FLinearColor(0.08f, 0.35f, 0.03f));
     PlayIdle();
     UpdateHealthBar();
+}
+
+float ANexusRemoteNpc::GetHitRadius() const
+{
+    return Hitbox ? Hitbox->GetUnscaledCapsuleRadius() : 0.f;
 }
 
 bool ANexusRemoteNpc::HasMesh() const
@@ -193,6 +211,7 @@ void ANexusRemoteNpc::PlayDeath()
     }
     bDying = true;
     Health = 0.f;
+    Hitbox->SetCollisionEnabled(ECollisionEnabled::NoCollision); // shots pass over the body
     Overhead->SetVisibility(false, /*bPropagateToChildren=*/true);
     if (Death && HasMesh())
     {

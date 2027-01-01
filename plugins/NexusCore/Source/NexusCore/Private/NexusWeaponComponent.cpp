@@ -17,6 +17,8 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "NexusAvatarComponent.h"
 #include "NexusItemStoreSubsystem.h"
+#include "NexusNetSubsystem.h"
+#include "NexusRemoteNpc.h"
 #include "NexusTerrainToolComponent.h"
 #include "NexusUIStyle.h"
 #include "NexusWeaponHUDComponent.h"
@@ -424,9 +426,12 @@ void UNexusWeaponComponent::LandSwing()
     {
         AActor* Target = Hit.GetActor();
         FHitResult Wall;
-        // Not through walls.
+        // Not through walls. Aim at the middle of what was hit: an NPC's actor
+        // location is at its feet, which a slope would hide.
+        const FVector Middle = Hit.GetComponent() ? Hit.GetComponent()->Bounds.Origin
+                                                  : (Target ? Target->GetActorLocation() : FVector::ZeroVector);
         if (!Target || Struck.Contains(Target) ||
-            (GetWorld()->LineTraceSingleByObjectType(Wall, From, Target->GetActorLocation(), FCollisionObjectQueryParams(ECC_WorldStatic),
+            (GetWorld()->LineTraceSingleByObjectType(Wall, From, Middle, FCollisionObjectQueryParams(ECC_WorldStatic),
                                                      FCollisionQueryParams(SCENE_QUERY_STAT(NexusWeaponSwing), false, Pawn))))
         {
             continue;
@@ -460,6 +465,25 @@ void UNexusWeaponComponent::StrikeActor(const FHitResult& Hit, const FVector& Di
         if (Target->IsA<APawn>())
         {
             Notify(LOCTEXT("NoCombat", "Combat is not allowed here"), true);
+        }
+        return;
+    }
+    // A server NPC: its health is the server's (nexus_combat), so the hit is
+    // only a request. The answer shows through the snapshots (its health bar)
+    // and, if it dies, NPC_KILLED.
+    if (ANexusRemoteNpc* Npc = Cast<ANexusRemoteNpc>(Target))
+    {
+        UGameInstance* GI = GetWorld() ? GetWorld()->GetGameInstance() : nullptr;
+        UNexusNetSubsystem* Net = GI ? GI->GetSubsystem<UNexusNetSubsystem>() : nullptr;
+        const FNexusWeaponStats* Weapon = Stats();
+        if (Net && Weapon && !Npc->IsDying())
+        {
+            // The server measures centre to centre: the weapon reaches the NPC's
+            // edge, so add its size, plus slack for the server's view of where we are.
+            const float Reach = Weapon->Range + Npc->GetHitRadius() + 100.f;
+            const ENexusDamageType Type =
+                Weapon->Style == ENexusWeaponStyle::Melee ? ENexusDamageType::Slash : ENexusDamageType::Pierce;
+            Net->RequestNpcHit(Npc->InstanceId, Damage, Reach, Type);
         }
         return;
     }
