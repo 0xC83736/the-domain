@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "HAL/PlatformProcess.h"
 #include "Subsystems/GameInstanceSubsystem.h"
 #include "Tickable.h"
 #include "NexusRemoteNpc.h"
@@ -135,6 +136,17 @@ public:
      * command line. True if it names a server.
      */
     static bool ParseCommandLine(const TCHAR* CommandLine, FString& OutAddress, int64& OutPlayer);
+
+    /**
+     * DEVELOPMENT ONLY, for playing in the editor: starts the repo's
+     * target/release/nexus_server.exe for RealmName (--dev, --no-save, with
+     * core/nexus_server/realms/<RealmName>.worldgen.json) on Port, unless one
+     * of ours already runs. It is stopped by StopLocalServer or when the game
+     * ends. False if the server isn't built or won't start.
+     */
+    bool StartLocalServer(const FString& RealmName, int32 Port);
+    void StopLocalServer();
+    bool IsLocalServerRunning();
 
     /** Connects with a ticket from the gateway. Drops any current connection first. */
     bool ConnectWithTicket(const TArray<uint8>& Ticket);
@@ -308,6 +320,7 @@ public:
     virtual ETickableTickType GetTickableTickType() const override { return ETickableTickType::Conditional; }
 
 private:
+    FProcHandle LocalServer;
     static FString CellKey(const FString& Zone, FIntVector Cell);
     void DropClient();
     /** Records this frame's input of the local character. */

@@ -17,6 +17,8 @@
 #include "GameFramework/Character.h"
 #include "GameFramework/PlayerController.h"
 #include "Math/RandomStream.h"
+#include "Misc/CommandLine.h"
+#include "Misc/CoreMisc.h"
 #include "NexusHealthComponent.h"
 #include "NexusItemDefinition.h"
 #include "NexusNetSubsystem.h"
@@ -175,6 +177,62 @@ void ANexusCinderRealm::BeginPlay()
     // What was dropped here before is put back about now.
     GetWorldTimerManager().SetTimerForNextTick(this, &ANexusCinderRealm::UnburyPickups);
     GetWorldTimerManager().SetTimer(EruptTimer, this, &ANexusCinderRealm::Erupt, FMath::FRandRange(12.f, 25.f));
+
+    // Playing in the editor, offline: bring Cinderreach's server up locally (ADR-040).
+    UGameInstance* Game = GetGameInstance();
+    UNexusNetSubsystem* Net = Game ? Game->GetSubsystem<UNexusNetSubsystem>() : nullptr;
+    FString Address;
+    int64 Unused = 0;
+    // Editor builds only (PIE, or -game from the editor binary); never in a packaged game.
+    if (WITH_EDITOR && bLocalServerInEditor && Net &&
+        (GetWorld()->WorldType == EWorldType::PIE || GetWorld()->WorldType == EWorldType::Game) && !GIsAutomationTesting &&
+        Net->GetState() == ENexusNetState::Offline &&
+        !UNexusNetSubsystem::ParseCommandLine(FCommandLine::Get(), Address, Unused) &&
+        Net->StartLocalServer(TEXT("Cinderreach"), LocalServerPort))
+    {
+        bOwnsLocalServer = true;
+        LocalPlayerId = FMath::RandRange(1000, 1000000);
+        JoinLocalAt = GetWorld()->GetTimeSeconds() + 0.5f; // let it bind its port
+        JoinTries = 0;
+    }
+}
+
+void ANexusCinderRealm::EndPlay(const EEndPlayReason::Type Reason)
+{
+    if (bOwnsLocalServer)
+    {
+        UGameInstance* Game = GetGameInstance();
+        if (UNexusNetSubsystem* Net = Game ? Game->GetSubsystem<UNexusNetSubsystem>() : nullptr)
+        {
+            // Its enemies belong here, not in the next level.
+            Net->Disconnect();
+            Net->StopLocalServer();
+        }
+        bOwnsLocalServer = false;
+    }
+    Super::EndPlay(Reason);
+}
+
+void ANexusCinderRealm::JoinLocalServer()
+{
+    UGameInstance* Game = GetGameInstance();
+    UNexusNetSubsystem* Net = Game ? Game->GetSubsystem<UNexusNetSubsystem>() : nullptr;
+    const float Now = GetWorld()->GetTimeSeconds();
+    if (!Net || Net->GetState() != ENexusNetState::Offline || Now < JoinLocalAt)
+    {
+        return;
+    }
+    if (!Net->IsLocalServerRunning() || JoinTries >= 10)
+    {
+        UE_LOG(LogNexusCinder, Warning, TEXT("Cinderreach: could not join the local server (%s); playing offline"),
+               *Net->GetDisconnectReason());
+        Net->StopLocalServer();
+        bOwnsLocalServer = false;
+        return;
+    }
+    ++JoinTries;
+    JoinLocalAt = Now + 2.f;
+    Net->ConnectDev(FString::Printf(TEXT("127.0.0.1:%d"), LocalServerPort), LocalPlayerId);
 }
 
 FVector ANexusCinderRealm::CampSiteFor(int32 InSeed)
@@ -750,6 +808,10 @@ void ANexusCinderRealm::BurnPlayers() const
 void ANexusCinderRealm::Tick(float DeltaTime)
 {
     Super::Tick(DeltaTime);
+    if (bOwnsLocalServer)
+    {
+        JoinLocalServer();
+    }
     if (const int32 Served = ServerSeed(); Served != 0 && Served != Layout.Seed)
     {
         Reshape(Served);

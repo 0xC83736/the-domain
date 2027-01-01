@@ -112,6 +112,17 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Cinder|Loot")
     TArray<FNexusCinderLoot> LootTable;
 
+    /**
+     * Playing in the editor with no server: start a local Cinderreach server
+     * and join it, so the wretches are there (ADR-040). Not in automation
+     * tests (they start their own), nor with -NexusServer= on the command line.
+     */
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Cinder|Server")
+    bool bLocalServerInEditor = true;
+
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Cinder|Server")
+    int32 LocalServerPort = 5700;
+
     /** Seconds between eruptions: a random time in this range. */
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Cinder|Eruptions")
     FVector2D EruptEvery = FVector2D(35.0, 80.0);
@@ -139,8 +150,16 @@ public:
 
 protected:
     virtual void BeginPlay() override;
+    virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 
 private:
+    /** Whether this realm started the local server, and when it next tries to join it. */
+    bool bOwnsLocalServer = false;
+    float JoinLocalAt = 0.f;
+    int32 JoinTries = 0;
+    int64 LocalPlayerId = 0;
+    void JoinLocalServer();
+
     struct FBomb
     {
         TWeakObjectPtr<UStaticMeshComponent> Mesh;

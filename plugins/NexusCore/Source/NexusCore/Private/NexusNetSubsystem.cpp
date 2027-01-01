@@ -10,6 +10,7 @@
 #include "HAL/IConsoleManager.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
+#include "Misc/Paths.h"
 #include "NexusAvatarComponent.h"
 #include "NexusHealthComponent.h"
 #include "NexusNetFFI.h"
@@ -94,7 +95,51 @@ bool UNexusNetSubsystem::ParseCommandLine(const TCHAR* CommandLine, FString& Out
 void UNexusNetSubsystem::Deinitialize()
 {
     DropClient();
+    StopLocalServer();
     Super::Deinitialize();
+}
+
+bool UNexusNetSubsystem::StartLocalServer(const FString& RealmName, int32 Port)
+{
+    if (IsLocalServerRunning())
+    {
+        return true;
+    }
+    const FString Root = FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectDir(), TEXT("..")));
+    const FString Exe = FPaths::Combine(Root, TEXT("target/release/nexus_server.exe"));
+    const FString Worldgen = FPaths::Combine(Root, TEXT("core/nexus_server/realms"), RealmName + TEXT(".worldgen.json"));
+    if (!FPaths::FileExists(Exe) || !FPaths::FileExists(Worldgen))
+    {
+        UE_LOG(LogNexusNet, Warning, TEXT("no local %s server: %s or %s is missing (run build.bat)"), *RealmName, *Exe,
+               *Worldgen);
+        return false;
+    }
+    const FString Args = FString::Printf(TEXT("--realm %s --port %d --dev --no-save --worldgen-file \"%s\""), *RealmName,
+                                         Port, *Worldgen);
+    LocalServer = FPlatformProcess::CreateProc(*Exe, *Args, false, true, true, nullptr, 0, nullptr, nullptr);
+    if (!LocalServer.IsValid())
+    {
+        UE_LOG(LogNexusNet, Warning, TEXT("the local %s server would not start: %s %s"), *RealmName, *Exe, *Args);
+        return false;
+    }
+    UE_LOG(LogNexusNet, Log, TEXT("started a local %s server on port %d"), *RealmName, Port);
+    return true;
+}
+
+void UNexusNetSubsystem::StopLocalServer()
+{
+    if (LocalServer.IsValid())
+    {
+        FPlatformProcess::TerminateProc(LocalServer, true);
+        FPlatformProcess::CloseProc(LocalServer);
+        LocalServer.Reset();
+        UE_LOG(LogNexusNet, Log, TEXT("stopped the local server"));
+    }
+}
+
+bool UNexusNetSubsystem::IsLocalServerRunning()
+{
+    return LocalServer.IsValid() && FPlatformProcess::IsProcRunning(LocalServer);
 }
 
 void UNexusNetSubsystem::DropClient()
