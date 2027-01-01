@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "Subsystems/GameInstanceSubsystem.h"
 #include "Tickable.h"
+#include "NexusRemoteNpc.h"
 #include "NexusNetSubsystem.generated.h"
 
 struct NexusNetClient;
@@ -89,11 +90,12 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FNexusNetCellClaimed, const FStri
  * (area of interest, ADR-009), including the other players: each one in
  * range is shown as an ANexusRemotePlayer, interpolated between snapshots,
  * wearing their own avatar. The local pawn's avatar is sent whenever it
- * changes (ADR-011).
+ * changes (ADR-011). NPCs in range (ADR-031) are shown as ANexusRemoteNpc,
+ * dressed from NpcLooks by their enemy id.
  *
  * Ticks while the game is paused, so the connection survives the pause menu.
  */
-UCLASS()
+UCLASS(Config = Game)
 class NEXUSCORE_API UNexusNetSubsystem : public UGameInstanceSubsystem, public FTickableGameObject
 {
     GENERATED_BODY()
@@ -189,6 +191,21 @@ public:
     UFUNCTION(BlueprintPure, Category = "Nexus|Net")
     ANexusRemotePlayer* FindRemotePlayer(int64 Player) const;
 
+    /** The NPCs in range, as shown (dying ones included until they go). */
+    UFUNCTION(BlueprintPure, Category = "Nexus|Net")
+    TArray<ANexusRemoteNpc*> GetRemoteNpcs() const;
+
+    /** The shown actor for an NPC instance in range, or null. */
+    UFUNCTION(BlueprintPure, Category = "Nexus|Net")
+    ANexusRemoteNpc* FindRemoteNpc(int64 Instance) const;
+
+    /** How each enemy id looks (ADR-032's enemy_id -> asset table). Set in DefaultGame.ini. */
+    UPROPERTY(Config, EditAnywhere, BlueprintReadOnly, Category = "Nexus|Net")
+    TArray<FNexusNpcLook> NpcLooks;
+
+    /** NpcLooks' entry for an enemy id, or null. */
+    const FNexusNpcLook* FindNpcLook(int32 EnemyId) const;
+
     UPROPERTY(BlueprintAssignable, Category = "Nexus|Net")
     FNexusNetConnected OnConnected;
 
@@ -248,6 +265,11 @@ private:
     /** Spawns, moves and removes remote players to match the latest snapshots. */
     void SyncRemotePlayers();
     void RemoveRemotePlayers();
+    /** Spawns, updates and removes NPCs to match the latest snapshot. */
+    void SyncRemoteNpcs();
+    void RemoveRemoteNpcs();
+    /** The server says an NPC died: it plays out and stops being tracked. */
+    void NpcKilled(int64 Instance);
     APawn* LocalPawn() const;
 
     NexusNetClient* Client = nullptr;
@@ -260,6 +282,9 @@ private:
     /** The appearance block last sent (empty: none yet). */
     TArray<uint8> SentLook;
     TMap<int64, TWeakObjectPtr<ANexusRemotePlayer>> RemotePlayers;
+    TMap<int64, TWeakObjectPtr<ANexusRemoteNpc>> RemoteNpcs;
+    /** Killed NPCs still playing their death, so a late snapshot doesn't bring them back. */
+    TSet<int64> DeadNpcs;
     TMap<int32, FNexusClaimResult> Results;
     TMap<FString, int64> KnownOwners;
     /** Zones the server owns now, by persistence id. */

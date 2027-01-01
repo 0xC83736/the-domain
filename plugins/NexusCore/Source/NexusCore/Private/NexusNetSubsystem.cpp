@@ -13,6 +13,7 @@
 #include "NexusAvatarComponent.h"
 #include "NexusNetFFI.h"
 #include "NexusRemotePlayer.h"
+#include "NexusRemoteNpc.h"
 #include "NexusSandboxZone.h"
 
 DEFINE_LOG_CATEGORY(LogNexusNet);
@@ -98,6 +99,7 @@ void UNexusNetSubsystem::Deinitialize()
 void UNexusNetSubsystem::DropClient()
 {
     RemoveRemotePlayers();
+    RemoveRemoteNpcs();
     ReleaseZones();
     if (Client)
     {
@@ -487,6 +489,119 @@ void UNexusNetSubsystem::RemoveRemotePlayers()
     RemotePlayers.Reset();
 }
 
+const FNexusNpcLook* UNexusNetSubsystem::FindNpcLook(int32 EnemyId) const
+{
+    return NpcLooks.FindByPredicate([EnemyId](const FNexusNpcLook& L) { return L.EnemyId == EnemyId; });
+}
+
+TArray<ANexusRemoteNpc*> UNexusNetSubsystem::GetRemoteNpcs() const
+{
+    TArray<ANexusRemoteNpc*> Out;
+    for (const auto& [Id, Actor] : RemoteNpcs)
+    {
+        if (Actor.IsValid())
+        {
+            Out.Add(Actor.Get());
+        }
+    }
+    return Out;
+}
+
+ANexusRemoteNpc* UNexusNetSubsystem::FindRemoteNpc(int64 Instance) const
+{
+    const TWeakObjectPtr<ANexusRemoteNpc>* Found = RemoteNpcs.Find(Instance);
+    return Found ? Found->Get() : nullptr;
+}
+
+void UNexusNetSubsystem::SyncRemoteNpcs()
+{
+    UWorld* World = GetGameInstance() ? GetGameInstance()->GetWorld() : nullptr;
+    if (!Client || !World)
+    {
+        return;
+    }
+    constexpr size_t Cap = 256;
+    TArray<NexusNetNpc> Seen;
+    Seen.SetNumUninitialized(Cap);
+    const size_t Count = FMath::Min(nexus_net_remote_npcs(Client, Seen.GetData(), Cap), Cap);
+    Seen.SetNum(static_cast<int32>(Count));
+
+    TSet<int64> Present;
+    for (const NexusNetNpc& N : Seen)
+    {
+        const int64 Id = static_cast<int64>(N.instance);
+        Present.Add(Id);
+        if (DeadNpcs.Contains(Id))
+        {
+            continue; // playing its death; the snapshot hasn't caught up yet
+        }
+        const FVector Location(N.pos[0], N.pos[1], N.pos[2]);
+        TWeakObjectPtr<ANexusRemoteNpc>& Slot = RemoteNpcs.FindOrAdd(Id);
+        if (!Slot.IsValid()) // new, or its world went away (travel)
+        {
+            const FTransform At(Location);
+            ANexusRemoteNpc* Actor = World->SpawnActorDeferred<ANexusRemoteNpc>(
+                ANexusRemoteNpc::StaticClass(), At, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+            if (!Actor)
+            {
+                continue;
+            }
+            Actor->InstanceId = Id;
+            Actor->EnemyId = static_cast<int32>(N.enemy_id);
+            Actor->FinishSpawning(At);
+            Actor->ApplyLook(FindNpcLook(Actor->EnemyId));
+            Slot = Actor;
+            UE_LOG(LogNexusNet, Log, TEXT("NPC %lld (enemy %u) came into range"), Id, N.enemy_id);
+        }
+        Slot->ApplyState(Location, N.health_fraction);
+    }
+
+    // A dead NPC the server has stopped listing may come back later as a respawn.
+    for (auto It = DeadNpcs.CreateIterator(); It; ++It)
+    {
+        if (!Present.Contains(*It))
+        {
+            It.RemoveCurrent();
+        }
+    }
+    for (auto It = RemoteNpcs.CreateIterator(); It; ++It)
+    {
+        if (!Present.Contains(It.Key()))
+        {
+            if (ANexusRemoteNpc* Actor = It.Value().Get())
+            {
+                UE_LOG(LogNexusNet, Log, TEXT("NPC %lld left range"), It.Key());
+                Actor->Destroy();
+            }
+            It.RemoveCurrent();
+        }
+    }
+}
+
+void UNexusNetSubsystem::NpcKilled(int64 Instance)
+{
+    UE_LOG(LogNexusNet, Log, TEXT("NPC %lld died"), Instance);
+    DeadNpcs.Add(Instance);
+    TWeakObjectPtr<ANexusRemoteNpc> Actor;
+    if (RemoteNpcs.RemoveAndCopyValue(Instance, Actor) && Actor.IsValid())
+    {
+        Actor->PlayDeath(); // destroys itself when done
+    }
+}
+
+void UNexusNetSubsystem::RemoveRemoteNpcs()
+{
+    for (const auto& [Id, Actor] : RemoteNpcs)
+    {
+        if (Actor.IsValid())
+        {
+            Actor->Destroy();
+        }
+    }
+    RemoteNpcs.Reset();
+    DeadNpcs.Reset();
+}
+
 TStatId UNexusNetSubsystem::GetStatId() const
 {
     RETURN_QUICK_DECLARE_CYCLE_STAT(UNexusNetSubsystem, STATGROUP_Tickables);
@@ -588,6 +703,9 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
                 ApplyCorrection(FVector(E.pos[0], E.pos[1], E.pos[2]), FVector(E.vel[0], E.vel[1], E.vel[2]),
                                 E.code != 0);
                 break;
+            case NEXUS_NET_EVENT_NPC_KILLED:
+                NpcKilled(static_cast<int64>(E.player)); // player: the NPC instance id
+                break;
             case NEXUS_NET_EVENT_CELL_CLAIMED:
             {
                 const FString Zone = EventText(E);
@@ -621,5 +739,6 @@ void UNexusNetSubsystem::Tick(float DeltaTime)
         SendMove(DeltaTime, /*bForce=*/false);
         SendLookIfChanged();
         SyncRemotePlayers();
+        SyncRemoteNpcs();
     }
 }
